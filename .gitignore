@@ -1,0 +1,16 @@
+# Visual Studio 임시 파일 및 빌드 결과물
+.vs/
+x64/
+Debug/
+Release/
+*.user
+*.suo
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.pch
+
+# 자동 갱신 설정 및 출력 영상
+imgui.ini
+output.mp4

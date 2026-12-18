@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="AetherVisionStudio.vcxproj" Id="04f23d2f-119c-4a3f-b325-e456e9fa3b1c" />
+</Solution>
