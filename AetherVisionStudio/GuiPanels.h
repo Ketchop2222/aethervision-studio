@@ -250,6 +250,10 @@ inline void GetThemeClipPalette(int clipType, ImU32& outBg, ImU32& outBorder) {
         outBg = T.clipAutoBg;
         outBorder = T.clipAutoBorder;
     }
+    else if (clipType == CLIP_LAYER) {
+        outBg = T.isLight ? IM_COL32(118, 96, 178, 255) : IM_COL32(94, 78, 152, 255);
+        outBorder = T.isLight ? IM_COL32(94, 74, 154, 255) : IM_COL32(142, 122, 206, 255);
+    }
     else {
         outBg = T.clipMediaBg;
         outBorder = T.clipMediaBorder;
@@ -907,6 +911,24 @@ inline bool AttachControlContextMenu(const char* label, float* p_val, float v_mi
         dl->AddLine(ImVec2(effX, rMin.y + 2.0f), ImVec2(effX, rMax.y - 1.0f), liveCol, 1.6f);
     }
 
+    // 2.5) 12단계-B1: 수식 표현식(Expression) 활성 배지 ("fx") 표시
+    if (const ParamExpression* pExpr = FindParamExpressionByPtr(p_val)) {
+        if (pExpr->enabled) {
+            ImVec2 rMin = ImGui::GetItemRectMin();
+            ImVec2 rMax = ImGui::GetItemRectMax();
+            const StudioThemePalette& T = GetTheme();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImU32 badgeBg = pExpr->valid
+                ? ((T.accent & 0x00FFFFFF) | 0xDC000000)
+                : ((T.semStopMute & 0x00FFFFFF) | 0xE6000000);
+            float bw = 18.0f, bh = 13.0f;
+            ImVec2 bMin(rMax.x - bw - 3.0f, rMin.y + (rMax.y - rMin.y - bh) * 0.5f);
+            ImVec2 bMax(bMin.x + bw, bMin.y + bh);
+            dl->AddRectFilled(bMin, bMax, badgeBg, 3.0f);
+            dl->AddText(ImVec2(bMin.x + 3.0f, bMin.y - 1.0f), IM_COL32(255, 255, 255, 250), pExpr->valid ? "fx" : "!");
+        }
+    }
+
     bool modified = false;
     auto syncIfHsva = [&]() {
         if (p_val == &u_pt_hue || p_val == &u_pt_sat || p_val == &u_pt_val || p_val == &u_pt_alpha) {
@@ -936,6 +958,21 @@ inline bool AttachControlContextMenu(const char* label, float* p_val, float v_mi
         ImGui::Separator();
         if (ImGui::MenuItem(Tr("오토메이션 클립 생성 (Create automation clip)", "Create automation clip"))) {
             CreateAutomationClipOnTimeline(cleanBuf, p_val, v_min, v_max, default_val, unit_fmt);
+        }
+        {
+            ParamExpression* curEx = FindParamExpressionByName(cleanBuf);
+            if (ImGui::MenuItem(curEx ? Tr("수식 표현식 편집 (Edit Expression) [fx]", "Edit Expression [fx]...") : Tr("수식 표현식 추가 (Edit Expression)...", "Edit Expression (fx)..."))) {
+                OpenExpressionEditorForParam(cleanBuf);
+            }
+            if (curEx) {
+                if (ImGui::MenuItem(curEx->enabled ? Tr("표현식 일시 정지 (Disable fx)", "Disable Expression") : Tr("표현식 활성화 (Enable fx)", "Enable Expression"))) {
+                    curEx->enabled = !curEx->enabled;
+                    RecordUndoHistoryIfChanged();
+                }
+                if (ImGui::MenuItem(Tr("표현식 삭제 (Remove fx)", "Remove Expression"))) {
+                    RemoveParamExpressionByName(cleanBuf);
+                }
+            }
         }
         if (ImGui::BeginMenu(Tr("모듈레이터 연결 (Link Modulator)", "Link Modulator"))) {
             for (int ms = 0; ms < MOD_SOURCE_COUNT; ++ms) {
@@ -1200,80 +1237,52 @@ inline void DrawCheckerboardBackground(ImDrawList* draw, ImVec2 p_min, ImVec2 p_
 // ====================================================================================
 // --- 5. 타임라인 그리드 Snap 및 클립 Slice(분할) 엔진 ---
 // ====================================================================================
-inline float GetCurrentSnapIntervalSec() {
-    float beatSec = 60.0f / std::max(20.0f, u_bpm);
-    float stepSec = beatSec * 0.25f;
-    float barSec = beatSec * 4.0f;
+inline double g_TimelineVisibleLineSec = 0.5;
+inline double g_TimelineVisibleCellSec = 2.0;
+
+inline double GetCurrentSnapIntervalSecDouble() {
+    double beatSec = 60.0 / std::max(20.0, (double)u_bpm);
+    double stepSec = beatSec * 0.25;
+    double barSec = beatSec * 4.0;
 
     switch (u_snap_mode_idx) {
-    case 0: // Line
-        return (u_timeline_grid_mode == 0) ? (u_timeline_zoom > 60.0f ? stepSec : beatSec) : (u_timeline_zoom > 60.0f ? 0.25f : 1.0f);
-    case 1: // Cell
-        return (u_timeline_grid_mode == 0) ? barSec : 5.0f;
-    case 2: return stepSec * 0.25f; // 1/4 Step
-    case 3: return stepSec * 0.5f;  // 1/2 Step
-    case 4: return stepSec;         // Step
-    case 5: return beatSec * 0.25f; // 1/4 Beat
-    case 6: return beatSec * 0.5f;  // 1/2 Beat
-    case 7: return beatSec;         // Beat
-    case 8: return barSec;          // Bar
-    case 9: return 1.0f / std::max(1, target_render_fps); // 1 Frame
-    case 10: return 0.1f;           // 0.1 Sec
-    case 11: return 1.0f;           // 1.0 Sec
+    case 0: return 0.0;                                           // None (Free)
+    case 1: return std::max(1e-5, g_TimelineVisibleLineSec);      // Line (현재 줌의 표시 그리드선)
+    case 2: return std::max(1e-5, g_TimelineVisibleCellSec);      // Cell (현재 줌의 주 그리드 셀)
+    case 3: return beatSec / 6.0;                                 // 1/6 Beat
+    case 4: return beatSec * 0.25;                                // 1/4 Beat
+    case 5: return beatSec / 3.0;                                 // 1/3 Beat
+    case 6: return beatSec * 0.5;                                 // 1/2 Beat
+    case 7: return beatSec;                                       // Beat
+    case 8: return barSec;                                        // Bar
+    case 9: return stepSec * 0.25;                                // 1/4 Step
+    case 10: return stepSec * 0.5;                                // 1/2 Step
+    case 11: return stepSec;                                      // Step
+    case 12: return 1.0 / (double)std::max(1, target_render_fps); // 1 Frame
+    case 13: return 0.1;                                          // 0.1 Sec
+    case 14: return 1.0;                                          // 1.0 Sec
     default: return beatSec;
     }
 }
 
+inline float GetCurrentSnapIntervalSec() {
+    return (float)GetCurrentSnapIntervalSecDouble();
+}
+
+inline double SnapTimelineTimeDouble(double timeSec, bool altBypass) {
+    timeSec = std::max(0.0, timeSec);
+    if (!u_snap_enabled || altBypass || u_snap_mode_idx == 0) return timeSec;
+    double step = GetCurrentSnapIntervalSecDouble();
+    if (step <= 1e-6) return timeSec;
+    return std::max(0.0, std::round(timeSec / step) * step);
+}
+
 inline float SnapTimelineTime(float timeSec, bool altBypass) {
-    timeSec = std::max(0.0f, timeSec);
-    if (!u_snap_enabled || altBypass) return timeSec;
-    float step = GetCurrentSnapIntervalSec();
-    if (step <= 0.0001f) return timeSec;
-    return std::round(timeSec / step) * step;
+    return (float)SnapTimelineTimeDouble((double)timeSec, altBypass);
 }
 
 inline void SliceClipAtTime(int clipIdx, float sliceTimeSec) {
-    if (clipIdx < 0 || clipIdx >= (int)g_PlaylistClips.size()) return;
-    PlaylistClip orig = g_PlaylistClips[clipIdx];
-    float localSplit = sliceTimeSec - orig.startTimeSec;
-    if (localSplit <= 0.05f || localSplit >= orig.durationSec - 0.05f) return;
-
-    PlaylistClip rightClip = orig;
-    rightClip.id = g_NextClipId++;
-    rightClip.startTimeSec = sliceTimeSec;
-    rightClip.durationSec = orig.durationSec - localSplit;
-    rightClip.sourceOffsetSec = orig.sourceOffsetSec + localSplit;
-
-    g_PlaylistClips[clipIdx].durationSec = localSplit;
-
-    if (orig.clipType == CLIP_AUTOMATION) {
-        float splitVal = EvaluateAutomationClipNormalized(orig, localSplit);
-        int splitMode = CURVE_SINGLE;
-        for (size_t i = 0; i + 1 < orig.points.size(); ++i) {
-            if (localSplit >= orig.points[i].timeOffsetSec && localSplit <= orig.points[i + 1].timeOffsetSec) {
-                splitMode = orig.points[i + 1].mode;
-                break;
-            }
-        }
-        std::vector<AutomationPoint> leftPts, rightPts;
-        for (const auto& pt : orig.points) {
-            if (pt.timeOffsetSec < localSplit) leftPts.push_back(pt);
-        }
-        leftPts.push_back({ localSplit, splitVal, 0.0f, splitMode });
-
-        rightPts.push_back({ 0.0f, splitVal, 0.0f, splitMode });
-        for (const auto& pt : orig.points) {
-            if (pt.timeOffsetSec > localSplit) {
-                AutomationPoint shifted = pt;
-                shifted.timeOffsetSec -= localSplit;
-                rightPts.push_back(shifted);
-            }
-        }
-        g_PlaylistClips[clipIdx].points = leftPts;
-        rightClip.points = rightPts;
-    }
-
-    g_PlaylistClips.push_back(rightClip);
+    SplitSingleClipAtTimeEngine(clipIdx, sliceTimeSec);
 }
 
 // ====================================================================================
@@ -1288,15 +1297,20 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
 
     if (!io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         bool tlFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-        // 선택된 클립이 있으면 텍스트 입력창 외부 어디서든 Delete 키로 즉시 삭제 (Timeline 포커스 시 Backspace 포함)
-        if (g_SelectedTimelineClipId >= 0 && (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || (tlFocused && ImGui::IsKeyPressed(ImGuiKey_Backspace, false)))) {
-            DeleteTimelineClipById(g_SelectedTimelineClipId);
+        bool hasSelection = (!g_SelectedTimelineClipIds.empty() || g_SelectedTimelineClipId >= 0);
+        // 선택된 클립(단일 또는 다중) 일괄 삭제
+        if (hasSelection && (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || (tlFocused && ImGui::IsKeyPressed(ImGuiKey_Backspace, false)))) {
+            DeleteSelectedTimelineClips();
         }
         else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
             u_snap_enabled = !u_snap_enabled;
         }
-        if (tlFocused && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && g_SelectedTimelineClipId >= 0) {
-            DuplicateTimelineClipById(g_SelectedTimelineClipId);
+        if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_D, false) && hasSelection) {
+            float curSplitSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
+            SplitSelectedClipsAtTime(curSplitSec);
+        }
+        else if (tlFocused && io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_D, false) && hasSelection) {
+            DuplicateSelectedTimelineClips();
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) {
             TransportStop(true);
@@ -1306,9 +1320,9 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             if (currentMode == MODE_REALTIME) isMediaPlaying.store(false, std::memory_order_relaxed);
         }
         if (!io.KeyCtrl && !io.KeyAlt && tlFocused) {
-            if (ImGui::IsKeyPressed(ImGuiKey_P, false)) u_playlist_tool = 0; // Draw
+            if (ImGui::IsKeyPressed(ImGuiKey_V, false) || ImGui::IsKeyPressed(ImGuiKey_P, false)) u_playlist_tool = 0; // Select / Draw
             if (ImGui::IsKeyPressed(ImGuiKey_B, false)) u_playlist_tool = 1; // Paint
-            if (ImGui::IsKeyPressed(ImGuiKey_C, false)) u_playlist_tool = 2; // Slice
+            if (ImGui::IsKeyPressed(ImGuiKey_C, false)) u_playlist_tool = 2; // Cut / Slice
             if (ImGui::IsKeyPressed(ImGuiKey_D, false)) u_playlist_tool = 3; // Delete
             if (ImGui::IsKeyPressed(ImGuiKey_T, false)) u_playlist_tool = 4; // Mute
             if (ImGui::IsKeyPressed(ImGuiKey_S, false)) u_playlist_tool = 5; // Slip
@@ -1378,12 +1392,12 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
     }
 
     ImGui::SameLine(0, 10.0f);
-    const char* tool_labels[] = { "[P]Draw", "[B]Paint", "[C]Slice", "[D]Del", "[T]Mute", "[S]Slip" };
+    const char* tool_labels[] = { "[V]Sel", "[B]Paint", "[C]Cut", "[D]Del", "[T]Mute", "[S]Slip" };
     const char* tool_hints[] = {
-        "Draw Tool [P]: Move clips, trim edges, and edit Automation points/tension.",
+        "Select / Draw Tool [V / P]: Move clips (with Magnetic Alignment Guides), Ctrl+Drag marquee multi-select, trim edges, and edit Automation curves.",
         "Paint Tool [B]: Click empty space on a track to duplicate clips.",
-        "Slice Tool [C]: Drag vertically across clips to slice them (snaps to grid when Snap is ON). Or hold Right-Shift + Left Drag anytime!",
-        "Delete Tool [D]: Click any clip to delete it.",
+        "Cut / Razor Tool [C]: Click or drag vertically across clips to split cleanly (snaps to grid, hold Alt to bypass). Or press Ctrl+Shift+D to split at Playhead!",
+        "Delete Tool [D]: Click any clip or automation point to delete it.",
         "Mute Tool [T]: Click any clip to toggle Mute.",
         "Slip Tool [S]: Drag inside an Audio/Video clip to slip its internal start offset."
     };
@@ -1411,10 +1425,11 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         u_snap_enabled = !u_snap_enabled;
     }
     ImGui::SameLine(0, 4.0f);
-    ImGui::SetNextItemWidth(88.0f);
-    const char* snap_items[] = { "Line", "Cell", "1/4 Step", "1/2 Step", "Step", "1/4 Beat", "1/2 Beat", "Beat", "Bar", "1 Frame", "0.1 Sec", "1.0 Sec" };
+    ImGui::SetNextItemWidth(92.0f);
+    const char* snap_items[] = { "None", "Line", "Cell", "1/6 Beat", "1/4 Beat", "1/3 Beat", "1/2 Beat", "Beat", "Bar", "1/4 Step", "1/2 Step", "Step", "1 Frame", "0.1 Sec", "1.0 Sec" };
+    u_snap_mode_idx = std::clamp(u_snap_mode_idx, 0, (int)IM_ARRAYSIZE(snap_items) - 1);
     ImGui::Combo("##SnapMode", &u_snap_mode_idx, snap_items, IM_ARRAYSIZE(snap_items));
-    SetHoverHint("Snap Interval: Quantization grid interval for moving, trimming, and slicing clips.");
+    SetHoverHint("Snap Interval: Exact quantization grid for Playhead, Clips, Automation, and Loop Region. Select None or hold Alt for free movement.");
 
     float current_time_sec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
     ImGui::SameLine(0, 10.0f);
@@ -1463,7 +1478,9 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
     float track_area_y = canvas_pos.y + top_bars_h;
     float track_area_h = std::max(30.0f, canvas_avail.y - top_bars_h);
 
-    float totalProjectSec = std::max(120.0f, mediaDurationSec + 30.0f);
+    float masterDurSec = (float)ComputeMasterTimelineDurationSec();
+    float totalProjectSec = std::max(120.0f, std::max(masterDurSec, mediaDurationSec) + 30.0f);
+    if (u_loop_enabled) totalProjectSec = std::max(totalProjectSec, u_loop_end_sec + 20.0f);
     for (const auto& c : g_PlaylistClips) {
         totalProjectSec = std::max(totalProjectSec, c.startTimeSec + c.durationSec + 20.0f);
     }
@@ -1508,6 +1525,12 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         GetThemeClipPalette(c.clipType, palBg, palBrd);
         ImU32 miniCol = cDim ? ((T.textDisabled & 0x00FFFFFF) | 0x45000000) : ((palBg & 0x00FFFFFF) | (T.isLight ? 0xC4000000 : 0xB0000000));
         draw->AddRectFilled(ImVec2(mx1, nav_min.y + 5.0f), ImVec2(std::max(mx1 + 2.0f, mx2), nav_max.y - 5.0f), miniCol, 2.0f);
+    }
+
+    if (u_loop_enabled && u_loop_end_sec > u_loop_start_sec) {
+        float nLx1 = nav_min.x + std::clamp(u_loop_start_sec / totalProjectSec, 0.0f, 1.0f) * track_area_w;
+        float nLx2 = nav_min.x + std::clamp(u_loop_end_sec / totalProjectSec, 0.0f, 1.0f) * track_area_w;
+        draw->AddRectFilled(ImVec2(nLx1, nav_min.y + 1.0f), ImVec2(std::max(nLx1 + 2.0f, nLx2), nav_min.y + 5.0f), IM_COL32(236, 68, 86, 225), 1.5f);
     }
 
     ImGui::SetCursorScreenPos(nav_min);
@@ -1682,6 +1705,14 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         if (stepPx >= minSubPx) gridScale.drawStepLines = true;
         if (gridScale.barMajorStep == 1 && stepPx >= 64.0f) gridScale.showStepLabels = true;
         if (fineStepPx >= minSubPx) gridScale.drawFineStepLines = true;
+
+        g_TimelineVisibleCellSec = (double)gridScale.barSec * (double)gridScale.barMajorStep;
+        g_TimelineDefaultCellSec = (float)std::max(0.25, (double)gridScale.barSec);
+        if (gridScale.drawFineStepLines)      g_TimelineVisibleLineSec = (double)gridScale.stepSec * 0.25;
+        else if (gridScale.drawStepLines)     g_TimelineVisibleLineSec = (double)gridScale.stepSec;
+        else if (gridScale.drawBeatLines)     g_TimelineVisibleLineSec = (double)gridScale.beatSec;
+        else if (gridScale.drawBarSub)        g_TimelineVisibleLineSec = (double)gridScale.barSec * (double)gridScale.barSubStep;
+        else                                  g_TimelineVisibleLineSec = g_TimelineVisibleCellSec;
     }
     else {
         float frameSec = 1.0f / (float)std::max(1, target_render_fps);
@@ -1719,6 +1750,9 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 }
             }
         }
+        g_TimelineVisibleCellSec = std::max(1e-5, (double)gridScale.majorSec);
+        g_TimelineDefaultCellSec = (float)std::max(0.5, g_TimelineVisibleCellSec);
+        g_TimelineVisibleLineSec = gridScale.drawMinor ? std::max(1e-5, (double)gridScale.minorSec) : g_TimelineVisibleCellSec;
     }
 
     // 우측 상단 눈금자(Ruler) - 글래스 헤더 마감
@@ -1828,42 +1862,102 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             draw->AddText(ImVec2(tx + 4.0f, ruler_min.y + 3.0f), T.textPrimary, t_lbl);
         }
     }
-    draw->PopClipRect();
-
-    // 재생 헤드 탐색용 고정밀(double) 스냅 계산: BPM 모드=가장 가까운 Bar, Time & FPS 모드=주 눈금(major tick), Alt/Snap OFF=자유 위치
-    auto computeSeekFrameFromScreenX = [&](float sx, bool altBypass) -> ma_uint64 {
-        double rawSec = std::max(0.0, (double)u_timeline_scroll_x + ((double)sx - (double)track_area_x) / std::max(1.0, (double)u_timeline_zoom));
-        double targetSec = rawSec;
-        if (u_snap_enabled && !altBypass) {
-            if (gridScale.isBpm) {
-                double barSec = (60.0 / std::max(20.0, (double)u_bpm)) * 4.0;
-                targetSec = std::round(rawSec / barSec) * barSec;
+    // 11단계 Part A-4: 타임라인 루프 구간(Loop Region) 눈금자 하이라이트 바
+    if (u_loop_enabled && u_loop_end_sec > u_loop_start_sec) {
+        float lx1 = timeToScreenX(u_loop_start_sec);
+        float lx2 = timeToScreenX(u_loop_end_sec);
+        if (lx2 >= ruler_min.x && lx1 <= ruler_max.x) {
+            float clx1 = std::max(lx1, ruler_min.x);
+            float clx2 = std::min(lx2, ruler_max.x);
+            ImU32 loopFill = T.isLight ? IM_COL32(220, 48, 68, 86) : IM_COL32(236, 62, 82, 108);
+            ImU32 loopEdge = T.isLight ? IM_COL32(204, 38, 58, 245) : IM_COL32(252, 86, 104, 248);
+            draw->AddRectFilled(ImVec2(clx1, ruler_min.y + 1.0f), ImVec2(clx2, ruler_max.y - 1.0f), loopFill);
+            draw->AddRectFilled(ImVec2(clx1, ruler_min.y + 1.0f), ImVec2(clx2, ruler_min.y + 4.0f), loopEdge);
+            if (lx1 >= ruler_min.x - 2.0f && lx1 <= ruler_max.x + 2.0f) {
+                draw->AddRectFilled(ImVec2(lx1 - 1.0f, ruler_min.y + 1.0f), ImVec2(lx1 + 2.0f, ruler_max.y - 1.0f), loopEdge);
             }
-            else {
-                double majorTickSec = std::max(1e-6, (double)gridScale.majorSec);
-                targetSec = std::round(rawSec / majorTickSec) * majorTickSec;
+            if (lx2 >= ruler_min.x - 2.0f && lx2 <= ruler_max.x + 2.0f) {
+                draw->AddRectFilled(ImVec2(lx2 - 2.0f, ruler_min.y + 1.0f), ImVec2(lx2 + 1.0f, ruler_max.y - 1.0f), loopEdge);
             }
         }
+    }
+    draw->PopClipRect();
+
+    // 재생 헤드 탐색용 고정밀(double) 스냅 계산: 선택된 Snap 단위(None/Line/Cell/1/6..Bar/Step/Frame/Sec)를 100% 반영
+    auto computeSeekFrameFromScreenX = [&](float sx, bool altBypass) -> ma_uint64 {
+        double rawSec = std::max(0.0, (double)u_timeline_scroll_x + ((double)sx - (double)track_area_x) / std::max(1.0, (double)u_timeline_zoom));
+        double targetSec = SnapTimelineTimeDouble(rawSec, altBypass);
         double sr = (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed));
         return (ma_uint64)std::max<long long>(0LL, std::llround(std::max(0.0, targetSec) * sr));
     };
 
     ImGui::SetCursorScreenPos(ruler_min);
     ImGui::InvisibleButton("##TimelineRulerBtn", ImVec2(track_area_w, ruler_h));
-    if (ImGui::IsItemHovered()) {
-        g_HoverHintText = "Ruler: Click to seek playhead (snaps to nearest Bar / Major Tick when Snap ON, hold Alt for free). Drag horizontally to scrub.";
+    bool rulerHovered = ImGui::IsItemHovered();
+    float loopStartScreenX = timeToScreenX(u_loop_start_sec);
+    float loopEndScreenX   = timeToScreenX(u_loop_end_sec);
+    bool nearLoopStartEdge = u_loop_enabled && (u_loop_end_sec > u_loop_start_sec) && (std::abs(io.MousePos.x - loopStartScreenX) <= 6.5f);
+    bool nearLoopEndEdge   = u_loop_enabled && (u_loop_end_sec > u_loop_start_sec) && (std::abs(io.MousePos.x - loopEndScreenX) <= 6.5f);
+
+    if (rulerHovered) {
+        g_HoverHintText = Tr(
+            "눈금자: 좌클릭/드래그 탐색(선택 Snap 단위 적용, Alt 해제) | Ctrl+좌드래그 또는 우드래그: 루프 구간 설정 | 경계 드래그: 루프 조절 | 더블클릭 또는 Ctrl+클릭: 루프 해제",
+            "Ruler: Left-click/drag to seek (uses Snap unit, Alt bypass) | Ctrl+Left-drag or Right-drag: Set Loop Region | Drag edges: Resize Loop | Double-click or Ctrl+Click: Clear Loop");
+        if (nearLoopStartEdge || nearLoopEndEdge) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        }
     }
+
     static float rulerClickStartX = 0.0f;
     static bool rulerScrubbing = false;
     static ma_uint64 rulerLastAppliedFrame = UINT64_MAX;
-    if (ImGui::IsItemActivated()) {
-        rulerClickStartX = io.MousePos.x;
+    static int rulerLoopDragMode = 0;   // 0: None, 1: Create Loop, 2: Resize Start, 3: Resize End
+    static bool rulerLoopFromCtrlLeft = false;
+    static float rulerLoopAnchorSec = 0.0f;
+    static float rulerLoopMouseStartX = 0.0f;
+
+    if (rulerHovered && ImGui::IsMouseDoubleClicked(0)) {
+        if (u_loop_enabled) {
+            u_loop_enabled = false;
+            SyncAudioPlaybackSpans();
+            RecordUndoHistoryIfChanged();
+        }
+        rulerLoopDragMode = 0;
         rulerScrubbing = false;
-        ma_uint64 targetFrame = computeSeekFrameFromScreenX(io.MousePos.x, io.KeyAlt);
-        timeline_pos.store(targetFrame, std::memory_order_relaxed);
-        rulerLastAppliedFrame = targetFrame;
     }
-    else if (ImGui::IsItemActive()) {
+    else if (rulerHovered && ImGui::IsMouseClicked(1)) {
+        rulerLoopDragMode = 1;
+        rulerLoopFromCtrlLeft = false;
+        rulerLoopMouseStartX = io.MousePos.x;
+        rulerLoopAnchorSec = (float)SnapTimelineTimeDouble(screenXToTime(io.MousePos.x), io.KeyAlt);
+    }
+    else if (ImGui::IsItemActivated()) {
+        if (nearLoopStartEdge) {
+            rulerLoopDragMode = 2;
+            rulerLoopFromCtrlLeft = false;
+            rulerLoopMouseStartX = io.MousePos.x;
+        }
+        else if (nearLoopEndEdge) {
+            rulerLoopDragMode = 3;
+            rulerLoopFromCtrlLeft = false;
+            rulerLoopMouseStartX = io.MousePos.x;
+        }
+        else if (io.KeyCtrl) {
+            rulerLoopDragMode = 1;
+            rulerLoopFromCtrlLeft = true;
+            rulerLoopMouseStartX = io.MousePos.x;
+            rulerLoopAnchorSec = (float)SnapTimelineTimeDouble(screenXToTime(io.MousePos.x), io.KeyAlt);
+        }
+        else {
+            rulerLoopDragMode = 0;
+            rulerClickStartX = io.MousePos.x;
+            rulerScrubbing = false;
+            ma_uint64 targetFrame = computeSeekFrameFromScreenX(io.MousePos.x, io.KeyAlt);
+            timeline_pos.store(targetFrame, std::memory_order_relaxed);
+            rulerLastAppliedFrame = targetFrame;
+        }
+    }
+    else if (ImGui::IsItemActive() && rulerLoopDragMode == 0) {
         if (!rulerScrubbing && std::abs(io.MousePos.x - rulerClickStartX) >= 6.0f) {
             rulerScrubbing = true;
         }
@@ -1875,8 +1969,60 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             }
         }
     }
-    else {
+    else if (rulerLoopDragMode == 0) {
         rulerScrubbing = false;
+    }
+
+    if (rulerLoopDragMode == 1) {
+        bool dragging = rulerLoopFromCtrlLeft ? ImGui::IsMouseDown(0) : ImGui::IsMouseDown(1);
+        if (dragging) {
+            if (std::abs(io.MousePos.x - rulerLoopMouseStartX) >= 4.0f) {
+                float curSec = (float)SnapTimelineTimeDouble(screenXToTime(io.MousePos.x), io.KeyAlt);
+                float a = std::min(rulerLoopAnchorSec, curSec);
+                float b = std::max(rulerLoopAnchorSec, curSec);
+                if (b - a >= 0.05f) {
+                    u_loop_enabled = true;
+                    u_loop_start_sec = a;
+                    u_loop_end_sec = b;
+                    SyncAudioPlaybackSpans();
+                }
+            }
+        }
+        else {
+            if (std::abs(io.MousePos.x - rulerLoopMouseStartX) < 4.0f && rulerLoopFromCtrlLeft && u_loop_enabled) {
+                u_loop_enabled = false;
+                SyncAudioPlaybackSpans();
+            }
+            rulerLoopDragMode = 0;
+            SyncAudioPlaybackSpans();
+            RecordUndoHistoryIfChanged();
+        }
+    }
+    else if (rulerLoopDragMode == 2) {
+        if (ImGui::IsMouseDown(0)) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            float s = (float)SnapTimelineTimeDouble(screenXToTime(io.MousePos.x), io.KeyAlt);
+            u_loop_start_sec = std::clamp(s, 0.0f, std::max(0.0f, u_loop_end_sec - 0.05f));
+            SyncAudioPlaybackSpans();
+        }
+        else {
+            rulerLoopDragMode = 0;
+            SyncAudioPlaybackSpans();
+            RecordUndoHistoryIfChanged();
+        }
+    }
+    else if (rulerLoopDragMode == 3) {
+        if (ImGui::IsMouseDown(0)) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            float e = (float)SnapTimelineTimeDouble(screenXToTime(io.MousePos.x), io.KeyAlt);
+            u_loop_end_sec = std::max(u_loop_start_sec + 0.05f, e);
+            SyncAudioPlaybackSpans();
+        }
+        else {
+            rulerLoopDragMode = 0;
+            SyncAudioPlaybackSpans();
+            RecordUndoHistoryIfChanged();
+        }
     }
 
     // 3) 범용 트랙 레인 및 클립 / 고해상도 파형 / 매끄러운 오토메이션 곡선 렌더링
@@ -1925,10 +2071,25 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         return std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f);
     };
 
+    SanitizeTrackGroupFlags();
+
     float totalTracksHeight = 0.0f;
-    for (const auto& t : g_PlaylistTracks) totalTracksHeight += t.height;
+    for (int ti = 0; ti < (int)g_PlaylistTracks.size(); ++ti) {
+        if (!IsTrackHiddenByCollapsedGroup(ti)) totalTracksHeight += g_PlaylistTracks[ti].height;
+    }
     float maxScrollY = std::max(0.0f, totalTracksHeight - track_area_h + 24.0f);
     u_timeline_scroll_y = std::clamp(u_timeline_scroll_y, 0.0f, maxScrollY);
+
+    auto getTrackScreenRect = [&](int targetIdx, float& outTop, float& outHeight) -> bool {
+        if (targetIdx < 0 || targetIdx >= (int)g_PlaylistTracks.size() || IsTrackHiddenByCollapsedGroup(targetIdx)) return false;
+        float sy = track_area_y - u_timeline_scroll_y;
+        for (int k = 0; k < targetIdx; ++k) {
+            if (!IsTrackHiddenByCollapsedGroup(k)) sy += g_PlaylistTracks[k].height;
+        }
+        outTop = sy;
+        outHeight = g_PlaylistTracks[targetIdx].height;
+        return true;
+    };
 
     ImVec2 tracks_clip_min = ImVec2(canvas_pos.x, track_area_y);
     ImVec2 tracks_clip_max = ImVec2(canvas_pos.x + canvas_avail.x, canvas_pos.y + canvas_avail.y);
@@ -1938,58 +2099,95 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
     bool edgeHoveredAny = false;
     bool autoPointHoveredAny = false;
     bool openTrackHeaderPopup = false;
+    static bool openRenameTrackModal = false;
+    static int renameTrackTargetIdx = -1;
+    static char renameTrackBuf[128] = "";
 
     float cur_y = track_area_y - u_timeline_scroll_y;
     for (int tIdx = 0; tIdx < (int)g_PlaylistTracks.size(); ++tIdx) {
+        if (IsTrackHiddenByCollapsedGroup(tIdx)) continue;
         PlaylistTrack& tr = g_PlaylistTracks[tIdx];
         float th = tr.height;
         if (cur_y + th < track_area_y) { cur_y += th; continue; }
         if (cur_y > tracks_clip_max.y) break;
+
+        bool effDisabled = IsTrackEffectivelyDisabled(tIdx);
+        bool effMuted = IsTrackEffectivelyMuted(tIdx);
+        bool isGrpParent = IsTrackGroupParent(tIdx);
+        bool isGrpChild = tr.groupedWithAbove;
 
         bool trackHasAudio = false;
         for (const auto& c : g_PlaylistClips) {
             if (c.trackIdx == tIdx && c.clipType == CLIP_AUDIO) { trackHasAudio = true; break; }
         }
 
+        float grpIndent = isGrpChild ? 14.0f : 0.0f;
         ImVec2 h_min = ImVec2(canvas_pos.x, cur_y);
         ImVec2 h_max = ImVec2(track_area_x, cur_y + th);
-        ImU32 hdrBg = tr.disabled ? T.canvasBg : T.panelBg;
-        DrawGlassPanelSurface(draw, h_min, h_max, hdrBg, T.border, 0.0f, tr.disabled ? (uint8_t)(T.sheenAlpha / 2) : T.sheenAlpha);
+        ImU32 hdrBg = effDisabled ? T.canvasBg : T.panelBg;
+        DrawGlassPanelSurface(draw, h_min, h_max, hdrBg, T.border, 0.0f, effDisabled ? (uint8_t)(T.sheenAlpha / 2) : T.sheenAlpha);
 
-        if (tr.disabled) {
+        // Part 2-2: 그룹화된 하위 트랙 좌측 들여쓰기 + 계층 브랜치 연결선
+        if (isGrpChild) {
+            ImU32 branchCol = (T.accent & 0x00FFFFFF) | (T.isLight ? 0x9C000000 : 0x8E000000);
+            float bx = h_min.x + 8.0f;
+            float midY = h_min.y + 15.0f;
+            bool hasNextChild = (tIdx + 1 < (int)g_PlaylistTracks.size() && g_PlaylistTracks[tIdx + 1].groupedWithAbove);
+            draw->AddLine(ImVec2(bx, h_min.y), ImVec2(bx, hasNextChild ? h_max.y : midY), branchCol, 1.2f);
+            draw->AddLine(ImVec2(bx, midY), ImVec2(bx + 7.0f, midY), branchCol, 1.2f);
+        }
+
+        float nameStartX = h_min.x + 10.0f + grpIndent + (isGrpParent ? 20.0f : 0.0f);
+        if (effDisabled) {
             std::string disName = tr.name + " [OFF]";
-            draw->AddText(ImVec2(h_min.x + 10.0f, h_min.y + 8.0f), T.textDisabled, disName.c_str());
+            draw->AddText(ImVec2(nameStartX, h_min.y + 8.0f), T.textDisabled, disName.c_str());
         }
         else {
-            draw->AddText(ImVec2(h_min.x + 10.0f, h_min.y + 8.0f), T.textPrimary, tr.name.c_str());
+            draw->AddText(ImVec2(nameStartX, h_min.y + 8.0f), T.textPrimary, tr.name.c_str());
         }
 
-        // 트랙 헤더 우클릭 시 컨텍스트 메뉴 요청 (Disable/Enable, Insert Below, Delete)
+        // 트랙 헤더 우클릭(컨텍스트 메뉴) & 이름 영역 더블클릭(즉시 Rename)
         float visHdrTop = std::max(h_min.y, track_area_y);
         float visHdrBot = std::min(h_max.y, tracks_clip_max.y);
-        if (ImGui::IsMouseClicked(1) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)
+        bool inTrackHdrRect = (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)
             && io.MousePos.x >= h_min.x && io.MousePos.x < h_max.x
-            && io.MousePos.y >= visHdrTop && io.MousePos.y <= visHdrBot) {
+            && io.MousePos.y >= visHdrTop && io.MousePos.y <= visHdrBot);
+        if (inTrackHdrRect && ImGui::IsMouseClicked(1)) {
             ctxTrackIdx = tIdx;
             openTrackHeaderPopup = true;
         }
+        if (inTrackHdrRect && ImGui::IsMouseDoubleClicked(0) && io.MousePos.y < h_min.y + 28.0f && io.MousePos.x >= nameStartX - 2.0f) {
+            renameTrackTargetIdx = tIdx;
+            snprintf(renameTrackBuf, sizeof(renameTrackBuf), "%s", tr.name.c_str());
+            openRenameTrackModal = true;
+        }
 
         ImGui::PushID(8000 + tIdx);
+        // 부모 트랙 접기/펼치기 화살표 버튼 (고정 크기 17x17)
+        if (isGrpParent && h_min.y + 6.0f >= track_area_y - 2.0f && h_min.y + 24.0f <= tracks_clip_max.y + 2.0f) {
+            ImGui::SetCursorScreenPos(ImVec2(h_min.x + 8.0f + grpIndent, h_min.y + 6.0f));
+            if (DrawStudioButton(tr.groupCollapsed ? ">##GrpExp" : "v##GrpExp", !tr.groupCollapsed, ImVec2(17.0f, 17.0f), BTN_TOOL,
+                Tr("하위 그룹 트랙 접기/펼치기", "Collapse or expand grouped child tracks."))) {
+                tr.groupCollapsed = !tr.groupCollapsed;
+                RecordUndoHistoryIfChanged();
+            }
+        }
         float hdr_btn_y = h_min.y + 32.0f;
         if (hdr_btn_y >= track_area_y - 2.0f && hdr_btn_y + 22.0f <= tracks_clip_max.y + 2.0f) {
-            ImGui::SetCursorScreenPos(ImVec2(h_min.x + 10.0f, hdr_btn_y));
-            if (DrawStudioButton("M", tr.muted, ImVec2(28, 22), BTN_MUTE,
-                Tr("이 트랙을 음소거합니다.", "Mute this track."), !tr.disabled)) {
-                tr.muted = !tr.muted; RecordUndoHistoryIfChanged();
+            ImGui::SetCursorScreenPos(ImVec2(h_min.x + 10.0f + grpIndent, hdr_btn_y));
+            if (DrawStudioButton("M", effMuted, ImVec2(26, 22), BTN_MUTE,
+                Tr("이 트랙(및 하위 그룹)을 음소거합니다.", "Mute this track (and grouped children)."), !effDisabled)) {
+                tr.muted = !tr.muted; SyncAudioPlaybackSpans(); RecordUndoHistoryIfChanged();
             }
-            ImGui::SameLine(0, 4.0f);
-            if (DrawStudioButton("S", tr.solo, ImVec2(28, 22), BTN_STATE,
-                Tr("이 트랙만 솔로로 재생합니다.", "Solo this track."), !tr.disabled)) {
-                tr.solo = !tr.solo; RecordUndoHistoryIfChanged();
+            ImGui::SameLine(0, 3.0f);
+            if (DrawStudioButton("S", tr.solo, ImVec2(26, 22), BTN_STATE,
+                Tr("이 트랙만 솔로로 재생합니다.", "Solo this track."), !effDisabled)) {
+                tr.solo = !tr.solo; SyncAudioPlaybackSpans(); RecordUndoHistoryIfChanged();
             }
-            ImGui::SameLine(0, 6.0f);
-            if (DrawStudioButton("+ Clip", false, ImVec2(64, 22), BTN_ACTION,
-                Tr("이 범용 트랙에 오디오·비디오·이미지·오토메이션 클립을 추가합니다.", "Insert Audio, Video, Image, or Automation clip into this universal track."), !tr.disabled)) {
+            ImGui::SameLine(0, 5.0f);
+            float addBtnW = isGrpChild ? 54.0f : 62.0f;
+            if (DrawStudioButton("+ Clip", false, ImVec2(addBtnW, 22), BTN_ACTION,
+                Tr("이 범용 트랙에 오디오·비디오·이미지·오토메이션 클립을 추가합니다.", "Insert Audio, Video, Image, or Automation clip into this universal track."), !effDisabled)) {
                 addMediaTrackTarget = tIdx;
                 ImGui::OpenPopup("UniversalTrackInsertPopup");
             }
@@ -1997,7 +2195,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
 
         // 오디오 트랙 헤더 우측 실시간 스테레오 레벨 미터 (-60~0dB 고정 다단 그라데이션 + 피크 홀드, 라벨 없음)
         if (trackHasAudio && tIdx < MAX_TRACK_METERS) {
-            bool meterMuted = tr.disabled || tr.muted || (anyTrackSoloActive && !tr.solo);
+            bool meterMuted = effDisabled || effMuted || (anyTrackSoloActive && !tr.solo);
             float dt = std::clamp(io.DeltaTime, 0.0f, 0.1f);
             float rawL = meterMuted ? 0.0f : g_TrackMeters[tIdx].peakL.load(std::memory_order_relaxed);
             float rawR = meterMuted ? 0.0f : g_TrackMeters[tIdx].peakR.load(std::memory_order_relaxed);
@@ -2106,15 +2304,15 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) { ImGui::CloseCurrentPopup(); }
             ImGui::TextColored(ColU32ToVec4(T.accent), "Insert into %s", tr.name.c_str());
             ImGui::Separator();
-            if (ImGui::MenuItem("Load Audio Clip...")) {
+            if (ImGui::MenuItem(Tr("오디오 클립 가져오기...", "Import Audio Clip..."))) {
                 g_TargetTrackForNewMedia = addMediaTrackTarget;
                 RequestOpenFileAsync(1, "Audio Files (*.wav;*.mp3;*.flac;*.ogg;*.m4a)\0*.wav;*.mp3;*.flac;*.ogg;*.m4a;*.aac\0All Files (*.*)\0*.*\0");
             }
-            if (ImGui::MenuItem("Load Background Image Clip...")) {
+            if (ImGui::MenuItem(Tr("이미지 클립 가져오기...", "Import Image Clip..."))) {
                 g_TargetTrackForNewMedia = addMediaTrackTarget;
                 RequestOpenFileAsync(2, "Image\0*.jpg;*.jpeg;*.png;*.bmp;*.webp\0");
             }
-            if (ImGui::MenuItem("Load Background Video Clip...")) {
+            if (ImGui::MenuItem(Tr("비디오 클립 가져오기...", "Import Video Clip..."))) {
                 g_TargetTrackForNewMedia = addMediaTrackTarget;
                 RequestOpenFileAsync(3, "Video\0*.mp4;*.avi;*.mov;*.mkv;*.webm\0");
             }
@@ -2266,10 +2464,17 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 draw->AddLine(ImVec2(c_min.x + 4.0f, c_min.y + 1.0f), ImVec2(c_max.x - 4.0f, c_min.y + 1.0f), T.topHighlight, 1.0f);
                 draw->AddLine(ImVec2(c_min.x + 1.0f, c_min.y + ch_bar), ImVec2(c_max.x - 1.0f, c_min.y + ch_bar), T.outerRim, 1.0f);
             }
-            draw->AddRect(ImVec2(c_min.x + 1.0f, c_min.y + 1.0f), ImVec2(c_max.x - 1.0f, c_max.y - 1.0f), clipRim, 3.5f, 0, 1.0f);
-            bool isSelectedClip = (clip.id == g_SelectedTimelineClipId);
-            ImU32 outerBorderCol = isDeleteTargetHover ? T.clipDeleteWarn : (isSelectedClip ? T.accent : T.outerRim);
-            float outerBorderThk = isDeleteTargetHover ? 2.2f : (isSelectedClip ? 2.0f : 1.0f);
+            bool isSelectedClip = IsClipSelected(clip.id);
+            if (!isSelectedClip && !isDeleteTargetHover) {
+                draw->AddRect(ImVec2(c_min.x + 1.0f, c_min.y + 1.0f), ImVec2(c_max.x - 1.0f, c_max.y - 1.0f), clipRim, 3.5f, 0, 1.0f);
+            }
+            if (isSelectedClip && !isDeleteTargetHover) {
+                ImU32 selTint = T.isLight ? IM_COL32(226, 62, 82, 36) : IM_COL32(242, 74, 94, 44);
+                draw->AddRectFilled(c_min, c_max, selTint, 4.5f);
+            }
+            ImU32 selBorderCol = T.isLight ? IM_COL32(208, 44, 64, 240) : IM_COL32(248, 92, 110, 245);
+            ImU32 outerBorderCol = isDeleteTargetHover ? T.clipDeleteWarn : (isSelectedClip ? selBorderCol : T.outerRim);
+            float outerBorderThk = isDeleteTargetHover ? 1.8f : (isSelectedClip ? 1.2f : 1.0f);
             draw->AddRect(c_min, c_max, outerBorderCol, 4.5f, 0, outerBorderThk);
 
             draw->PushClipRect(
@@ -2283,8 +2488,21 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             float body_bot = c_max.y - 2.0f;
             float body_h = std::max(10.0f, body_bot - body_top);
 
-            // 고해상도 다단계 LOD + 픽셀 단위 직접 PCM 스캔 + 초확대 연속 폴리라인 오디오 파형
-            if (clip.clipType == CLIP_AUDIO && mediaDurationSec > 0.01f && (!fullAudioPCM.empty() || !waveformPeaks.empty())) {
+            // 다중 오디오 클립 독립 파형 캐시 조회 + 고해상도 다단계 LOD + 픽셀 단위 직접 PCM 스캔 + 초확대 연속 폴리라인
+            if (clip.clipType == CLIP_AUDIO) {
+                std::shared_ptr<AudioAssetBuffer> clipAsset = GetCachedAudioAsset(clip.mediaPath);
+                const std::vector<float>* pcmPtr = (clipAsset && !clipAsset->pcm.empty()) ? &clipAsset->pcm : (!fullAudioPCM.empty() ? &fullAudioPCM : nullptr);
+                const std::vector<WaveformLodLevel>* lodsPtr = (clipAsset && !clipAsset->lods.empty()) ? &clipAsset->lods : (!g_WaveformLods.empty() ? &g_WaveformLods : nullptr);
+                const std::vector<WaveformPeak>* peaksPtr = (clipAsset && !clipAsset->peaks.empty()) ? &clipAsset->peaks : (!waveformPeaks.empty() ? &waveformPeaks : nullptr);
+                double assetDur = (clipAsset && clipAsset->durationSec > 0.01f) ? (double)clipAsset->durationSec : (double)mediaDurationSec;
+                double sr = (clipAsset && clipAsset->sampleRate > 0)
+                    ? (double)clipAsset->sampleRate
+                    : (double)std::max(1, decodedAudioSampleRate > 0 ? decodedAudioSampleRate : audioSampleRate.load(std::memory_order_relaxed));
+                size_t ch = (clipAsset && clipAsset->channels > 0) ? (size_t)clipAsset->channels : (size_t)std::max(1, audioChannels);
+                ma_uint64 totalFrames = (pcmPtr && !pcmPtr->empty()) ? (ma_uint64)(pcmPtr->size() / ch) : 0;
+                float gainVis = std::clamp(clip.gain, 0.0f, 2.0f);
+
+                if (assetDur > 0.01 && (pcmPtr || peaksPtr)) {
                 float mid_y = body_top + body_h * 0.5f;
                 float half_h = body_h * 0.45f;
                 draw->AddLine(ImVec2(c_min.x, mid_y), ImVec2(c_max.x, mid_y), T.waveZero, 1.0f);
@@ -2295,18 +2513,16 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
 
                 int px_start = (int)std::floor(std::max(c_min.x, l_min.x));
                 int px_end = (int)std::ceil(std::min(c_max.x, l_max.x));
-                double sr = (double)std::max(1, decodedAudioSampleRate > 0 ? decodedAudioSampleRate : audioSampleRate.load(std::memory_order_relaxed));
-                size_t ch = (size_t)std::max(1, audioChannels);
-                ma_uint64 totalFrames = (!fullAudioPCM.empty()) ? (ma_uint64)(fullAudioPCM.size() / ch) : 0;
                 double zoomD = std::max(1.0, (double)u_timeline_zoom);
                 double samplesPerPx = sr / zoomD;
 
                 auto readMonoSample = [&](ma_uint64 fIdx) -> float {
+                    if (!pcmPtr) return 0.0f;
                     size_t idx = (size_t)fIdx * ch;
-                    if (idx >= fullAudioPCM.size()) return 0.0f;
-                    float L = fullAudioPCM[idx];
-                    float R = (ch > 1 && idx + 1 < fullAudioPCM.size()) ? fullAudioPCM[idx + 1] : L;
-                    return (L + R) * 0.5f;
+                    if (idx >= pcmPtr->size()) return 0.0f;
+                    float L = (*pcmPtr)[idx];
+                    float R = (ch > 1 && idx + 1 < pcmPtr->size()) ? (*pcmPtr)[idx + 1] : L;
+                    return std::clamp((L + R) * 0.5f * gainVis, -1.0f, 1.0f);
                 };
 
                 if (totalFrames > 0 && samplesPerPx <= 1.0) {
@@ -2339,7 +2555,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                     }
                 }
                 else if (totalFrames > 0 && samplesPerPx < 1024.0) {
-                    // 확대 뷰(픽셀당 1024샘플 미만): fullAudioPCM 원본에서 픽셀 열(px) 단위로 직접 Min/Max/RMS 계산
+                    // 확대 뷰(픽셀당 1024샘플 미만): PCM 원본에서 픽셀 열(px) 단위로 직접 Min/Max/RMS 계산
                     float prevLastSample = 0.0f;
                     bool hasPrevCol = false;
                     for (int px = px_start; px < px_end; ++px) {
@@ -2383,10 +2599,10 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                         draw->AddLine(ImVec2(xCol, y_top_rms), ImVec2(xCol, y_bot_rms), colRms, 1.0f);
                     }
                 }
-                else if (!g_WaveformLods.empty() && g_WaveformTotalFrames > 0) {
+                else if (lodsPtr && !lodsPtr->empty() && totalFrames > 0) {
                     // 축소 뷰: 픽셀당 샘플 수에 맞는 최적 LOD 레벨(64 / 512 / 4096) 선택
-                    const WaveformLodLevel* chosenLod = &g_WaveformLods.front();
-                    for (const auto& lvl : g_WaveformLods) {
+                    const WaveformLodLevel* chosenLod = &lodsPtr->front();
+                    for (const auto& lvl : *lodsPtr) {
                         if ((double)lvl.blockSize <= samplesPerPx * 0.5) {
                             chosenLod = &lvl;
                         }
@@ -2415,7 +2631,9 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                             sumRmsSq += r * r;
                             ++cnt;
                         }
-                        float rms = (cnt > 0) ? std::sqrt(sumRmsSq / (float)cnt) : 0.0f;
+                        mn = std::clamp(mn * gainVis, -1.0f, 1.0f);
+                        mx = std::clamp(mx * gainVis, -1.0f, 1.0f);
+                        float rms = (cnt > 0) ? std::clamp(std::sqrt(sumRmsSq / (float)cnt) * gainVis, 0.0f, 1.0f) : 0.0f;
                         float y_top_pk  = std::clamp(mid_y - mx * half_h, body_top, body_bot);
                         float y_bot_pk  = std::clamp(mid_y - mn * half_h, body_top, body_bot);
                         float y_top_rms = std::clamp(mid_y - rms * half_h, body_top, body_bot);
@@ -2427,24 +2645,27 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                         draw->AddLine(ImVec2(xCol, y_top_rms), ImVec2(xCol, y_bot_rms), colRms, 1.0f);
                     }
                 }
-                else if (!waveformPeaks.empty()) {
+                else if (peaksPtr && !peaksPtr->empty()) {
                     // 폴백 (기존 8192 버킷)
-                    int totalBuckets = (int)waveformPeaks.size();
+                    int totalBuckets = (int)peaksPtr->size();
                     for (int px = px_start; px < px_end; ++px) {
                         float t0 = screenXToTime((float)px) - clip.startTimeSec + clip.sourceOffsetSec;
                         float t1 = screenXToTime((float)(px + 1)) - clip.startTimeSec + clip.sourceOffsetSec;
-                        int b0 = (int)std::floor((t0 / mediaDurationSec) * totalBuckets);
-                        int b1 = (int)std::ceil((t1 / mediaDurationSec) * totalBuckets);
+                        int b0 = (int)std::floor((t0 / (float)assetDur) * totalBuckets);
+                        int b1 = (int)std::ceil((t1 / (float)assetDur) * totalBuckets);
                         if (b1 < 0 || b0 >= totalBuckets) continue;
                         b0 = std::clamp(b0, 0, totalBuckets - 1);
                         b1 = std::clamp(b1, b0, totalBuckets - 1);
 
                         float mn = 0.0f, mx = 0.0f, rms = 0.0f;
                         for (int b = b0; b <= b1; ++b) {
-                            mn = std::min(mn, waveformPeaks[b].minVal);
-                            mx = std::max(mx, waveformPeaks[b].maxVal);
-                            rms = std::max(rms, waveformPeaks[b].rmsVal);
+                            mn = std::min(mn, (*peaksPtr)[b].minVal);
+                            mx = std::max(mx, (*peaksPtr)[b].maxVal);
+                            rms = std::max(rms, (*peaksPtr)[b].rmsVal);
                         }
+                        mn = std::clamp(mn * gainVis, -1.0f, 1.0f);
+                        mx = std::clamp(mx * gainVis, -1.0f, 1.0f);
+                        rms = std::clamp(rms * gainVis, 0.0f, 1.0f);
                         float y_top_pk  = std::clamp(mid_y - mx * half_h, body_top, body_bot);
                         float y_bot_pk  = std::clamp(mid_y - mn * half_h, body_top, body_bot);
                         float y_top_rms = std::clamp(mid_y - rms * half_h, body_top, body_bot);
@@ -2454,17 +2675,39 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                         draw->AddLine(ImVec2(xCol, y_top_rms), ImVec2(xCol, y_bot_rms), colRms, 1.0f);
                     }
                 }
+                }
             }
             // 비디오 / 이미지 클립 안내 뱃지
             else if (clip.clipType == CLIP_IMAGE || clip.clipType == CLIP_VIDEO) {
-                const char* badge = (clip.clipType == CLIP_VIDEO) ? "[VIDEO STREAM]" : "[STILL IMAGE]";
+                const char* badge = (clip.clipType == CLIP_VIDEO) ? "[VIDEO MEDIA]" : "[STILL IMAGE]";
                 draw->AddText(ImVec2(c_min.x + 8.0f, body_top + body_h * 0.5f - 7.0f), T.textSecondary, badge);
             }
-            // 초고밀도 매끄러운 오토메이션 곡선 (StudioThemePalette 전용 Curve/Handle 토큰 사용)
+            // Part 2-1: 씬 레이어(Form / Solid / Adjustment / Pre-Comp) 타임라인 클립 뱃지
+            else if (clip.clipType == CLIP_LAYER) {
+                const char* lBadge = "[SCENE LAYER]";
+                int ci = FindCompositionIndexById(clip.linkedCompId);
+                if (ci >= 0 && ci < (int)g_Compositions.size()) {
+                    const auto& lVec = (ci == g_ActiveCompIdx) ? g_FormLayers : g_Compositions[ci].layers;
+                    for (const auto& sl : lVec) {
+                        if (sl.layerId == clip.linkedLayerId) {
+                            if (sl.layerType == LAYER_FORM) lBadge = "[FORM LAYER]";
+                            else if (sl.layerType == LAYER_SOLID) lBadge = "[SOLID LAYER]";
+                            else if (sl.layerType == LAYER_ADJUSTMENT) lBadge = "[ADJUSTMENT LAYER]";
+                            else if (sl.layerType == LAYER_PRECOMP) lBadge = "[PRE-COMP LAYER]";
+                            break;
+                        }
+                    }
+                }
+                draw->AddText(ImVec2(c_min.x + 8.0f, body_top + body_h * 0.5f - 7.0f), T.textSecondary, lBadge);
+            }
+            // 12단계 Part A-1: 오토메이션 곡선 슬림화(1.35px), 상/하 명암 대비 채움 & 저채도 반투명 링 텐션 핸들
             else if (clip.clipType == CLIP_AUTOMATION && !clip.points.empty()) {
                 ImDrawListFlags prevFlags = draw->Flags;
                 draw->Flags |= ImDrawListFlags_AntiAliasedLines;
-                ImU32 curveStrokeCol = isMutedClip ? T.textDisabled : T.clipAutoCurve;
+                ImU32 baseCurveRgb = (isMutedClip ? T.textDisabled : T.clipAutoCurve) & 0x00FFFFFF;
+                ImU32 curveStrokeCol = baseCurveRgb | (isMutedClip ? 0x99000000 : 0xEB000000);
+                ImU32 belowFillCol   = baseCurveRgb | (isMutedClip ? 0x18000000 : (T.isLight ? 0x42000000 : 0x44000000));
+                ImU32 aboveShadeCol  = T.isLight ? IM_COL32(18, 22, 30, 16) : IM_COL32(4, 6, 10, 20);
 
                 bool clipAutoHandleHovered = false;
                 bool mouseInTracks = (io.MousePos.x >= track_area_x && io.MousePos.x <= track_area_x + track_area_w &&
@@ -2486,13 +2729,17 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                         float v_norm = EvaluateCurveSegment(u, p0.valueNorm, p1.valueNorm, p1.tension, p1.mode);
                         polyPts[s] = ImVec2(timeToScreenX(clip.startTimeSec + t_sec), body_bot - v_norm * body_h);
                         if (s > 0) {
-                            ImVec2 q[4] = { ImVec2(polyPts[s - 1].x, body_bot), polyPts[s - 1], polyPts[s], ImVec2(polyPts[s].x, body_bot) };
-                            draw->AddConvexPolyFilled(q, 4, (T.clipAutoCurve & 0x00FFFFFF) | (T.isLight ? 0x1C000000 : 0x1A000000));
+                            // 곡선 아래쪽: 클립 고유 색상 기반 반투명 채움 (~26%)
+                            ImVec2 qBelow[4] = { ImVec2(polyPts[s - 1].x, body_bot), polyPts[s - 1], polyPts[s], ImVec2(polyPts[s].x, body_bot) };
+                            draw->AddConvexPolyFilled(qBelow, 4, belowFillCol);
+                            // 곡선 위쪽: 은은하게 어두운 반투명 음영 (~6-8%)으로 상/하 명암 경계 대비 강화
+                            ImVec2 qAbove[4] = { ImVec2(polyPts[s - 1].x, body_top), ImVec2(polyPts[s].x, body_top), polyPts[s], polyPts[s - 1] };
+                            draw->AddConvexPolyFilled(qAbove, 4, aboveShadeCol);
                         }
                     }
-                    draw->AddPolyline(polyPts.data(), steps + 1, curveStrokeCol, 0, 2.0f);
+                    draw->AddPolyline(polyPts.data(), steps + 1, curveStrokeCol, 0, 1.35f);
 
-                    // 두 포인트 정중앙의 텐션 핸들 (StudioThemePalette clipAutoHandle + 호버/드래그 시 Accent)
+                    // 텐션 핸들: 평소에는 테마/클립에 녹아드는 저채도 반투명 링(1.0px), 호버/드래그 시에만 선명히 점등
                     float mid_t = (p0.timeOffsetSec + p1.timeOffsetSec) * 0.5f;
                     float mid_v = EvaluateCurveSegment(0.5f, p0.valueNorm, p1.valueNorm, p1.tension, p1.mode);
                     ImVec2 tension_pos = ImVec2(timeToScreenX(clip.startTimeSec + mid_t), body_bot - mid_v * body_h);
@@ -2502,19 +2749,25 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                     bool tHi = tHov || tDrag;
                     if (tHov) { tensionHoveredAny = true; clipAutoHandleHovered = true; }
 
-                    ImU32 tFill = tHi
-                        ? ((T.tintAccentBg & 0x00FFFFFF) | 0xEC000000)
-                        : ((T.depth3 & 0x00FFFFFF) | 0xDC000000);
-                    ImU32 tRing = tHi ? T.accent : T.clipAutoHandle;
-                    draw->AddCircleFilled(tension_pos, tHi ? 5.0f : 4.1f, tFill, 16);
-                    draw->AddCircle(tension_pos, tHi ? 5.0f : 4.1f, tRing, 16, tHi ? 2.0f : 1.5f);
+                    ImU32 idleRing = T.isLight
+                        ? ((T.textSecondary & 0x00FFFFFF) | 0x82000000)
+                        : (baseCurveRgb | 0x7A000000);
+                    ImU32 idleFill = T.isLight
+                        ? ((T.panelBg & 0x00FFFFFF) | 0x62000000)
+                        : ((T.canvasBg & 0x00FFFFFF) | 0x78000000);
+                    ImU32 hiFill = (T.tintAccentBg & 0x00FFFFFF) | 0xDC000000;
+                    ImU32 hiRing = T.accent;
+
+                    float rRing = tHi ? 4.8f : 3.7f;
+                    draw->AddCircleFilled(tension_pos, rRing, tHi ? hiFill : idleFill, 16);
+                    draw->AddCircle(tension_pos, rRing, tHi ? hiRing : idleRing, 16, tHi ? 1.6f : 1.0f);
                     if (tHi) {
                         draw->AddCircleFilled(tension_pos, 1.8f, T.accent, 12);
                     }
                 }
                 draw->Flags = prevFlags;
 
-                // 제어점(Control Points) 렌더링 + Del 도구 호버 시 경고색 하이라이트
+                // 제어점(Control Points) 렌더링 (얇고 정교한 크기 + Del 도구 호버 시 경고색 하이라이트)
                 for (size_t p = 0; p < clip.points.size(); ++p) {
                     const auto& pt = clip.points[p];
                     ImVec2 pt_pos = ImVec2(timeToScreenX(clip.startTimeSec + pt.timeOffsetSec), body_bot - pt.valueNorm * body_h);
@@ -2522,10 +2775,10 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                     bool ptHov = mouseInTracks && (pdSq <= 72.25f);
                     if (ptHov) { autoPointHoveredAny = true; clipAutoHandleHovered = true; }
                     bool ptDelWarn = (ptHov && u_playlist_tool == 3);
-                    ImU32 ptFill = ptDelWarn ? T.clipDeleteWarn : T.clipAutoCurve;
-                    ImU32 ptRim  = ptDelWarn ? T.textPrimary : (ptHov ? T.playheadColor : T.clipAutoHandle);
-                    draw->AddCircleFilled(pt_pos, ptHov ? 6.2f : 5.4f, ptFill, 16);
-                    draw->AddCircle(pt_pos, ptHov ? 6.2f : 5.4f, ptRim, 16, 1.8f);
+                    ImU32 ptFill = ptDelWarn ? T.clipDeleteWarn : (baseCurveRgb | 0xEA000000);
+                    ImU32 ptRim  = ptDelWarn ? T.textPrimary : (ptHov ? T.accent : ((T.textPrimary & 0x00FFFFFF) | 0xA8000000));
+                    draw->AddCircleFilled(pt_pos, ptHov ? 5.2f : 4.2f, ptFill, 16);
+                    draw->AddCircle(pt_pos, ptHov ? 5.2f : 4.2f, ptRim, 16, ptHov ? 1.6f : 1.15f);
                 }
 
                 if (!clipAutoHandleHovered && mouseInTracks &&
@@ -2539,7 +2792,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             }
             draw->PopClipRect();
         }
-        if (tr.disabled) {
+        if (effDisabled) {
             draw->AddRectFilled(l_min, l_max, T.isLight ? IM_COL32(212, 216, 226, 95) : IM_COL32(10, 11, 14, 120));
         }
         draw->PopClipRect();
@@ -2547,7 +2800,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
     }
     draw->PopClipRect();
 
-    // 트랙 헤더 우클릭 컨텍스트 메뉴 (Disable/Enable, Insert Track Below, Delete Track)
+    // 트랙 헤더 우클릭 컨텍스트 메뉴 (Rename, Group with above, Disable/Enable, Insert Below, Delete)
     if (openTrackHeaderPopup) {
         ImGui::OpenPopup("TrackHeaderCtxPopup");
     }
@@ -2558,6 +2811,22 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             ImGui::TextColored(ColU32ToVec4(T.accent), "%s", ctr.name.c_str());
             ImGui::Separator();
 
+            if (ImGui::MenuItem(Tr("트랙 이름 변경 (Rename Track)...", "Rename Track..."))) {
+                renameTrackTargetIdx = ctxTrackIdx;
+                snprintf(renameTrackBuf, sizeof(renameTrackBuf), "%s", ctr.name.c_str());
+                openRenameTrackModal = true;
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::MenuItem(ctr.groupedWithAbove
+                ? Tr("위 트랙과 그룹 해제 (Ungroup from above)", "Ungroup from above track")
+                : Tr("위 트랙과 그룹화 (Group with above track)", "Group with above track"),
+                nullptr, ctr.groupedWithAbove, ctxTrackIdx > 0)) {
+                ctr.groupedWithAbove = !ctr.groupedWithAbove;
+                SanitizeTrackGroupFlags();
+                SyncAudioPlaybackSpans();
+                RecordUndoHistoryIfChanged();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem(ctr.disabled
                 ? Tr("트랙 활성화 (Enable Track)", "Enable Track")
                 : Tr("트랙 비활성화 (Disable Track)", "Disable Track"))) {
@@ -2567,10 +2836,15 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             }
             if (ImGui::MenuItem(Tr("아래에 트랙 삽입 (Insert Track Below)", "Insert Track Below"))) {
                 int insertAt = ctxTrackIdx + 1;
-                g_PlaylistTracks.insert(g_PlaylistTracks.begin() + insertAt, { "Track " + std::to_string(insertAt + 1), 0, false, false, 64.0f, false });
+                PlaylistTrack newTr;
+                newTr.name = "Track " + std::to_string(insertAt + 1);
+                newTr.height = 64.0f;
+                newTr.groupedWithAbove = (insertAt < (int)g_PlaylistTracks.size() && g_PlaylistTracks[insertAt].groupedWithAbove);
+                g_PlaylistTracks.insert(g_PlaylistTracks.begin() + insertAt, newTr);
                 for (auto& c : g_PlaylistClips) {
                     if (c.trackIdx >= insertAt) c.trackIdx++;
                 }
+                SanitizeTrackGroupFlags();
                 RenumberDefaultTrackNames();
                 ResetTrackMeterUiState();
                 SyncAudioPlaybackSpans();
@@ -2582,6 +2856,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             bool canDeleteTrack = (g_PlaylistTracks.size() > 1);
             if (ImGui::MenuItem(Tr("트랙 삭제 (Delete Track)", "Delete Track"), nullptr, false, canDeleteTrack)) {
                 std::string removedName = ctr.name;
+                bool wasUnGroupedParent = !ctr.groupedWithAbove;
                 g_PlaylistClips.erase(
                     std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
                         [&](const PlaylistClip& c) { return c.trackIdx == ctxTrackIdx; }),
@@ -2590,6 +2865,10 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                     if (c.trackIdx > ctxTrackIdx) c.trackIdx--;
                 }
                 g_PlaylistTracks.erase(g_PlaylistTracks.begin() + ctxTrackIdx);
+                if (wasUnGroupedParent && ctxTrackIdx < (int)g_PlaylistTracks.size()) {
+                    g_PlaylistTracks[ctxTrackIdx].groupedWithAbove = false;
+                }
+                SanitizeTrackGroupFlags();
                 RenumberDefaultTrackNames();
                 activeDragMode = 0;
                 activeClipIdx = -1;
@@ -2601,6 +2880,43 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 g_SaveStatusText = std::string(Tr("트랙 삭제 및 재정렬 완료: ", "Deleted & Renumbered Track: ")) + removedName;
                 g_SaveStatusTimer = 2.0f;
             }
+        }
+        ImGui::EndPopup();
+    }
+
+    // Part 2-2: 트랙 이름 변경 모달 (Enter 확정, ESC 취소, hasCustomName 보호)
+    static bool focusRenameTrackInput = false;
+    if (openRenameTrackModal) {
+        ImGui::OpenPopup("Rename Track###RenameTrackModal");
+        openRenameTrackModal = false;
+        focusRenameTrackInput = true;
+    }
+    if (ImGui::BeginPopupModal("Rename Track###RenameTrackModal", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (renameTrackTargetIdx >= 0 && renameTrackTargetIdx < (int)g_PlaylistTracks.size()) {
+            ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("트랙 새 이름을 입력하세요:", "Enter new track name:"));
+            ImGui::SetNextItemWidth(240.0f);
+            if (focusRenameTrackInput) {
+                ImGui::SetKeyboardFocusHere();
+                focusRenameTrackInput = false;
+            }
+            bool enterPressed = ImGui::InputText("##RenameTrackInput", renameTrackBuf, sizeof(renameTrackBuf), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::Spacing();
+            if (enterPressed || DrawStudioButton(Tr("적용##RnTrOk", "Apply##RnTrOk"), false, ImVec2(100, 28), BTN_TRANSPORT)) {
+                std::string newName = renameTrackBuf;
+                if (!newName.empty()) {
+                    g_PlaylistTracks[renameTrackTargetIdx].name = newName;
+                    g_PlaylistTracks[renameTrackTargetIdx].hasCustomName = true;
+                    RecordUndoHistoryIfChanged();
+                }
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (DrawStudioButton(Tr("취소##RnTrCancel", "Cancel##RnTrCancel"), false, ImVec2(90, 28), BTN_DANGER) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        else {
+            ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
@@ -2666,6 +2982,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
     int hoveredTrackIdx = -1;
     float scan_y = track_area_y - u_timeline_scroll_y;
     for (int i = 0; i < (int)g_PlaylistTracks.size(); ++i) {
+        if (IsTrackHiddenByCollapsedGroup(i)) continue;
         if (mpos.y >= scan_y && mpos.y < scan_y + g_PlaylistTracks[i].height) {
             hoveredTrackIdx = i;
             break;
@@ -2699,9 +3016,9 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             int initialCount = (int)g_PlaylistClips.size();
             for (int cIdx = 0; cIdx < initialCount; ++cIdx) {
                 const auto& c = g_PlaylistClips[cIdx];
-                float trTop = track_area_y - u_timeline_scroll_y;
-                for (int k = 0; k < c.trackIdx && k < (int)g_PlaylistTracks.size(); ++k) trTop += g_PlaylistTracks[k].height;
-                float trBot = trTop + ((c.trackIdx >= 0 && c.trackIdx < (int)g_PlaylistTracks.size()) ? g_PlaylistTracks[c.trackIdx].height : 64.0f);
+                float trTop = 0.0f, trH = 64.0f;
+                if (!getTrackScreenRect(c.trackIdx, trTop, trH)) continue;
+                float trBot = trTop + trH;
 
                 bool trackHit = isSingleClickSlice
                     ? (c.trackIdx == hoveredTrackIdx)
@@ -2713,12 +3030,103 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                     }
                 }
             }
+            SyncAudioPlaybackSpans();
             RecordUndoHistoryIfChanged();
         }
     }
 
+    // 12단계 Part A-3 & A-4: 다중 선택 그룹 이동 원본 상태 + Ctrl+드래그 마키(Marquee) 선택 상태
+    struct MultiClipDragOrig {
+        int clipId = -1;
+        float origStartSec = 0.0f;
+        int origTrackIdx = 0;
+    };
+    static std::vector<MultiClipDragOrig> dragMultiOrig;
+    static int dragOrigLeadTrackIdx = 0;
+
+    static bool marqueeActive = false;
+    static bool marqueeAdditive = false;
+    static ImVec2 marqueeStartPos = ImVec2(0, 0);
+    static ImVec2 marqueeEndPos = ImVec2(0, 0);
+    static std::vector<int> marqueeBaseSelection;
+    static int marqueeClickHitClipId = -1;
+
+    g_HasActiveAlignGuide = false;
+
+    auto snapWithMagneticGuides = [&](float rawSec, float clipDur, bool checkEndEdge, bool altBypass, const std::vector<int>& ignoreIds) -> float {
+        rawSec = std::max(0.0f, rawSec);
+        if (altBypass) {
+            g_HasActiveAlignGuide = false;
+            return rawSec;
+        }
+        float threshSec = 8.0f / std::max(1.0f, u_timeline_zoom);
+        float bestDist = threshSec + 1e-4f;
+        float bestAlignedStart = rawSec;
+        float bestGuideSec = 0.0f;
+        bool foundMag = false;
+
+        auto testTarget = [&](float targetSec) {
+            float dStart = std::abs(rawSec - targetSec);
+            if (dStart <= threshSec && dStart < bestDist) {
+                bestDist = dStart;
+                bestAlignedStart = targetSec;
+                bestGuideSec = targetSec;
+                foundMag = true;
+            }
+            if (checkEndEdge && clipDur > 0.01f) {
+                float dEnd = std::abs((rawSec + clipDur) - targetSec);
+                if (dEnd <= threshSec && dEnd < bestDist) {
+                    bestDist = dEnd;
+                    bestAlignedStart = std::max(0.0f, targetSec - clipDur);
+                    bestGuideSec = targetSec;
+                    foundMag = true;
+                }
+            }
+        };
+
+        // 1) 현재 플레이헤드 위치
+        float phSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
+        testTarget(phSec);
+
+        // 2) 선택/드래그 중이지 않은 다른 모든 클립의 시작점·끝점
+        for (const auto& oc : g_PlaylistClips) {
+            bool ignored = false;
+            for (int iid : ignoreIds) { if (oc.id == iid) { ignored = true; break; } }
+            if (ignored) continue;
+            testTarget(oc.startTimeSec);
+            testTarget(oc.startTimeSec + oc.durationSec);
+        }
+
+        if (foundMag) {
+            g_HasActiveAlignGuide = true;
+            g_ActiveAlignGuideSec = bestGuideSec;
+            return std::max(0.0f, bestAlignedStart);
+        }
+        g_HasActiveAlignGuide = false;
+        return SnapTimelineTime(rawSec, false);
+    };
+
     if (bodyHovered && !wantSliceMode && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) {
         float clickSec = screenXToTime(mpos.x);
+
+        // 12단계 Part A-4: Ctrl + 좌클릭 드래그 마키 다중 선택 (Ctrl+Shift+드래그는 기존 선택에 추가)
+        if (ImGui::IsMouseClicked(0) && io.KeyCtrl) {
+            int ctrlHitClipId = -1;
+            for (int cIdx = (int)g_PlaylistClips.size() - 1; cIdx >= 0; --cIdx) {
+                const auto& c = g_PlaylistClips[cIdx];
+                if (c.trackIdx == hoveredTrackIdx && clickSec >= c.startTimeSec && clickSec <= c.startTimeSec + c.durationSec) {
+                    ctrlHitClipId = c.id;
+                    break;
+                }
+            }
+            marqueeActive = true;
+            marqueeAdditive = io.KeyShift;
+            marqueeStartPos = mpos;
+            marqueeEndPos = mpos;
+            marqueeBaseSelection = g_SelectedTimelineClipIds;
+            marqueeClickHitClipId = ctrlHitClipId;
+        }
+        else {
 
         // [최우선 Hit-Test] 오토메이션 포인트 및 텐션 핸들을 클립 경계/Trim 판정보다 항상 먼저 검사
         // ([D] Del 도구에서도 포인트 위 좌클릭 시 해당 포인트를 즉시 삭제하도록 허용)
@@ -2726,9 +3134,9 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         int priAutoPt = -1;
         int priAutoTensionPt = -1;
         if (hoveredTrackIdx >= 0 && hoveredTrackIdx < (int)g_PlaylistTracks.size() && u_playlist_tool != 4) {
-            float trTop = track_area_y - u_timeline_scroll_y;
-            for (int k = 0; k < hoveredTrackIdx; ++k) trTop += g_PlaylistTracks[k].height;
-            float trBot = trTop + g_PlaylistTracks[hoveredTrackIdx].height;
+            float trTop = 0.0f, trH = 64.0f;
+            if (getTrackScreenRect(hoveredTrackIdx, trTop, trH)) {
+            float trBot = trTop + trH;
             float ch_bar = 18.0f;
             float body_top = trTop + 2.0f + ch_bar + 2.0f;
             float body_bot = trBot - 4.0f;
@@ -2765,6 +3173,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                         }
                     }
                 }
+            }
             }
         }
 
@@ -2819,10 +3228,21 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
 
         if (hitClip != -1) {
             PlaylistClip& clip = g_PlaylistClips[hitClip];
-            g_SelectedTimelineClipId = clip.id;
-            float trTop = track_area_y - u_timeline_scroll_y;
-            for (int k = 0; k < clip.trackIdx; ++k) trTop += g_PlaylistTracks[k].height;
-            float trBot = trTop + g_PlaylistTracks[clip.trackIdx].height;
+            if (ImGui::IsMouseClicked(0) && io.KeyShift) {
+                ToggleClipSelection(clip.id);
+            }
+            else if (!IsClipSelected(clip.id)) {
+                SelectSingleClip(clip.id);
+            }
+            else {
+                g_SelectedTimelineClipId = clip.id;
+            }
+            if (clip.clipType == CLIP_LAYER) {
+                SelectSceneLayerForClip(clip);
+            }
+            float trTop = 0.0f, trH = 64.0f;
+            if (!getTrackScreenRect(clip.trackIdx, trTop, trH)) { trTop = track_area_y; trH = 64.0f; }
+            float trBot = trTop + trH;
             float ch_bar = 18.0f;
             float body_top = trTop + 2.0f + ch_bar + 2.0f;
             float body_bot = trBot - 4.0f;
@@ -2883,15 +3303,25 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 }
                 else if (inHeaderBar || clip.clipType != CLIP_AUTOMATION) {
                     activeClipIdx = hitClip;
-                    activeDragMode = 1; // Move Clip
+                    activeDragMode = 1; // Move Clip (단일 또는 다중 선택 그룹 동시 이동)
                     dragStartMouseSec = clickSec;
                     dragOrigStartSec = clip.startTimeSec;
                     dragOrigDurSec = clip.durationSec;
+                    dragOrigLeadTrackIdx = clip.trackIdx;
+                    dragMultiOrig.clear();
+                    for (const auto& sc : g_PlaylistClips) {
+                        if (IsClipSelected(sc.id)) {
+                            dragMultiOrig.push_back({ sc.id, sc.startTimeSec, sc.trackIdx });
+                        }
+                    }
+                    if (dragMultiOrig.empty()) {
+                        dragMultiOrig.push_back({ clip.id, clip.startTimeSec, clip.trackIdx });
+                    }
                 }
             }
         }
         else if (ImGui::IsMouseClicked(0)) {
-            g_SelectedTimelineClipId = -1;
+            ClearClipSelection();
             if (u_playlist_tool == 1 && hoveredTrackIdx >= 0) {
                 for (int cIdx = (int)g_PlaylistClips.size() - 1; cIdx >= 0; --cIdx) {
                     if (g_PlaylistClips[cIdx].trackIdx == hoveredTrackIdx) {
@@ -2899,6 +3329,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                         dup.id = g_NextClipId++;
                         dup.startTimeSec = SnapTimelineTime(clickSec, io.KeyAlt);
                         g_PlaylistClips.push_back(dup);
+                        SyncAudioPlaybackSpans();
                         RecordUndoHistoryIfChanged();
                         break;
                     }
@@ -2914,6 +3345,46 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             ImGui::OpenPopup("EmptyTrackSpacePopup");
         }
         } // end else (not priAutoPt / priAutoTensionPt)
+        } // end else (not Ctrl+Marquee)
+    }
+
+    // 12단계 Part A-4: Ctrl+드래그 마키 선택 영역 계산 & 얇은(1.2px) 선택 박스 렌더링
+    if (marqueeActive) {
+        marqueeEndPos = mpos;
+        float dragDist = std::hypot(marqueeEndPos.x - marqueeStartPos.x, marqueeEndPos.y - marqueeStartPos.y);
+        ImVec2 boxMin(std::min(marqueeStartPos.x, marqueeEndPos.x), std::min(marqueeStartPos.y, marqueeEndPos.y));
+        ImVec2 boxMax(std::max(marqueeStartPos.x, marqueeEndPos.x), std::max(marqueeStartPos.y, marqueeEndPos.y));
+
+        if (ImGui::IsMouseDown(0)) {
+            if (dragDist >= 4.0f) {
+                g_SelectedTimelineClipIds = marqueeAdditive ? marqueeBaseSelection : std::vector<int>{};
+                for (const auto& c : g_PlaylistClips) {
+                    float trTop = 0.0f, trH = 64.0f;
+                    if (!getTrackScreenRect(c.trackIdx, trTop, trH)) continue;
+                    float trBot = trTop + trH;
+                    float cx1 = timeToScreenX(c.startTimeSec);
+                    float cx2 = timeToScreenX(c.startTimeSec + c.durationSec);
+                    if (cx2 >= boxMin.x && cx1 <= boxMax.x && (trBot - 2.0f) >= boxMin.y && (trTop + 2.0f) <= boxMax.y) {
+                        AddClipToSelection(c.id);
+                    }
+                }
+                g_SelectedTimelineClipId = g_SelectedTimelineClipIds.empty() ? -1 : g_SelectedTimelineClipIds.back();
+
+                draw->PushClipRect(ImVec2(track_area_x, track_area_y), ImVec2(track_area_x + track_area_w, canvas_pos.y + canvas_avail.y), true);
+                ImU32 marqFill = (T.accent & 0x00FFFFFF) | (T.isLight ? 0x1E000000 : 0x24000000);
+                ImU32 marqLine = (T.accent & 0x00FFFFFF) | 0xD8000000;
+                draw->AddRectFilled(boxMin, boxMax, marqFill, 2.0f);
+                draw->AddRect(boxMin, boxMax, marqLine, 2.0f, 0, 1.0f);
+                draw->PopClipRect();
+            }
+        }
+        else {
+            if (dragDist < 4.0f && marqueeClickHitClipId >= 0) {
+                ToggleClipSelection(marqueeClickHitClipId);
+            }
+            marqueeActive = false;
+            marqueeClickHitClipId = -1;
+        }
     }
 
     if (ImGui::BeginPopup("TimelineClipCtxPopup")) {
@@ -2922,15 +3393,26 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         if (resolvedIdx >= 0 && resolvedIdx < (int)g_PlaylistClips.size()) {
             PlaylistClip& c = g_PlaylistClips[resolvedIdx];
             int cid = c.id;
-            ImGui::TextColored(ColU32ToVec4(T.accent), "%s", c.name.c_str());
+            int selCount = (int)g_SelectedTimelineClipIds.size();
+            if (selCount > 1 && IsClipSelected(cid)) {
+                ImGui::TextColored(ColU32ToVec4(T.accent), Tr("%d개 클립 선택됨 (%s)", "%d Clips Selected (%s)"), selCount, c.name.c_str());
+            }
+            else {
+                ImGui::TextColored(ColU32ToVec4(T.accent), "%s", c.name.c_str());
+            }
             ImGui::Separator();
-            if (ImGui::MenuItem(Tr("클립 복제 (Duplicate)", "Duplicate Clip"), "Ctrl+D")) {
-                DuplicateTimelineClipById(cid);
+            if (ImGui::MenuItem(selCount > 1 ? Tr("선택 클립 모두 복제 (Duplicate)", "Duplicate Selected Clips") : Tr("클립 복제 (Duplicate)", "Duplicate Clip"), "Ctrl+D")) {
+                if (selCount > 1 && IsClipSelected(cid)) DuplicateSelectedTimelineClips();
+                else DuplicateTimelineClipById(cid);
                 ImGui::CloseCurrentPopup();
             }
-            if (ImGui::MenuItem(Tr("재생 헤드 위치에서 분할 (Slice)", "Slice at Playhead"))) {
-                if (current_time_sec > c.startTimeSec + 0.05f && current_time_sec < c.startTimeSec + c.durationSec - 0.05f) {
+            if (ImGui::MenuItem(Tr("재생 헤드 위치에서 분할 (Split at Playhead)", "Split at Playhead"), "Ctrl+Shift+D")) {
+                if (selCount > 1 && IsClipSelected(cid)) {
+                    SplitSelectedClipsAtTime(current_time_sec);
+                }
+                else if (current_time_sec > c.startTimeSec + 0.02f && current_time_sec < c.startTimeSec + c.durationSec - 0.02f) {
                     SliceClipAtTime(resolvedIdx, current_time_sec);
+                    SyncAudioPlaybackSpans();
                     RecordUndoHistoryIfChanged();
                 }
                 ImGui::CloseCurrentPopup();
@@ -2941,6 +3423,24 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 RecordUndoHistoryIfChanged();
                 ImGui::CloseCurrentPopup();
             }
+            if (c.clipType == CLIP_AUDIO) {
+                ImGui::Separator();
+                float gainPct = c.gain * 100.0f;
+                ImGui::SetNextItemWidth(135.0f);
+                if (ImGui::SliderFloat(Tr("클립 게인##ClipGainCtx", "Clip Gain##ClipGainCtx"), &gainPct, 0.0f, 200.0f, "%.0f%%")) {
+                    c.gain = std::clamp(gainPct * 0.01f, 0.0f, 2.0f);
+                    SyncAudioPlaybackSpans();
+                }
+                if (ImGui::IsItemHovered() && io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    c.gain = 1.0f;
+                    ImGui::ClearActiveID();
+                    SyncAudioPlaybackSpans();
+                    RecordUndoHistoryIfChanged();
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    RecordUndoHistoryIfChanged();
+                }
+            }
             if ((c.clipType == CLIP_IMAGE || c.clipType == CLIP_VIDEO) && useBgImage) {
                 ImGui::Separator();
                 if (ImGui::MenuItem(Tr("미디어 크롭 / 비율 편집...", "Crop & Fit Media..."))) {
@@ -2949,12 +3449,13 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 }
             }
             ImGui::Separator();
-            if (ImGui::MenuItem(Tr("클립 삭제 (Delete)", "Delete Clip"), "Del")) {
+            if (ImGui::MenuItem(selCount > 1 ? Tr("선택 클립 모두 삭제 (Delete)", "Delete Selected Clips") : Tr("클립 삭제 (Delete)", "Delete Clip"), "Del")) {
                 activeDragMode = 0;
                 activeClipIdx = -1;
                 activePointIdx = -1;
                 ctxClipId = -1;
-                DeleteTimelineClipById(cid);
+                if (selCount > 1 && IsClipSelected(cid)) DeleteSelectedTimelineClips();
+                else DeleteTimelineClipById(cid);
                 ImGui::CloseCurrentPopup();
             }
         }
@@ -3004,22 +3505,54 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         float curMouseSec = screenXToTime(mpos.x);
         float deltaSec = curMouseSec - dragStartMouseSec;
 
-        float trTop = track_area_y - u_timeline_scroll_y;
-        for (int k = 0; k < clip.trackIdx && k < (int)g_PlaylistTracks.size(); ++k) trTop += g_PlaylistTracks[k].height;
-        float trH = (clip.trackIdx >= 0 && clip.trackIdx < (int)g_PlaylistTracks.size()) ? g_PlaylistTracks[clip.trackIdx].height : 64.0f;
+        float trTop = 0.0f, trH = 64.0f;
+        if (!getTrackScreenRect(clip.trackIdx, trTop, trH)) { trTop = track_area_y; trH = 64.0f; }
         float body_top = trTop + 22.0f;
         float body_bot = trTop + trH - 4.0f;
         float body_h = std::max(10.0f, body_bot - body_top);
+        float minClipDur = (u_snap_enabled && u_snap_mode_idx > 0)
+            ? std::min(0.05f, std::max(0.01f, (float)GetCurrentSnapIntervalSecDouble()))
+            : 0.02f;
 
-        if (activeDragMode == 1) { // Move Clip
-            clip.startTimeSec = SnapTimelineTime(std::max(0.0f, dragOrigStartSec + deltaSec), io.KeyAlt);
+        if (activeDragMode == 1) { // Move Clip (단일/다중 선택 동시 이동 + 자석 정렬 가이드)
+            std::vector<int> ignoreIds;
+            ignoreIds.reserve(dragMultiOrig.size());
+            for (const auto& mo : dragMultiOrig) ignoreIds.push_back(mo.clipId);
+
+            float rawLeadStart = std::max(0.0f, dragOrigStartSec + deltaSec);
+            float snappedLeadStart = snapWithMagneticGuides(rawLeadStart, dragOrigDurSec, true, io.KeyAlt, ignoreIds);
+            float appliedDeltaSec = snappedLeadStart - dragOrigStartSec;
+
+            // 그룹 내 어떤 클립도 0초 이전으로 가지 않도록 안전 클램핑
+            float minOrigStart = 1e9f;
+            int minOrigTr = 9999, maxOrigTr = -9999;
+            for (const auto& mo : dragMultiOrig) {
+                minOrigStart = std::min(minOrigStart, mo.origStartSec);
+                minOrigTr = std::min(minOrigTr, mo.origTrackIdx);
+                maxOrigTr = std::max(maxOrigTr, mo.origTrackIdx);
+            }
+            if (minOrigStart + appliedDeltaSec < 0.0f) {
+                appliedDeltaSec = -minOrigStart;
+            }
+            int deltaTrack = 0;
             if (hoveredTrackIdx >= 0 && hoveredTrackIdx < (int)g_PlaylistTracks.size()) {
-                clip.trackIdx = hoveredTrackIdx;
+                deltaTrack = hoveredTrackIdx - dragOrigLeadTrackIdx;
+                int maxAllowedTrack = std::max(0, (int)g_PlaylistTracks.size() - 1);
+                if (minOrigTr + deltaTrack < 0) deltaTrack = -minOrigTr;
+                if (maxOrigTr + deltaTrack > maxAllowedTrack) deltaTrack = maxAllowedTrack - maxOrigTr;
+            }
+            for (const auto& mo : dragMultiOrig) {
+                int idx = findClipIndexById(mo.clipId);
+                if (idx >= 0 && idx < (int)g_PlaylistClips.size()) {
+                    g_PlaylistClips[idx].startTimeSec = std::max(0.0f, mo.origStartSec + appliedDeltaSec);
+                    g_PlaylistClips[idx].trackIdx = std::clamp(mo.origTrackIdx + deltaTrack, 0, std::max(0, (int)g_PlaylistTracks.size() - 1));
+                }
             }
         }
-        else if (activeDragMode == 2) { // Trim Left
-            float newStart = SnapTimelineTime(std::max(0.0f, dragOrigStartSec + deltaSec), io.KeyAlt);
-            float maxStart = dragOrigStartSec + dragOrigDurSec - 0.2f;
+        else if (activeDragMode == 2) { // Trim Left (+ 자석 정렬 가이드, 1 Frame 미세 단위 지원)
+            std::vector<int> ignoreIds = { clip.id };
+            float newStart = snapWithMagneticGuides(std::max(0.0f, dragOrigStartSec + deltaSec), 0.0f, false, io.KeyAlt, ignoreIds);
+            float maxStart = dragOrigStartSec + dragOrigDurSec - minClipDur;
             newStart = std::min(newStart, maxStart);
             float diff = newStart - dragOrigStartSec;
             clip.startTimeSec = newStart;
@@ -3034,9 +3567,10 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 }
             }
         }
-        else if (activeDragMode == 3) { // Trim Right
-            float newEnd = SnapTimelineTime(dragOrigStartSec + dragOrigDurSec + deltaSec, io.KeyAlt);
-            clip.durationSec = std::max(0.2f, newEnd - clip.startTimeSec);
+        else if (activeDragMode == 3) { // Trim Right (+ 자석 정렬 가이드, 1 Frame 미세 단위 지원)
+            std::vector<int> ignoreIds = { clip.id };
+            float newEnd = snapWithMagneticGuides(dragOrigStartSec + dragOrigDurSec + deltaSec, 0.0f, false, io.KeyAlt, ignoreIds);
+            clip.durationSec = std::max(minClipDur, newEnd - clip.startTimeSec);
         }
         else if (activeDragMode == 4 && activePointIdx >= 0 && activePointIdx < (int)clip.points.size()) { // Move Automation Point
             AutomationPoint& pt = clip.points[activePointIdx];
@@ -3067,6 +3601,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         activeDragMode = 0;
         activeClipIdx = -1;
         activePointIdx = -1;
+        SyncAudioPlaybackSpans();
         RecordUndoHistoryIfChanged();
     }
 
@@ -3181,6 +3716,36 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             }
         }
         ImGui::EndPopup();
+    }
+
+    // 6.5) 11단계 Part A-4: 루프 구간 하단 트랙 반투명 오버레이 & 경계 수직 가이드선
+    if (u_loop_enabled && u_loop_end_sec > u_loop_start_sec) {
+        float lx1 = timeToScreenX(u_loop_start_sec);
+        float lx2 = timeToScreenX(u_loop_end_sec);
+        if (lx2 >= track_area_x && lx1 <= track_area_x + track_area_w) {
+            draw->PushClipRect(ImVec2(track_area_x, track_area_y), ImVec2(track_area_x + track_area_w, canvas_pos.y + canvas_avail.y), true);
+            ImU32 laneFill = T.isLight ? IM_COL32(220, 52, 72, 16) : IM_COL32(238, 66, 86, 20);
+            ImU32 laneGuide = T.isLight ? IM_COL32(204, 44, 64, 145) : IM_COL32(246, 84, 102, 160);
+            draw->AddRectFilled(ImVec2(std::max(lx1, track_area_x), track_area_y), ImVec2(std::min(lx2, track_area_x + track_area_w), canvas_pos.y + canvas_avail.y), laneFill);
+            draw->AddLine(ImVec2(lx1, track_area_y), ImVec2(lx1, canvas_pos.y + canvas_avail.y), laneGuide, 1.0f);
+            draw->AddLine(ImVec2(lx2, track_area_y), ImVec2(lx2, canvas_pos.y + canvas_avail.y), laneGuide, 1.0f);
+            draw->PopClipRect();
+        }
+    }
+
+    // 6.6) 12단계 Part A-3: 클립 이동/트림 자석 정렬 수직 가이드선 (1.0px, 눈금자~트랙 전체 관통)
+    if (g_HasActiveAlignGuide) {
+        float gx = timeToScreenX(g_ActiveAlignGuideSec);
+        if (gx >= track_area_x && gx <= track_area_x + track_area_w) {
+            float gTopY = canvas_pos.y + nav_bar_h;
+            float gBotY = canvas_pos.y + canvas_avail.y;
+            draw->PushClipRect(ImVec2(track_area_x, gTopY), ImVec2(track_area_x + track_area_w, gBotY), true);
+            ImU32 guideCol = T.isLight ? IM_COL32(22, 128, 240, 235) : IM_COL32(84, 214, 255, 235);
+            draw->AddLine(ImVec2(gx, gTopY), ImVec2(gx, gBotY), guideCol, 1.0f);
+            ImVec2 dia[4] = { ImVec2(gx, gTopY + 1.0f), ImVec2(gx + 3.5f, gTopY + 4.5f), ImVec2(gx, gTopY + 8.0f), ImVec2(gx - 3.5f, gTopY + 4.5f) };
+            draw->AddConvexPolyFilled(dia, 4, guideCol);
+            draw->PopClipRect();
+        }
     }
 
     // 7) 테마 통일 상단 네비게이터 바 & 메인 타임라인 5각형 실드 캡 + 1.0px 슬림선 + 왼쪽 방향 글로우 재생 헤드 렌더링
@@ -4167,8 +4732,8 @@ inline void DrawInspectorLayerMapsSection() {
         }
         else {
             ImGui::TextColored(ColU32ToVec4(T.semState), "%s",
-                Tr("* 타임라인에 배경 이미지 또는 비디오 클립을 먼저 로드해 주세요.",
-                   "* Load a background image or video clip on the Timeline first."));
+                Tr("* 타임라인에 이미지 또는 비디오 미디어 클립을 먼저 가져오세요.",
+                   "* Import an image or video media clip on the Timeline first."));
         }
     }
     else if (u_lmap_source_mode == LMAP_PRECOMP) {
@@ -5144,12 +5709,31 @@ inline void DrawInspectorFormLayersBar() {
         }
         if (L.maskEnabled) dispName += " [M]";
         if (L.trackMatteMode != MATTE_NONE) dispName += " [TM]";
-        float nameBtnW = std::max(110.0f, ImGui::GetContentRegionAvail().x - 48.0f);
+        bool hasTlClip = false;
+        int curCompId = g_Compositions[g_ActiveCompIdx].compId;
+        if (lType != LAYER_NULL) {
+            for (const auto& tc : g_PlaylistClips) {
+                if (tc.clipType == CLIP_LAYER && tc.linkedLayerId == L.layerId && tc.linkedCompId == curCompId) {
+                    hasTlClip = true; break;
+                }
+            }
+        }
+        float extraBtnW = (lType != LAYER_NULL && !hasTlClip) ? 34.0f : 0.0f;
+        float nameBtnW = std::max(100.0f, ImGui::GetContentRegionAvail().x - 48.0f - extraBtnW);
         char lblBuf[240];
         snprintf(lblBuf, sizeof(lblBuf), "%s##SelFL", dispName.c_str());
         if (DrawStudioButton(lblBuf, isActive, ImVec2(nameBtnW, 24.0f), isActive ? BTN_ACTION : BTN_TOOL,
             Tr("클릭해 이 씬 레이어를 편집 대상으로 선택합니다.", "Click to select this scene layer for editing."))) {
             if (!isActive) SelectFormLayer(i);
+        }
+        if (lType != LAYER_NULL && !hasTlClip) {
+            ImGui::SameLine(0, 3.0f);
+            if (DrawStudioButton("+TL##AddLayerTlClip", false, ImVec2(31.0f, 24.0f), BTN_TRANSPORT,
+                Tr("이 씬 레이어의 등장 구간 클립(1칸)을 타임라인에 배치합니다.", "Place a 1-cell timeline timing clip for this scene layer."))) {
+                CreateLayerClipOnTimeline(L, curCompId, -1, false);
+                SyncActiveCompFromGlobals();
+                RecordUndoHistoryIfChanged();
+            }
         }
         ImGui::SameLine(0, 4.0f);
         if (lType == LAYER_NULL) {
@@ -6633,4 +7217,976 @@ inline void DrawModulationMatrixWindow(int window_width, int window_height) {
     DrawModulatorSourceRack();
     DrawModulationMatrixContents();
     ImGui::End();
+}
+
+// ====================================================================================
+// --- 13. 11단계: 레이어별 모듈형 이펙트 스택 (Effect Controls UI) ---
+// ====================================================================================
+inline const char* GetLayerEffectDisplayName(int fxType) {
+    switch (fxType) {
+    case FX_COLOR_CORRECTION:     return Tr("색상 보정 (Color Correction)", "Color Correction");
+    case FX_GAUSSIAN_BLUR:        return Tr("가우시안 블러 (Gaussian Blur)", "Gaussian Blur");
+    case FX_DIR_RADIAL_BLUR:      return Tr("방향/방사형 블러 (Dir / Radial Blur)", "Directional / Radial Blur");
+    case FX_GLOW:                 return Tr("글로우 (Glow / Bloom)", "Glow (Bloom)");
+    case FX_CHROMATIC_ABERRATION: return Tr("색수차 (Chromatic Aberration)", "Chromatic Aberration");
+    case FX_TURBULENT_DISPLACE:   return Tr("터뷸런트 왜곡 / 글리치 (Turbulent / Glitch)", "Turbulent Displace / Glitch");
+    case FX_DISPLACEMENT_MAP:     return Tr("디스플레이스먼트 맵 (Displacement Map)", "Displacement Map");
+    default:                      return "Effect";
+    }
+}
+
+inline void DrawInspectorEffectControlsSection() {
+    EnsureActiveFormLayerValid();
+    const StudioThemePalette& T = GetTheme();
+    FormLayer& activeL = g_FormLayers[active_form_layer_idx];
+
+    int enabledCnt = 0;
+    for (const auto& fx : activeL.effects) if (fx.enabled) enabledCnt++;
+
+    char hdrBuf[128];
+    if (activeL.effects.empty()) {
+        snprintf(hdrBuf, sizeof(hdrBuf), "%s###EffectControlsHeader",
+            Tr("이펙트 컨트롤 (Effect Controls)", "Effect Controls"));
+    }
+    else {
+        snprintf(hdrBuf, sizeof(hdrBuf), "%s (%d/%d)###EffectControlsHeader",
+            Tr("이펙트 컨트롤 (Effect Controls)", "Effect Controls"),
+            enabledCnt, (int)activeL.effects.size());
+    }
+
+    auto sec = BeginInspectorDepthSection(hdrBuf); // 기본 접힘 상태(Collapsed) 유지
+    if (!sec.open) return;
+
+    if (activeL.layerType == LAYER_NULL) {
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+            Tr("Null Object는 3D 변환 컨트롤러이므로 픽셀 이펙트 스택을 적용하지 않습니다.",
+               "Null Object is a 3D transform controller and does not render pixel effects."));
+        EndInspectorDepthSection(sec);
+        return;
+    }
+
+    // 상단 고정 크기 컨트롤 바: + Add Effect / Clear All
+    bool canAddMore = ((int)activeL.effects.size() < MAX_LAYER_EFFECTS);
+    if (DrawStudioButton(Tr("+ 이펙트 추가##AddLayerFxBtn", "+ Add Effect##AddLayerFxBtn"), false, ImVec2(124.0f, 22.0f), BTN_ACTION,
+        Tr("현재 레이어에 4대 카테고리(색상 보정/블러/글로우/왜곡) 이펙트를 추가합니다.",
+           "Add a GPU effect (Color Correction, Blur, Glow, or Distortion) to the active layer."), canAddMore)) {
+        ImGui::OpenPopup("AddLayerEffectPopup");
+    }
+    ImGui::SameLine(0, 6.0f);
+    if (DrawStudioButton(Tr("모두 삭제##ClearLayerFxBtn", "Clear All##ClearLayerFxBtn"), false, ImVec2(82.0f, 22.0f), BTN_DANGER,
+        Tr("현재 레이어의 모든 이펙트를 제거합니다.", "Remove all effects from the active layer."), !activeL.effects.empty())) {
+        activeL.effects.clear();
+        activeL.selectedEffectIdx = -1;
+        SyncActiveCompFromGlobals();
+        RecordUndoHistoryIfChanged();
+    }
+
+    auto addEffectOfType = [&](int fxType) {
+        if ((int)activeL.effects.size() >= MAX_LAYER_EFFECTS) return;
+        LayerEffect nf;
+        nf.effectId = g_NextEffectId++;
+        nf.type = fxType;
+        nf.enabled = true;
+        nf.expanded = false; // 새로 추가된 이펙트 카드도 기본 접힘 유지
+        ResetLayerEffectParams(nf);
+        activeL.effects.push_back(nf);
+        activeL.selectedEffectIdx = (int)activeL.effects.size() - 1;
+        SyncActiveEffectMirrorsFromLayer(activeL);
+        SyncActiveCompFromGlobals();
+        RecordUndoHistoryIfChanged();
+    };
+
+    if (ImGui::BeginPopup("AddLayerEffectPopup")) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        if (ImGui::BeginMenu(Tr("색상 보정 (Color Correction)", "Color Correction"))) {
+            if (ImGui::MenuItem(Tr("색상 보정 (노출/레벨/색조/색온도)", "Color Correction (Exposure / Levels / Hue / Temp)"))) {
+                addEffectOfType(FX_COLOR_CORRECTION);
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu(Tr("블러 (Blur)", "Blur"))) {
+            if (ImGui::MenuItem(Tr("가우시안 블러 (Gaussian Blur)", "Gaussian Blur (2-Pass Separable)"))) {
+                addEffectOfType(FX_GAUSSIAN_BLUR);
+            }
+            if (ImGui::MenuItem(Tr("방향 / 방사형 블러 (Directional / Radial Blur)", "Directional / Radial Zoom Blur"))) {
+                addEffectOfType(FX_DIR_RADIAL_BLUR);
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu(Tr("글로우 (Glow)", "Glow"))) {
+            if (ImGui::MenuItem(Tr("글로우 (Threshold & Bloom)", "Glow (Threshold & Bloom)"))) {
+                addEffectOfType(FX_GLOW);
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu(Tr("왜곡 (Distortion)", "Distortion"))) {
+            if (ImGui::MenuItem(Tr("색수차 (Chromatic Aberration)", "Chromatic Aberration"))) {
+                addEffectOfType(FX_CHROMATIC_ABERRATION);
+            }
+            if (ImGui::MenuItem(Tr("터뷸런트 왜곡 / 글리치 (Turbulent Displace / Glitch)", "Turbulent Displace / Glitch"))) {
+                addEffectOfType(FX_TURBULENT_DISPLACE);
+            }
+            if (ImGui::MenuItem(Tr("디스플레이스먼트 맵 (Displacement Map)", "Displacement Map"))) {
+                addEffectOfType(FX_DISPLACEMENT_MAP);
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (activeL.effects.empty()) {
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+            Tr("적용된 이펙트가 없습니다 (Zero-Overhead 패스스루). '+ 이펙트 추가'로 스택을 구성하세요.",
+               "No effects added (zero-overhead passthrough). Click '+ Add Effect' to build a stack."));
+        EndInspectorDepthSection(sec);
+        return;
+    }
+
+    if (activeL.selectedEffectIdx < 0 || activeL.selectedEffectIdx >= (int)activeL.effects.size()) {
+        activeL.selectedEffectIdx = 0;
+        SyncActiveEffectMirrorsFromLayer(activeL);
+    }
+
+    ImGui::Spacing();
+    int moveFrom = -1, moveTo = -1, deleteIdx = -1;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    ImGuiIO& io = ImGui::GetIO();
+
+    for (int ei = 0; ei < (int)activeL.effects.size(); ++ei) {
+        ImGui::PushID(44000 + ei);
+        LayerEffect& fx = activeL.effects[ei];
+        bool isTargetFx = (ei == activeL.selectedEffectIdx);
+
+        // 이펙트 카드 헤더 바 (고정 크기 버튼 + 드래그 앤 드롭 순서 변경)
+        ImVec2 rowMin = ImGui::GetCursorScreenPos();
+        float availW = std::max(260.0f, ImGui::GetContentRegionAvail().x);
+        float hdrH = 24.0f;
+        ImU32 cardBg = isTargetFx ? T.controlHover : T.controlBg;
+        ImU32 cardBd = isTargetFx ? T.accent : T.border;
+        DrawGlassPanelSurface(draw, rowMin, ImVec2(rowMin.x + availW, rowMin.y + hdrH), cardBg, cardBd, 4.0f, T.sheenAlpha);
+
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x + 4.0f, rowMin.y + 2.0f));
+        if (DrawStudioButton(fx.enabled ? "ON##FxEn" : "OFF##FxEn", fx.enabled, ImVec2(34.0f, 20.0f),
+            fx.enabled ? BTN_TRANSPORT : BTN_ACTION,
+            Tr("이펙트 활성화/우회(Bypass) 전환.", "Toggle effect Enable / Bypass."))) {
+            fx.enabled = !fx.enabled;
+            SyncActiveCompFromGlobals();
+            RecordUndoHistoryIfChanged();
+        }
+
+        ImGui::SameLine(0, 4.0f);
+        float rightBtnsW = 90.0f;
+        float titleBtnW = std::max(80.0f, availW - 44.0f - rightBtnsW);
+        char titleLbl[160];
+        snprintf(titleLbl, sizeof(titleLbl), "%s %d. %s%s##FxTitle",
+            fx.expanded ? "v" : ">", ei + 1, GetLayerEffectDisplayName(fx.type),
+            isTargetFx ? " [AUTO]" : "");
+        if (ImGui::Selectable(titleLbl, isTargetFx, ImGuiSelectableFlags_AllowOverlap, ImVec2(titleBtnW, 20.0f))) {
+            fx.expanded = !fx.expanded;
+            activeL.selectedEffectIdx = ei;
+            SyncActiveEffectMirrorsFromLayer(activeL);
+        }
+        SetHoverHint(Tr("클릭해 접기/펼치기 및 오토메이션 대상 지정 · 드래그해 이펙트 순서 변경.",
+            "Click to expand/collapse & target for Automation/Modulation. Drag to reorder stack."));
+
+        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+            ImGui::SetDragDropPayload("LAYER_FX_REORDER", &ei, sizeof(int));
+            ImGui::Text("%d. %s", ei + 1, GetLayerEffectDisplayName(fx.type));
+            ImGui::EndDragDropSource();
+        }
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("LAYER_FX_REORDER")) {
+                int srcIdx = *(const int*)payload->Data;
+                if (srcIdx >= 0 && srcIdx < (int)activeL.effects.size() && srcIdx != ei) {
+                    moveFrom = srcIdx;
+                    moveTo = ei;
+                }
+            }
+            ImGui::EndDragDropTarget();
+        }
+
+        ImGui::SameLine(0, 3.0f);
+        if (DrawStudioButton("^##FxUp", false, ImVec2(20.0f, 20.0f), BTN_ACTION, Tr("위로 이동", "Move Up"), ei > 0)) {
+            moveFrom = ei; moveTo = ei - 1;
+        }
+        ImGui::SameLine(0, 2.0f);
+        if (DrawStudioButton("v##FxDn", false, ImVec2(20.0f, 20.0f), BTN_ACTION, Tr("아래로 이동", "Move Down"), ei + 1 < (int)activeL.effects.size())) {
+            moveFrom = ei; moveTo = ei + 1;
+        }
+        ImGui::SameLine(0, 2.0f);
+        if (DrawStudioButton("R##FxRst", false, ImVec2(20.0f, 20.0f), BTN_ACTION, Tr("파라미터 초기화", "Reset Parameters"))) {
+            ResetLayerEffectParams(fx);
+            if (ei == activeL.selectedEffectIdx) SyncActiveEffectMirrorsFromLayer(activeL);
+            SyncActiveCompFromGlobals();
+            RecordUndoHistoryIfChanged();
+        }
+        ImGui::SameLine(0, 2.0f);
+        if (DrawStudioButton("X##FxDel", false, ImVec2(20.0f, 20.0f), BTN_DANGER, Tr("이펙트 삭제", "Delete Effect"))) {
+            deleteIdx = ei;
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x, rowMin.y + hdrH + 3.0f));
+
+        if (fx.expanded) {
+            ImGui::Indent(8.0f);
+
+            // 오토메이션/모듈레이션 타겟 슬라이더 헬퍼:
+            // 현재 활성 이펙트(isTargetFx)는 전역 u_fx_* 미러에 직접 연결해 우클릭 오토메이션 & 모듈레이션 드롭을 100% 지원
+            auto fxSlider = [&](const char* autoName, float* globalMirrorPtr, float* fieldPtr, float mn, float mx, float defV, const char* fmt, const char* hint) {
+                if (isTargetFx && globalMirrorPtr != nullptr) {
+                    *globalMirrorPtr = *fieldPtr;
+                    SliderFloatAuto(autoName, globalMirrorPtr, mn, mx, defV, fmt, hint);
+                    if (*fieldPtr != *globalMirrorPtr) {
+                        *fieldPtr = *globalMirrorPtr;
+                        SyncActiveCompFromGlobals();
+                    }
+                }
+                else {
+                    char sid[96];
+                    snprintf(sid, sizeof(sid), "%s##FxD%d", autoName, ei);
+                    if (ImGui::SliderFloat(sid, fieldPtr, mn, mx, fmt)) {
+                        activeL.selectedEffectIdx = ei;
+                        SyncActiveEffectMirrorsFromLayer(activeL);
+                        SyncActiveCompFromGlobals();
+                    }
+                    DrawGlossySliderGrabFloat(sid, *fieldPtr, mn, mx, fmt);
+                    if (HandleAltClickResetFloat(fieldPtr, defV, true)) {
+                        SyncActiveCompFromGlobals();
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
+                    SetHoverHint(hint);
+                }
+            };
+
+            if (fx.type == FX_COLOR_CORRECTION) {
+                fxSlider("FX CC Exposure", &u_fx_cc_exposure, &fx.ccExposure, -4.0f, 4.0f, 0.0f, "%+.2f EV", Tr("노출(EV) 조절.", "Adjust exposure in EV stops."));
+                fxSlider("FX CC Brightness", &u_fx_cc_brightness, &fx.ccBrightness, -1.0f, 1.0f, 0.0f, "%+.2f", Tr("밝기 오프셋 조절.", "Adjust brightness offset."));
+                fxSlider("FX CC Contrast", &u_fx_cc_contrast, &fx.ccContrast, 0.0f, 3.0f, 1.0f, "%.2f", Tr("명암 대비 조절.", "Adjust contrast multiplier."));
+                fxSlider("FX CC Saturation", &u_fx_cc_saturation, &fx.ccSaturation, 0.0f, 3.0f, 1.0f, "%.2f", Tr("채도 조절 (0=흑백, 1=원본).", "Adjust saturation (0=grayscale, 1=original)."));
+                fxSlider("FX CC Hue", &u_fx_cc_hue, &fx.ccHueShift, -180.0f, 180.0f, 0.0f, "%+.1f deg", Tr("색조(Hue) 회전.", "Rotate color hue in degrees."));
+                fxSlider("Temperature", nullptr, &fx.ccTemperature, -1.0f, 1.0f, 0.0f, "%+.2f", Tr("색온도(차가움 <-> 따뜻함).", "Adjust color temperature (Cool <-> Warm)."));
+                fxSlider("Tint", nullptr, &fx.ccTint, -1.0f, 1.0f, 0.0f, "%+.2f", Tr("틴트(그린 <-> 마젠타).", "Adjust green/magenta tint balance."));
+                ImGui::Separator();
+                fxSlider("Levels Black", nullptr, &fx.ccBlackPoint, 0.0f, 0.90f, 0.0f, "%.3f", Tr("레벨 블랙 포인트.", "Levels black input point."));
+                fxSlider("Levels White", nullptr, &fx.ccWhitePoint, 0.10f, 1.50f, 1.0f, "%.3f", Tr("레벨 화이트 포인트.", "Levels white input point."));
+                if (fx.ccWhitePoint < fx.ccBlackPoint + 0.02f) fx.ccWhitePoint = fx.ccBlackPoint + 0.02f;
+                fxSlider("Levels Gamma", nullptr, &fx.ccGamma, 0.15f, 4.0f, 1.0f, "%.2f", Tr("레벨 감마 보정.", "Levels midtone gamma."));
+            }
+            else if (fx.type == FX_GAUSSIAN_BLUR) {
+                fxSlider("FX Blur Radius", &u_fx_blur_radius, &fx.blurRadius, 0.0f, 120.0f, 12.0f, "%.1f px",
+                    Tr("2-Pass 분리형 가우시안 블러 반경(px).", "2-Pass separable Gaussian blur radius in pixels."));
+                bool edgeRep = (fx.blurEdgeMode != 0);
+                if (ImGui::Checkbox(Tr("경계 픽셀 반복 (Repeat Edge)##FxEdgeRep", "Repeat Edge Pixels##FxEdgeRep"), &edgeRep)) {
+                    fx.blurEdgeMode = edgeRep ? 1 : 0;
+                    SyncActiveCompFromGlobals();
+                    RecordUndoHistoryIfChanged();
+                }
+            }
+            else if (fx.type == FX_DIR_RADIAL_BLUR) {
+                const char* blurModesKo[] = { "방향성 모션 블러 (Directional)", "방사형 줌 블러 (Radial Zoom)" };
+                const char* blurModesEn[] = { "Directional Motion Blur", "Radial Zoom Blur" };
+                if (ImGui::Combo(Tr("블러 모드##FxDirMode", "Blur Mode##FxDirMode"), &fx.dirBlurMode, (u_app_language == 0) ? blurModesKo : blurModesEn, 2)) {
+                    SyncActiveCompFromGlobals();
+                    RecordUndoHistoryIfChanged();
+                }
+                fxSlider("FX DirBlur Amount", &u_fx_dirblur_amount, &fx.dirBlurAmount, 0.0f, 150.0f, 18.0f, "%.1f px",
+                    Tr("블러 강도/길이.", "Motion/Zoom blur strength."));
+                if (fx.dirBlurMode == 0) {
+                    fxSlider("FX DirBlur Angle", &u_fx_dirblur_angle, &fx.dirBlurAngle, -360.0f, 360.0f, 0.0f, "%.1f deg",
+                        Tr("방향성 블러 각도(도).", "Directional blur angle in degrees."));
+                }
+                else {
+                    fxSlider("Center X", nullptr, &fx.dirBlurCenterX, 0.0f, 1.0f, 0.5f, "%.2f", Tr("방사형 줌 중심 X (0~1).", "Radial zoom center X (0..1)."));
+                    fxSlider("Center Y", nullptr, &fx.dirBlurCenterY, 0.0f, 1.0f, 0.5f, "%.2f", Tr("방사형 줌 중심 Y (0~1).", "Radial zoom center Y (0..1)."));
+                }
+                if (ImGui::SliderInt(Tr("샘플 수 (Samples)##FxDirSamp", "Samples##FxDirSamp"), &fx.dirBlurSamples, 4, 32)) {
+                    SyncActiveCompFromGlobals();
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
+            }
+            else if (fx.type == FX_GLOW) {
+                fxSlider("FX Glow Threshold", &u_fx_glow_threshold, &fx.glowThreshold, 0.0f, 2.0f, 0.55f, "%.2f",
+                    Tr("발광 추출 휘도 임계값.", "Luminance threshold for glow extraction."));
+                fxSlider("FX Glow Radius", &u_fx_glow_radius, &fx.glowRadius, 0.0f, 120.0f, 22.0f, "%.1f px",
+                    Tr("글로우 확산 반경(px).", "Glow blur spread radius in pixels."));
+                fxSlider("FX Glow Intensity", &u_fx_glow_intensity, &fx.glowIntensity, 0.0f, 5.0f, 1.25f, "%.2f",
+                    Tr("글로우 합성 세기.", "Glow composite intensity."));
+                const char* glowBlends[] = { "Additive", "Screen" };
+                if (ImGui::Combo(Tr("합성 방식##FxGlowBlend", "Composite##FxGlowBlend"), &fx.glowBlendMode, glowBlends, 2)) {
+                    SyncActiveCompFromGlobals();
+                    RecordUndoHistoryIfChanged();
+                }
+                if (ImGui::ColorEdit3(Tr("글로우 틴트##FxGlowTint", "Glow Tint##FxGlowTint"), fx.glowTint)) {
+                    SyncActiveCompFromGlobals();
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
+                ImGui::SameLine();
+                if (DrawStudioButton("Pick##FxGlowPick", false, ImVec2(48.0f, 22.0f), BTN_ACTION)) {
+                    StartGlobalEyedropper(fx.glowTint);
+                }
+            }
+            else if (fx.type == FX_CHROMATIC_ABERRATION) {
+                const char* caModesKo[] = { "방향성 분리 (Directional)", "방사형 렌즈 분리 (Radial)" };
+                const char* caModesEn[] = { "Directional Shift", "Radial Lens Fringing" };
+                if (ImGui::Combo(Tr("분리 모드##FxCaMode", "Mode##FxCaMode"), &fx.chromaMode, (u_app_language == 0) ? caModesKo : caModesEn, 2)) {
+                    SyncActiveCompFromGlobals();
+                    RecordUndoHistoryIfChanged();
+                }
+                fxSlider("FX Chroma Amount", &u_fx_chroma_amount, &fx.chromaAmount, 0.0f, 80.0f, 8.0f, "%.1f px",
+                    Tr("RGB 채널 색수차 분리 강도(px).", "RGB chromatic aberration separation strength in pixels."));
+                if (fx.chromaMode == 0) {
+                    fxSlider("Shift Angle", nullptr, &fx.chromaAngle, -360.0f, 360.0f, 0.0f, "%.1f deg",
+                        Tr("방향성 색수차 각도.", "Directional RGB separation angle."));
+                }
+            }
+            else if (fx.type == FX_TURBULENT_DISPLACE) {
+                fxSlider("FX Turb Amount", &u_fx_turb_amount, &fx.turbAmount, 0.0f, 200.0f, 24.0f, "%.1f px",
+                    Tr("노이즈 기반 UV 왜곡 강도(px).", "Noise-based UV displacement strength in pixels."));
+                fxSlider("Turb Size", nullptr, &fx.turbSize, 8.0f, 400.0f, 90.0f, "%.1f px",
+                    Tr("왜곡 노이즈 패턴 크기.", "Turbulence noise scale in pixels."));
+                fxSlider("FX Turb Evolution", &u_fx_turb_evolution, &fx.turbEvolution, 0.0f, 100.0f, 0.0f, "%.2f",
+                    Tr("노이즈 위상(Evolution) 진행.", "Turbulence phase evolution."));
+                ImGui::Separator();
+                fxSlider("FX Glitch Amount", &u_fx_glitch_amount, &fx.glitchAmount, 0.0f, 1.0f, 0.0f, "%.2f",
+                    Tr("디지털 글리치 수평 블록 찢김 및 RGB 시프트 강도.", "Digital glitch horizontal block displacement & RGB split."));
+                fxSlider("Scanline Bands", nullptr, &fx.glitchScanlines, 4.0f, 240.0f, 28.0f, "%.0f",
+                    Tr("글리치 스캔라인 분할 대역 수.", "Number of horizontal glitch scanline bands."));
+            }
+            else if (fx.type == FX_DISPLACEMENT_MAP) {
+                const char* dmapSrcKo[] = { "타임라인 미디어 (Timeline Media)", "프리컴포지션 (Pre-Composition)" };
+                const char* dmapSrcEn[] = { "Timeline Media", "Pre-Composition" };
+                if (ImGui::Combo(Tr("맵 소스##FxDmapSrc", "Map Source##FxDmapSrc"), &fx.dmapSourceMode, (u_app_language == 0) ? dmapSrcKo : dmapSrcEn, 2)) {
+                    SyncActiveCompFromGlobals();
+                    RecordUndoHistoryIfChanged();
+                }
+                if (fx.dmapSourceMode == 1) {
+                    int activeCompId = (g_ActiveCompIdx >= 0 && g_ActiveCompIdx < (int)g_Compositions.size()) ? g_Compositions[g_ActiveCompIdx].compId : -1;
+                    const char* curPcName = Tr("(프리컴프 선택...)", "(Select Pre-Comp...)");
+                    for (const auto& pc : g_Compositions) {
+                        if (pc.compId == fx.dmapPrecompId) { curPcName = pc.name.c_str(); break; }
+                    }
+                    if (ImGui::BeginCombo(Tr("소스 컴프##FxDmapPc", "Source Comp##FxDmapPc"), curPcName)) {
+                        for (const auto& pc : g_Compositions) {
+                            if (pc.compId == activeCompId) continue;
+                            bool sel = (pc.compId == fx.dmapPrecompId);
+                            if (ImGui::Selectable(pc.name.c_str(), sel)) {
+                                fx.dmapPrecompId = pc.compId;
+                                SyncActiveCompFromGlobals();
+                                RecordUndoHistoryIfChanged();
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+                const char* dmapChKo[] = { "휘도 (Luminance)", "R / G 채널 (Red & Green)" };
+                const char* dmapChEn[] = { "Luminance", "R / G Channels" };
+                if (ImGui::Combo(Tr("샘플 채널##FxDmapCh", "Channel##FxDmapCh"), &fx.dmapChannelMode, (u_app_language == 0) ? dmapChKo : dmapChEn, 2)) {
+                    SyncActiveCompFromGlobals();
+                    RecordUndoHistoryIfChanged();
+                }
+                fxSlider("FX DMap Horiz", &u_fx_dmap_h, &fx.dmapMaxH, -250.0f, 250.0f, 25.0f, "%.1f px",
+                    Tr("맵 밝기에 따른 최대 가로 변위(px).", "Max horizontal displacement in pixels."));
+                fxSlider("FX DMap Vert", &u_fx_dmap_v, &fx.dmapMaxV, -250.0f, 250.0f, 25.0f, "%.1f px",
+                    Tr("맵 밝기에 따른 최대 세로 변위(px).", "Max vertical displacement in pixels."));
+            }
+
+            ImGui::Unindent(8.0f);
+            ImGui::Spacing();
+        }
+        ImGui::PopID();
+    }
+
+    if (deleteIdx >= 0 && deleteIdx < (int)activeL.effects.size()) {
+        activeL.effects.erase(activeL.effects.begin() + deleteIdx);
+        if (activeL.effects.empty()) activeL.selectedEffectIdx = -1;
+        else activeL.selectedEffectIdx = std::clamp(activeL.selectedEffectIdx, 0, (int)activeL.effects.size() - 1);
+        SyncActiveEffectMirrorsFromLayer(activeL);
+        SyncActiveCompFromGlobals();
+        RecordUndoHistoryIfChanged();
+    }
+    else if (moveFrom >= 0 && moveTo >= 0 && moveFrom != moveTo &&
+             moveFrom < (int)activeL.effects.size() && moveTo < (int)activeL.effects.size()) {
+        LayerEffect moved = activeL.effects[moveFrom];
+        activeL.effects.erase(activeL.effects.begin() + moveFrom);
+        activeL.effects.insert(activeL.effects.begin() + moveTo, moved);
+        activeL.selectedEffectIdx = moveTo;
+        SyncActiveEffectMirrorsFromLayer(activeL);
+        SyncActiveCompFromGlobals();
+        RecordUndoHistoryIfChanged();
+    }
+
+    EndInspectorDepthSection(sec);
+}
+
+// ====================================================================================
+// --- 14. 12단계-B1: 실시간 수식 표현식 편집기 (Inspector 섹션 + 플로팅 Expression Editor) ---
+// ====================================================================================
+inline void DrawInspectorExpressionsSection() {
+    const StudioThemePalette& T = GetTheme();
+    int activeCnt = 0;
+    for (const auto& ex : g_ParamExpressions) if (ex.enabled) activeCnt++;
+
+    char hdrBuf[128];
+    if (g_ParamExpressions.empty()) {
+        snprintf(hdrBuf, sizeof(hdrBuf), "%s###ExpressionsSecHeader",
+            Tr("수식 표현식 엔진 (Expressions · fx)", "Expressions Engine (fx)"));
+    }
+    else {
+        snprintf(hdrBuf, sizeof(hdrBuf), "%s (%d/%d)###ExpressionsSecHeader",
+            Tr("수식 표현식 엔진 (Expressions · fx)", "Expressions Engine (fx)"),
+            activeCnt, (int)g_ParamExpressions.size());
+    }
+
+    auto sec = BeginInspectorDepthSection(hdrBuf); // 기본 접힘 상태(Collapsed) 유지
+    if (!sec.open) return;
+
+    static int addExprParamIdx = 0;
+    if (!g_AutomatableParams.empty()) {
+        addExprParamIdx = std::clamp(addExprParamIdx, 0, (int)g_AutomatableParams.size() - 1);
+        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 102.0f));
+        if (ImGui::BeginCombo("##AddExprParamCombo", g_AutomatableParams[addExprParamIdx].name.c_str())) {
+            for (int i = 0; i < (int)g_AutomatableParams.size(); ++i) {
+                bool sel = (i == addExprParamIdx);
+                if (ImGui::Selectable(g_AutomatableParams[i].name.c_str(), sel)) addExprParamIdx = i;
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine(0, 6.0f);
+        if (DrawStudioButton("+ Edit fx##OpenExprAdd", false, ImVec2(92.0f, 22.0f), BTN_ACTION,
+            Tr("선택한 파라미터에 수식 표현식을 추가하거나 편집기를 엽니다.", "Add or edit a procedural Expression for the selected parameter."))) {
+            OpenExpressionEditorForParam(g_AutomatableParams[addExprParamIdx].name);
+        }
+    }
+
+    if (g_ParamExpressions.empty()) {
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+            Tr("활성 표현식이 없습니다. 아무 슬라이더에서 우클릭 -> Edit Expression으로 연결하세요.",
+               "No expressions yet. Right-click any slider/knob -> Edit Expression (fx) to bind one."));
+        EndInspectorDepthSection(sec);
+        return;
+    }
+
+    ImGui::Spacing();
+    std::string pendingDelete;
+    for (int i = 0; i < (int)g_ParamExpressions.size(); ++i) {
+        ImGui::PushID(52000 + i);
+        ParamExpression& ex = g_ParamExpressions[i];
+        if (DrawStudioButton(ex.enabled ? "ON##ExEn" : "OFF##ExEn", ex.enabled, ImVec2(36.0f, 20.0f),
+            ex.enabled ? (ex.valid ? BTN_TRANSPORT : BTN_DANGER) : BTN_ACTION)) {
+            ex.enabled = !ex.enabled;
+            RecordUndoHistoryIfChanged();
+        }
+        ImGui::SameLine(0, 4.0f);
+        if (DrawStudioButton("fx##ExEdit", (show_expression_editor && g_ActiveExprParamName == ex.paramName), ImVec2(28.0f, 20.0f), BTN_ACTION,
+            Tr("표현식 편집기 열기", "Open Expression Editor"))) {
+            OpenExpressionEditorForParam(ex.paramName);
+        }
+        ImGui::SameLine(0, 5.0f);
+        if (!ex.valid) {
+            ImGui::TextColored(ColU32ToVec4(T.semStopMute), "[ERR] %s", ex.paramName.c_str());
+        }
+        else {
+            ImGui::TextColored(ColU32ToVec4(T.textPrimary), "%s", ex.paramName.c_str());
+        }
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetContentRegionMax().x - 24.0f));
+        if (DrawStudioButton("X##ExDel", false, ImVec2(22.0f, 20.0f), BTN_DANGER)) {
+            pendingDelete = ex.paramName;
+        }
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "  %s  (= %.2f)", ex.code.c_str(), ex.lastEvalVal);
+        ImGui::PopID();
+    }
+    if (!pendingDelete.empty()) {
+        RemoveParamExpressionByName(pendingDelete);
+    }
+
+    EndInspectorDepthSection(sec);
+}
+
+inline void DrawExpressionEditorWindow(int window_width, int window_height) {
+    if (!show_expression_editor) return;
+    const StudioThemePalette& T = GetTheme();
+
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 360.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f, 300.0f), ImVec2(1400.0f, 900.0f));
+    ImGui::Begin(Tr("수식 표현식 편집기 (Expression Editor · fx)###ExprEditorWin",
+                    "Expression Editor (fx)###ExprEditorWin"),
+        &show_expression_editor, ImGuiWindowFlags_NoCollapse);
+    ApplyMagneticSnap(window_width, window_height, 440.0f, 300.0f);
+    if (ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+        show_expression_editor = false;
+    }
+
+    if (g_ActiveExprParamName.empty() && !g_ParamExpressions.empty()) {
+        g_ActiveExprParamName = g_ParamExpressions.front().paramName;
+        snprintf(g_ExprEditorBuf, sizeof(g_ExprEditorBuf), "%s", g_ParamExpressions.front().code.c_str());
+    }
+
+    // 상단 대상 파라미터 선택 & 상태 표시
+    ImGui::Text("%s", Tr("대상 파라미터:", "Target Parameter:"));
+    ImGui::SameLine(0, 6.0f);
+    ImGui::SetNextItemWidth(220.0f);
+    if (ImGui::BeginCombo("##ExprTargetCombo", g_ActiveExprParamName.empty() ? "(Select...)" : g_ActiveExprParamName.c_str())) {
+        for (const auto& p : g_AutomatableParams) {
+            bool sel = (p.name == g_ActiveExprParamName);
+            if (ImGui::Selectable(p.name.c_str(), sel)) {
+                OpenExpressionEditorForParam(p.name);
+            }
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    ParamExpression* curEx = g_ActiveExprParamName.empty() ? nullptr : FindParamExpressionByName(g_ActiveExprParamName);
+    if (curEx) {
+        ImGui::SameLine(0, 8.0f);
+        if (DrawStudioButton(curEx->enabled ? "FX: ON##ExprWinEn" : "FX: OFF##ExprWinEn", curEx->enabled, ImVec2(72.0f, 22.0f),
+            curEx->enabled ? BTN_TRANSPORT : BTN_ACTION)) {
+            curEx->enabled = !curEx->enabled;
+            RecordUndoHistoryIfChanged();
+        }
+        ImGui::SameLine(0, 6.0f);
+        if (DrawStudioButton(Tr("삭제##ExprWinDel", "Delete##ExprWinDel"), false, ImVec2(66.0f, 22.0f), BTN_DANGER)) {
+            RemoveParamExpressionByName(curEx->paramName);
+            curEx = nullptr;
+        }
+    }
+
+    ImGui::Separator();
+
+    if (curEx) {
+        // 실시간 평가 결과 & 컴파일 상태 배지
+        if (curEx->valid) {
+            ImGui::TextColored(ColU32ToVec4(T.semPlay), "[OK]");
+            ImGui::SameLine(0, 8.0f);
+            ImGui::TextColored(ColU32ToVec4(T.textPrimary), "%s: %.3f  ->  %.3f",
+                Tr("실시간 평가 (Base -> Expr)", "Live Eval (Base -> Expr)"), curEx->lastBaseVal, curEx->lastEvalVal);
+        }
+        else {
+            ImGui::TextColored(ColU32ToVec4(T.semStopMute), "[!] %s: %s",
+                Tr("구문 오류 (기존 값으로 안전 폴백)", "Syntax Error (safe fallback to value)"),
+                curEx->errorMsg.c_str());
+        }
+
+        ImGui::Spacing();
+        ImVec2 editSz(std::max(260.0f, ImGui::GetContentRegionAvail().x), 84.0f);
+        if (ImGui::InputTextMultiline("##ExprCodeInput", g_ExprEditorBuf, sizeof(g_ExprEditorBuf), editSz)) {
+            curEx->code = g_ExprEditorBuf;
+            CompileParamExpression(*curEx);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            RecordUndoHistoryIfChanged();
+        }
+
+        ImGui::Spacing();
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", Tr("빠른 프리셋 삽입:", "Quick Presets:"));
+        auto presetChip = [&](const char* lbl, const char* exprStr) {
+            if (DrawStudioButton(lbl, false, ImVec2(0.0f, 21.0f), BTN_TOOL)) {
+                snprintf(g_ExprEditorBuf, sizeof(g_ExprEditorBuf), "%s", exprStr);
+                curEx->code = exprStr;
+                curEx->enabled = true;
+                CompileParamExpression(*curEx);
+                RecordUndoHistoryIfChanged();
+            }
+        };
+        presetChip("Wiggle##ExP1", "wiggle(3.0, 15.0)");
+        ImGui::SameLine(0, 4.0f);
+        presetChip("Sine Wave##ExP2", "value + sin(time * 4.0) * 20.0");
+        ImGui::SameLine(0, 4.0f);
+        presetChip("Bass Kick##ExP3", "value + bass * 45.0");
+        ImGui::SameLine(0, 4.0f);
+        presetChip("Beat Pulse##ExP4", "value + (1.0 - fract(beat)) * 25.0");
+        ImGui::SameLine(0, 4.0f);
+        presetChip("Smooth Noise##ExP5", "value + noise(time * 2.5) * 30.0");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("내장 변수 (Variables):", "Built-in Variables:"));
+        ImGui::TextWrapped("time, frame, bpm, beat, value, audioLevel, bass, mid, high, pi");
+        ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("내장 함수 (Functions):", "Built-in Functions:"));
+        ImGui::TextWrapped("sin(x), cos(x), tan(x), abs(x), min(a,b), max(a,b), clamp(x,lo,hi), lerp(a,b,t), smoothstep(e0,e1,x), pow(a,b), floor(x), fract(x), sqrt(x), noise(x), wiggle(freq, amp)");
+    }
+    else {
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+            Tr("편집할 파라미터를 선택하거나 슬라이더 우클릭 -> Edit Expression을 선택하세요.",
+               "Select a target parameter above or right-click any slider -> Edit Expression."));
+    }
+
+    ImGui::End();
+}
+
+// ====================================================================================
+// --- 15. 12단계-B2: 멀티 카메라 3D 분할 뷰포트 계산, 독립 조작 & 3D 가이드 와이어프레임 ---
+// ====================================================================================
+inline const char* GetViewportCameraDisplayName(int camType) {
+    switch (camType) {
+    case VCAM_ACTIVE:    return "Active Camera";
+    case VCAM_FRONT:     return "Front";
+    case VCAM_TOP:       return "Top";
+    case VCAM_LEFT:      return "Left";
+    case VCAM_RIGHT:     return "Right";
+    case VCAM_CUSTOM_3D: return "Custom 3D View";
+    default:             return "Active Camera";
+    }
+}
+
+inline CameraRenderOverride ComputeAuxiliaryCameraOverride(const ViewportPaneState& pane, float paneAspect) {
+    CameraRenderOverride ov;
+    if (pane.camType == VCAM_ACTIVE) {
+        ov.enabled = false;
+        return ov;
+    }
+    ov.enabled = true;
+    float safeAsp = std::max(0.1f, paneAspect);
+    ov.camNear = 1.0f;
+    ov.camFar = 16000.0f;
+
+    if (pane.camType == VCAM_CUSTOM_3D) {
+        ov.isOrtho = false;
+        float yawRad = pane.customYawDeg * (PI_F / 180.0f);
+        float pitchRad = std::clamp(pane.customPitchDeg, -86.0f, 86.0f) * (PI_F / 180.0f);
+        float dist = std::clamp(pane.customDist, 60.0f, 9000.0f);
+        Vec3f tgt = { pane.customTargetX, pane.customTargetY, pane.customTargetZ };
+        Vec3f eye = {
+            tgt.x + dist * std::cos(pitchRad) * std::sin(yawRad),
+            tgt.y + dist * std::sin(pitchRad),
+            tgt.z + dist * std::cos(pitchRad) * std::cos(yawRad)
+        };
+        ov.eyePos = eye;
+        ov.camDist = dist;
+        ov.tanHalfFov = std::tan(45.0f * 0.5f * (PI_F / 180.0f));
+        ov.viewMat = MakeCameraViewMatrixFromVectors(eye, tgt, { 0.0f, 1.0f, 0.0f }, 0.0f, ov.camRight, ov.camUp, ov.camFwd);
+        ov.projMat = MakePerspectiveMatrix(45.0f, safeAsp, ov.camNear, ov.camFar);
+        float oh = dist * ov.tanHalfFov;
+        ov.orthoMat = MakeOrthoMatrix(oh * safeAsp, oh, ov.camNear, ov.camFar);
+    }
+    else {
+        // 직교 투영 뷰 (Front / Top / Left / Right)
+        ov.isOrtho = true;
+        float zoom = std::clamp(pane.orthoZoom, 0.08f, 16.0f);
+        float halfH = 420.0f / zoom;
+        float halfW = halfH * safeAsp;
+        float orthoDist = 2600.0f;
+        Vec3f tgt = { 0.0f, 0.0f, 0.0f };
+        Vec3f eye = { 0.0f, 0.0f, orthoDist };
+        Vec3f up = { 0.0f, 1.0f, 0.0f };
+
+        if (pane.camType == VCAM_FRONT) {
+            tgt = { pane.orthoPanX, pane.orthoPanY, 0.0f };
+            eye = { tgt.x, tgt.y, orthoDist };
+            up  = { 0.0f, 1.0f, 0.0f };
+        }
+        else if (pane.camType == VCAM_TOP) {
+            tgt = { pane.orthoPanX, 0.0f, pane.orthoPanY };
+            eye = { tgt.x, orthoDist, tgt.z };
+            up  = { 0.0f, 0.0f, -1.0f };
+        }
+        else if (pane.camType == VCAM_LEFT) {
+            tgt = { 0.0f, pane.orthoPanY, pane.orthoPanX };
+            eye = { -orthoDist, tgt.y, tgt.z };
+            up  = { 0.0f, 1.0f, 0.0f };
+        }
+        else { // VCAM_RIGHT
+            tgt = { 0.0f, pane.orthoPanY, -pane.orthoPanX };
+            eye = { orthoDist, tgt.y, tgt.z };
+            up  = { 0.0f, 1.0f, 0.0f };
+        }
+
+        ov.eyePos = eye;
+        ov.camDist = std::max(80.0f, halfH / 0.41421356f);
+        ov.tanHalfFov = 0.41421356f;
+        ov.viewMat = MakeCameraViewMatrixFromVectors(eye, tgt, up, 0.0f, ov.camRight, ov.camUp, ov.camFwd);
+        ov.orthoMat = MakeOrthoMatrix(halfW, halfH, 1.0f, 12000.0f);
+        ov.projMat = ov.orthoMat;
+    }
+    return ov;
+}
+
+inline void HandleAuxiliaryViewportCameraInteraction(ViewportPaneState& pane, int paneIdx, ImVec2 pMin, ImVec2 pMax, bool hovered) {
+    if (pane.camType == VCAM_ACTIVE) return;
+    if (isRendering || isColorPicking || g_GlobalEyedropper.active || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
+
+    static int s_AuxDragPane = -1;
+    static int s_AuxDragMode = 0; // 1: Orbit, 2: Pan, 3: Zoom
+    static ImVec2 s_AuxLastMouse = ImVec2(0.0f, 0.0f);
+
+    ImGuiIO& io = ImGui::GetIO();
+    float viewH = std::max(64.0f, pMax.y - pMin.y);
+
+    if (hovered) {
+        if (pane.camType == VCAM_CUSTOM_3D) {
+            g_HoverHintText = Tr("Custom 3D 뷰: Alt+좌드래그(오빗) · 중간버튼(팬) · 휠(줌) — Active Camera에 영향 없음",
+                                 "Custom 3D View: Alt+LMB (Orbit) · MMB (Pan) · Wheel (Zoom) — independent of Active Camera.");
+        }
+        else {
+            g_HoverHintText = Tr("직교 뷰: 중간버튼 또는 Alt+좌드래그(팬) · 휠(줌) — Active Camera에 영향 없음",
+                                 "Ortho View: MMB or Alt+LMB Drag (Pan) · Wheel (Zoom) — independent of Active Camera.");
+        }
+
+        if (io.MouseWheel != 0.0f) {
+            if (pane.camType == VCAM_CUSTOM_3D) {
+                pane.customDist = std::clamp(pane.customDist * std::pow(0.88f, io.MouseWheel), 60.0f, 9000.0f);
+            }
+            else {
+                pane.orthoZoom = std::clamp(pane.orthoZoom * std::pow(1.14f, io.MouseWheel), 0.08f, 16.0f);
+            }
+        }
+
+        if (s_AuxDragPane == -1) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && io.KeyAlt && io.KeyShift)) {
+                s_AuxDragPane = paneIdx;
+                s_AuxDragMode = 2; // Pan
+                s_AuxLastMouse = io.MousePos;
+            }
+            else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && (io.KeyAlt || u_gizmo_mode == GIZMO_NONE)) {
+                s_AuxDragPane = paneIdx;
+                s_AuxDragMode = (pane.camType == VCAM_CUSTOM_3D) ? 1 : 2; // Custom3D=Orbit, Ortho=Pan
+                s_AuxLastMouse = io.MousePos;
+            }
+            else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) && io.KeyAlt) {
+                s_AuxDragPane = paneIdx;
+                s_AuxDragMode = 3; // Zoom
+                s_AuxLastMouse = io.MousePos;
+            }
+        }
+    }
+
+    if (s_AuxDragPane == paneIdx) {
+        bool down = (s_AuxDragMode == 2)
+            ? (ImGui::IsMouseDown(ImGuiMouseButton_Middle) || ImGui::IsMouseDown(ImGuiMouseButton_Left))
+            : ((s_AuxDragMode == 1) ? ImGui::IsMouseDown(ImGuiMouseButton_Left) : ImGui::IsMouseDown(ImGuiMouseButton_Right));
+
+        if (down) {
+            float dx = io.MousePos.x - s_AuxLastMouse.x;
+            float dy = io.MousePos.y - s_AuxLastMouse.y;
+            s_AuxLastMouse = io.MousePos;
+
+            if (pane.camType == VCAM_CUSTOM_3D) {
+                if (s_AuxDragMode == 1) {
+                    pane.customYawDeg -= dx * 0.45f;
+                    pane.customPitchDeg = std::clamp(pane.customPitchDeg + dy * 0.42f, -86.0f, 86.0f);
+                }
+                else if (s_AuxDragMode == 2) {
+                    CameraRenderOverride ov = ComputeAuxiliaryCameraOverride(pane, std::max(0.1f, (pMax.x - pMin.x) / viewH));
+                    float panScale = (pane.customDist * 0.9f) / viewH;
+                    pane.customTargetX += (-ov.camRight.x * dx + ov.camUp.x * dy) * panScale;
+                    pane.customTargetY += (-ov.camRight.y * dx + ov.camUp.y * dy) * panScale;
+                    pane.customTargetZ += (-ov.camRight.z * dx + ov.camUp.z * dy) * panScale;
+                }
+                else if (s_AuxDragMode == 3) {
+                    pane.customDist = std::clamp(pane.customDist * std::pow(1.006f, dy - dx * 0.35f), 60.0f, 9000.0f);
+                }
+            }
+            else {
+                if (s_AuxDragMode == 2) {
+                    float unitsPerPx = (840.0f / std::max(0.08f, pane.orthoZoom)) / viewH;
+                    pane.orthoPanX -= dx * unitsPerPx;
+                    pane.orthoPanY += dy * unitsPerPx;
+                }
+                else if (s_AuxDragMode == 3) {
+                    pane.orthoZoom = std::clamp(pane.orthoZoom * std::pow(0.994f, dy), 0.08f, 16.0f);
+                }
+            }
+        }
+        else {
+            s_AuxDragPane = -1;
+            s_AuxDragMode = 0;
+        }
+    }
+}
+
+inline void DrawAuxiliaryViewport3DGuides(ImDrawList* draw, const ViewportPaneState& pane, ImVec2 pMin, ImVec2 pMax, const Mat4f& sceneBaseMat, float mainAspect) {
+    if (!g_ShowViewportGuides || pane.camType == VCAM_ACTIVE || !pane.hasLastMats) return;
+
+    const StudioThemePalette& T = GetTheme();
+    float vw = std::max(1.0f, pMax.x - pMin.x);
+    float vh = std::max(1.0f, pMax.y - pMin.y);
+    Mat4f vp = Mat4Mul(pane.lastProjMat, pane.lastViewMat);
+
+    auto mulMat4Pt = [](const Mat4f& M, Vec3f v, float& ox, float& oy, float& oz, float& ow) {
+        ox = M.m[0] * v.x + M.m[4] * v.y + M.m[8]  * v.z + M.m[12];
+        oy = M.m[1] * v.x + M.m[5] * v.y + M.m[9]  * v.z + M.m[13];
+        oz = M.m[2] * v.x + M.m[6] * v.y + M.m[10] * v.z + M.m[14];
+        ow = M.m[3] * v.x + M.m[7] * v.y + M.m[11] * v.z + M.m[15];
+    };
+
+    auto projectPt = [&](Vec3f worldPos, ImVec2& outSc) -> bool {
+        float cx, cy, cz, cw;
+        mulMat4Pt(vp, worldPos, cx, cy, cz, cw);
+        if (cw <= 0.001f) return false;
+        float ndcX = cx / cw;
+        float ndcY = cy / cw;
+        outSc = ImVec2(pMin.x + (ndcX * 0.5f + 0.5f) * vw, pMin.y + (0.5f - ndcY * 0.5f) * vh);
+        return true;
+    };
+
+    auto drawLine3D = [&](Vec3f a, Vec3f b, ImU32 col, float thk = 1.0f) {
+        float ax, ay, az, aw, bx, by, bz, bw;
+        mulMat4Pt(vp, a, ax, ay, az, aw);
+        mulMat4Pt(vp, b, bx, by, bz, bw);
+        const float epsW = 0.05f;
+        if (aw <= epsW && bw <= epsW) return;
+        if (aw <= epsW) {
+            float t = (epsW - aw) / std::max(1e-5f, bw - aw);
+            ax += (bx - ax) * t; ay += (by - ay) * t; az += (bz - az) * t; aw = epsW;
+        }
+        else if (bw <= epsW) {
+            float t = (epsW - bw) / std::max(1e-5f, aw - bw);
+            bx += (ax - bx) * t; by += (ay - by) * t; bz += (az - bz) * t; bw = epsW;
+        }
+        ImVec2 sa(pMin.x + ((ax / aw) * 0.5f + 0.5f) * vw, pMin.y + (0.5f - (ay / aw) * 0.5f) * vh);
+        ImVec2 sb(pMin.x + ((bx / bw) * 0.5f + 0.5f) * vw, pMin.y + (0.5f - (by / bw) * 0.5f) * vh);
+        draw->AddLine(sa, sb, col, thk);
+    };
+
+    draw->PushClipRect(pMin, pMax, true);
+    ImDrawListFlags prevFlags = draw->Flags;
+    draw->Flags |= ImDrawListFlags_AntiAliasedLines;
+
+    // 1) 3D 기준 평면 그리드 + 원점 축 (보조 뷰 공간 지각용)
+    ImU32 gridCol = T.isLight ? IM_COL32(60, 72, 92, 46) : IM_COL32(160, 178, 210, 34);
+    const float gStep = 100.0f;
+    const int gHalf = 6;
+    const float gSpan = gStep * gHalf;
+    for (int i = -gHalf; i <= gHalf; ++i) {
+        float c = i * gStep;
+        if (pane.camType == VCAM_FRONT) {
+            drawLine3D({ c, -gSpan, 0.0f }, { c, gSpan, 0.0f }, gridCol, 1.0f);
+            drawLine3D({ -gSpan, c, 0.0f }, { gSpan, c, 0.0f }, gridCol, 1.0f);
+        }
+        else if (pane.camType == VCAM_LEFT || pane.camType == VCAM_RIGHT) {
+            drawLine3D({ 0.0f, -gSpan, c }, { 0.0f, gSpan, c }, gridCol, 1.0f);
+            drawLine3D({ 0.0f, c, -gSpan }, { 0.0f, c, gSpan }, gridCol, 1.0f);
+        }
+        else { // TOP & CUSTOM_3D -> XZ floor grid
+            drawLine3D({ c, 0.0f, -gSpan }, { c, 0.0f, gSpan }, gridCol, 1.0f);
+            drawLine3D({ -gSpan, 0.0f, c }, { gSpan, 0.0f, c }, gridCol, 1.0f);
+        }
+    }
+    drawLine3D({ 0, 0, 0 }, { 90, 0, 0 }, IM_COL32(235, 86, 86, 175), 1.2f);
+    drawLine3D({ 0, 0, 0 }, { 0, 90, 0 }, IM_COL32(82, 212, 128, 175), 1.2f);
+    drawLine3D({ 0, 0, 0 }, { 0, 0, 90 }, IM_COL32(82, 152, 248, 175), 1.2f);
+
+    // 2) Active Camera 절두체(Frustum) 와이어프레임 & Target 라인
+    {
+        Vec3f camEye, camTgt, camBaseUp, cR, cU, cF;
+        ComputeEffectiveCameraVectorsForList(g_FormLayers, camEye, camTgt, camBaseUp);
+        MakeCameraViewMatrixFromVectors(camEye, camTgt, camBaseUp, u_cam_roll, cR, cU, cF);
+        float safeFov = std::clamp(u_cam_fov, 10.0f, 120.0f);
+        float tanHf = std::tan(safeFov * 0.5f * (PI_F / 180.0f));
+        float asp = std::max(0.1f, mainAspect);
+        float camDist = std::max(40.0f, Vec3Length(camTgt - camEye));
+        float nearD = std::clamp(camDist * 0.08f, 18.0f, 80.0f);
+        float farD  = std::clamp(camDist * 1.15f, 220.0f, 1800.0f);
+
+        auto frustumCorners = [&](float d, Vec3f outC[4]) {
+            float hh = d * tanHf;
+            float hw = hh * asp;
+            Vec3f cen = camEye + cF * d;
+            outC[0] = cen - cR * hw + cU * hh; // TL
+            outC[1] = cen + cR * hw + cU * hh; // TR
+            outC[2] = cen + cR * hw - cU * hh; // BR
+            outC[3] = cen - cR * hw - cU * hh; // BL
+        };
+        Vec3f nC[4], fC[4];
+        frustumCorners(nearD, nC);
+        frustumCorners(farD, fC);
+
+        ImU32 camCol = T.isLight ? IM_COL32(214, 126, 18, 225) : IM_COL32(255, 184, 76, 220);
+        ImU32 camSoft = T.isLight ? IM_COL32(214, 126, 18, 120) : IM_COL32(255, 184, 76, 115);
+
+        for (int i = 0; i < 4; ++i) {
+            drawLine3D(camEye, nC[i], camCol, 1.1f);
+            drawLine3D(nC[i], fC[i], camSoft, 1.0f);
+            drawLine3D(nC[i], nC[(i + 1) % 4], camCol, 1.1f);
+            drawLine3D(fC[i], fC[(i + 1) % 4], camSoft, 1.0f);
+        }
+        if (u_cam_dof_enabled) {
+            Vec3f dofC[4];
+            frustumCorners(std::clamp(u_cam_focus_dist, nearD, farD), dofC);
+            ImU32 dofCol = IM_COL32(94, 226, 184, 180);
+            for (int i = 0; i < 4; ++i) drawLine3D(dofC[i], dofC[(i + 1) % 4], dofCol, 1.1f);
+        }
+        drawLine3D(camEye, camTgt, camSoft, 1.0f);
+
+        ImVec2 eyeSc, tgtSc;
+        if (projectPt(camEye, eyeSc)) {
+            draw->AddCircleFilled(eyeSc, 4.0f, camCol, 12);
+            draw->AddText(ImVec2(eyeSc.x + 6.0f, eyeSc.y - 7.0f), camCol, "Active Cam");
+        }
+        if (projectPt(camTgt, tgtSc)) {
+            draw->AddLine(ImVec2(tgtSc.x - 4.0f, tgtSc.y), ImVec2(tgtSc.x + 4.0f, tgtSc.y), camCol, 1.1f);
+            draw->AddLine(ImVec2(tgtSc.x, tgtSc.y - 4.0f), ImVec2(tgtSc.x, tgtSc.y + 4.0f), camCol, 1.1f);
+        }
+    }
+
+    // 3) 3D 레이어 바운딩 와이어프레임 & Null Object 3축 표시
+    auto mulMat4V3 = [](const Mat4f& M, Vec3f v) -> Vec3f {
+        return {
+            M.m[0] * v.x + M.m[4] * v.y + M.m[8]  * v.z + M.m[12],
+            M.m[1] * v.x + M.m[5] * v.y + M.m[9]  * v.z + M.m[13],
+            M.m[2] * v.x + M.m[6] * v.y + M.m[10] * v.z + M.m[14]
+        };
+    };
+
+    for (int li = 0; li < (int)g_FormLayers.size(); ++li) {
+        const FormLayer& L = g_FormLayers[li];
+        if (!L.visible || L.layerType == LAYER_ADJUSTMENT) continue;
+        bool isAct = (li == active_form_layer_idx);
+        Mat4f wMat = Mat4Mul(sceneBaseMat, ComputeLayerWorldMatrixForList(g_FormLayers, li));
+        Vec3f originW = mulMat4V3(wMat, { 0.0f, 0.0f, 0.0f });
+
+        if (L.layerType == LAYER_NULL) {
+            float axLen = 48.0f;
+            drawLine3D(originW, mulMat4V3(wMat, { axLen, 0, 0 }), IM_COL32(242, 92, 92, 230), isAct ? 1.6f : 1.1f);
+            drawLine3D(originW, mulMat4V3(wMat, { 0, axLen, 0 }), IM_COL32(92, 224, 138, 230), isAct ? 1.6f : 1.1f);
+            drawLine3D(originW, mulMat4V3(wMat, { 0, 0, axLen }), IM_COL32(92, 166, 250, 230), isAct ? 1.6f : 1.1f);
+            ImVec2 oSc;
+            if (projectPt(originW, oSc)) {
+                ImU32 nCol = isAct ? T.accent : IM_COL32(216, 178, 92, 210);
+                ImVec2 dia[4] = { ImVec2(oSc.x, oSc.y - 5.5f), ImVec2(oSc.x + 5.5f, oSc.y), ImVec2(oSc.x, oSc.y + 5.5f), ImVec2(oSc.x - 5.5f, oSc.y) };
+                draw->AddPolyline(dia, 4, nCol, ImDrawFlags_Closed, isAct ? 1.6f : 1.1f);
+                draw->AddText(ImVec2(oSc.x + 7.0f, oSc.y - 7.0f), nCol, L.name.c_str());
+            }
+        }
+        else {
+            float hx = 100.0f, hy = 100.0f, hz = 100.0f;
+            if (L.layerType == LAYER_FORM) {
+                if (L.baseFormType == FORM_SPHERE) {
+                    hx = hy = hz = std::max(10.0f, L.formSphereRadius);
+                }
+                else if (L.baseFormType == FORM_OBJ_MODEL) {
+                    hx = hy = hz = std::max(10.0f, L.objScale * 0.5f);
+                }
+                else {
+                    hx = std::max(8.0f, L.formSizeX * 0.5f);
+                    hy = std::max(8.0f, L.formSizeY * 0.5f);
+                    hz = std::max(4.0f, L.formSizeZ * 0.5f);
+                }
+            }
+            else { // LAYER_SOLID / LAYER_PRECOMP
+                hx = std::max(10.0f, L.solidWidth * 0.5f);
+                hy = std::max(10.0f, L.solidHeight * 0.5f);
+                hz = 1.0f;
+            }
+            Vec3f c[8] = {
+                mulMat4V3(wMat, { -hx, -hy, -hz }), mulMat4V3(wMat, {  hx, -hy, -hz }),
+                mulMat4V3(wMat, {  hx,  hy, -hz }), mulMat4V3(wMat, { -hx,  hy, -hz }),
+                mulMat4V3(wMat, { -hx, -hy,  hz }), mulMat4V3(wMat, {  hx, -hy,  hz }),
+                mulMat4V3(wMat, {  hx,  hy,  hz }), mulMat4V3(wMat, { -hx,  hy,  hz })
+            };
+            ImU32 boxCol = isAct
+                ? ((T.accent & 0x00FFFFFF) | 0xC8000000)
+                : (T.isLight ? IM_COL32(72, 82, 102, 115) : IM_COL32(170, 184, 208, 92));
+            float thk = isAct ? 1.2f : 1.0f;
+            for (int e = 0; e < 4; ++e) {
+                drawLine3D(c[e], c[(e + 1) % 4], boxCol, thk);
+                drawLine3D(c[4 + e], c[4 + (e + 1) % 4], boxCol, thk);
+                drawLine3D(c[e], c[4 + e], boxCol, thk);
+            }
+        }
+    }
+
+    draw->Flags = prevFlags;
+    draw->PopClipRect();
 }

@@ -61,11 +61,107 @@ struct AudioClipPlaybackSpan {
     ma_uint64 durationFrames = 0;
     ma_uint64 sourceOffsetFrames = 0;
     int trackIdx = -1;
+    float gain = 1.0f;
+    int clipId = -1;
+    std::shared_ptr<AudioAssetBuffer> asset;
 };
 inline std::mutex g_AudioSpanMutex;
 inline std::vector<AudioClipPlaybackSpan> g_AudioPlaybackSpans;
 inline bool g_HasAnyAudioClipsSnap = false;
 inline ma_uint64 g_AudioTimelineEndFrames = 0;
+
+inline std::shared_ptr<AudioAssetBuffer> GetCachedAudioAsset(const std::string& path) {
+    if (path.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(g_AudioAssetCacheMutex);
+    auto it = g_AudioAssetCache.find(path);
+    return (it != g_AudioAssetCache.end()) ? it->second : nullptr;
+}
+
+inline std::shared_ptr<AudioAssetBuffer> LoadOrGetAudioAsset(const std::string& path, bool showError = false);
+
+// ====================================================================================
+// --- Part 2-2: 타임라인 트랙 그룹화(Group with above track) & 상속 평가 헬퍼 ---
+// ====================================================================================
+inline void SanitizeTrackGroupFlags() {
+    if (g_PlaylistTracks.empty()) return;
+    g_PlaylistTracks[0].groupedWithAbove = false;
+}
+
+inline int GetTrackGroupParentIdx(int trackIdx) {
+    if (trackIdx < 0 || trackIdx >= (int)g_PlaylistTracks.size()) return trackIdx;
+    int cur = trackIdx;
+    while (cur > 0 && g_PlaylistTracks[cur].groupedWithAbove) {
+        cur--;
+    }
+    return cur;
+}
+
+inline bool IsTrackGroupParent(int trackIdx) {
+    if (trackIdx < 0 || trackIdx + 1 >= (int)g_PlaylistTracks.size()) return false;
+    return g_PlaylistTracks[trackIdx + 1].groupedWithAbove;
+}
+
+inline bool IsTrackHiddenByCollapsedGroup(int trackIdx) {
+    if (trackIdx <= 0 || trackIdx >= (int)g_PlaylistTracks.size()) return false;
+    int cur = trackIdx;
+    while (cur > 0 && g_PlaylistTracks[cur].groupedWithAbove) {
+        cur--;
+        if (g_PlaylistTracks[cur].groupCollapsed) return true;
+    }
+    return false;
+}
+
+inline bool IsTrackEffectivelyDisabled(int trackIdx) {
+    if (trackIdx < 0 || trackIdx >= (int)g_PlaylistTracks.size()) return false;
+    int cur = trackIdx;
+    if (g_PlaylistTracks[cur].disabled) return true;
+    while (cur > 0 && g_PlaylistTracks[cur].groupedWithAbove) {
+        cur--;
+        if (g_PlaylistTracks[cur].disabled) return true;
+    }
+    return false;
+}
+
+inline bool IsTrackEffectivelyMuted(int trackIdx) {
+    if (trackIdx < 0 || trackIdx >= (int)g_PlaylistTracks.size()) return false;
+    int cur = trackIdx;
+    if (g_PlaylistTracks[cur].muted) return true;
+    while (cur > 0 && g_PlaylistTracks[cur].groupedWithAbove) {
+        cur--;
+        if (g_PlaylistTracks[cur].muted) return true;
+    }
+    return false;
+}
+
+// Part A-3: 오디오·비디오·이미지·오토메이션·레이어 등 모든 타임라인 클립 기준 마스터 재생 길이(초) 동적 계산
+inline double ComputeMasterTimelineDurationSec() {
+    double maxEnd = 0.0;
+    for (const auto& c : g_PlaylistClips) {
+        if (c.trackIdx >= 0 && c.trackIdx < (int)g_PlaylistTracks.size() && IsTrackEffectivelyDisabled(c.trackIdx)) {
+            continue;
+        }
+        double cEnd = (double)std::max(0.0f, c.startTimeSec) + (double)std::max(0.0f, c.durationSec);
+        if (cEnd > maxEnd) maxEnd = cEnd;
+    }
+    if (maxEnd <= 0.001 && !g_PlaylistClips.empty()) {
+        for (const auto& c : g_PlaylistClips) {
+            double cEnd = (double)std::max(0.0f, c.startTimeSec) + (double)std::max(0.0f, c.durationSec);
+            if (cEnd > maxEnd) maxEnd = cEnd;
+        }
+    }
+    return maxEnd;
+}
+
+inline bool HasAnyAudioClipOnTimeline() {
+    for (const auto& c : g_PlaylistClips) {
+        if (c.clipType == CLIP_AUDIO && !c.mediaPath.empty()) return true;
+    }
+    return false;
+}
+
+inline bool HasRenderableTimelineContent() {
+    return ComputeMasterTimelineDurationSec() > 0.05;
+}
 
 inline void ResetAllTrackMeters() {
     for (int t = 0; t < MAX_TRACK_METERS; ++t) {
@@ -77,7 +173,7 @@ inline void ResetAllTrackMeters() {
 struct AudioDeclickState {
     float lastOutL = 0.0f;
     float lastOutR = 0.0f;
-    ma_uint64 expectedNextSrcFrame = UINT64_MAX;
+    ma_uint64 expectedNextTimelineFrame = UINT64_MAX;
     bool wasAudible = false;
     bool prevMonitorDsp = false;
     bool prevMonitorVst = true;
@@ -89,7 +185,7 @@ struct AudioDeclickState {
     void reset() {
         lastOutL = 0.0f;
         lastOutR = 0.0f;
-        expectedNextSrcFrame = UINT64_MAX;
+        expectedNextTimelineFrame = UINT64_MAX;
         wasAudible = false;
         prevMonitorDsp = u_monitor_dsp_audio;
         prevMonitorVst = u_monitor_vst_audio;
@@ -101,6 +197,7 @@ struct AudioDeclickState {
 };
 inline AudioDeclickState g_PlaybackDeclick;
 
+// Part A-1 & A-3 & A-4: 다중 오디오 클립 에셋 동기화 + 전체 클립 마스터 길이 + 루프 구간 스냅샷
 inline void SyncAudioPlaybackSpans() {
     double sr = (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed));
     bool anySolo = false;
@@ -110,11 +207,18 @@ inline void SyncAudioPlaybackSpans() {
 
     std::vector<AudioClipPlaybackSpan> spans;
     bool hasAudio = false;
-    ma_uint64 maxEndFrame = (ma_uint64)std::max<long long>(1LL, std::llround((double)std::max(1.0f, mediaDurationSec) * sr));
+    std::string firstAudioPath = "";
+    double masterEndSec = ComputeMasterTimelineDurationSec();
+    if (masterEndSec > 0.05) {
+        mediaDurationSec = (float)masterEndSec;
+    }
+    ma_uint64 maxEndFrame = (ma_uint64)std::max<long long>(1LL, std::llround(std::max(0.0, masterEndSec) * sr));
 
     for (const auto& c : g_PlaylistClips) {
         if (c.clipType != CLIP_AUDIO) continue;
         hasAudio = true;
+        if (firstAudioPath.empty() && !c.mediaPath.empty()) firstAudioPath = c.mediaPath;
+
         ma_uint64 startF = (ma_uint64)std::max<long long>(0LL, std::llround((double)c.startTimeSec * sr));
         ma_uint64 durF = (ma_uint64)std::max<long long>(1LL, std::llround((double)c.durationSec * sr));
         ma_uint64 offF = (ma_uint64)std::max<long long>(0LL, std::llround((double)c.sourceOffsetSec * sr));
@@ -123,16 +227,137 @@ inline void SyncAudioPlaybackSpans() {
         if (c.muted) continue;
         if (c.trackIdx >= 0 && c.trackIdx < (int)g_PlaylistTracks.size()) {
             const auto& tr = g_PlaylistTracks[c.trackIdx];
-            if (tr.disabled || tr.muted) continue;
+            if (IsTrackEffectivelyDisabled(c.trackIdx) || IsTrackEffectivelyMuted(c.trackIdx)) continue;
             if (anySolo && !tr.solo) continue;
         }
-        spans.push_back({ startF, durF, offF, c.trackIdx });
+        std::shared_ptr<AudioAssetBuffer> asset = LoadOrGetAudioAsset(c.mediaPath, false);
+        if (!asset || asset->pcm.empty()) continue;
+
+        AudioClipPlaybackSpan sp;
+        sp.startFrame = startF;
+        sp.durationFrames = durF;
+        sp.sourceOffsetFrames = offF;
+        sp.trackIdx = c.trackIdx;
+        sp.gain = std::clamp(c.gain, 0.0f, 4.0f);
+        sp.clipId = c.id;
+        sp.asset = std::move(asset);
+        spans.push_back(std::move(sp));
     }
+
+    loadedAudioPath = firstAudioPath;
+
+    // Loop Region 원자적 스냅샷 갱신
+    bool loopValid = u_loop_enabled && (u_loop_end_sec > u_loop_start_sec + 0.02f);
+    ma_uint64 loopStartF = loopValid ? (ma_uint64)std::max<long long>(0LL, std::llround((double)std::max(0.0f, u_loop_start_sec) * sr)) : 0;
+    ma_uint64 loopEndF = loopValid ? (ma_uint64)std::max<long long>((long long)loopStartF + 1LL, std::llround((double)u_loop_end_sec * sr)) : 0;
+    g_LoopStartFrameAtomic.store(loopStartF, std::memory_order_relaxed);
+    g_LoopEndFrameAtomic.store(loopEndF, std::memory_order_relaxed);
+    g_LoopEnabledAtomic.store(loopValid, std::memory_order_release);
 
     std::lock_guard<std::mutex> lk(g_AudioSpanMutex);
     g_AudioPlaybackSpans.swap(spans);
     g_HasAnyAudioClipsSnap = hasAudio;
     g_AudioTimelineEndFrames = maxEndFrame;
+}
+
+// Part A-1: 다중 오디오 클립 실시간 합산(Mixing) 엔진 (실시간 재생 콜백 & 오프라인 영상 내보내기 공용)
+inline bool MixTimelineAudioChunk(
+    ma_uint64 startTimelineFrame,
+    int numFrames,
+    int outSampleRate,
+    const std::vector<AudioClipPlaybackSpan>& spans,
+    float* outStereo,
+    float* outTrackPeakL,
+    float* outTrackPeakR,
+    int declickFrames = 192)
+{
+    if (!outStereo || numFrames <= 0) return false;
+    std::memset(outStereo, 0, sizeof(float) * (size_t)numFrames * 2);
+    if (spans.empty()) return false;
+
+    const double outSr = (double)std::max(1, outSampleRate);
+    const ma_uint64 chunkEnd = startTimelineFrame + (ma_uint64)numFrames;
+    bool anyAudible = false;
+
+    for (const auto& sp : spans) {
+        if (!sp.asset || sp.asset->pcm.empty() || sp.durationFrames == 0 || sp.gain <= 0.0001f) continue;
+        const ma_uint64 spEnd = sp.startFrame + sp.durationFrames;
+        if (spEnd <= startTimelineFrame || sp.startFrame >= chunkEnd) continue;
+
+        const auto& asset = *sp.asset;
+        const size_t srcCh = (size_t)std::max(1, asset.channels);
+        const size_t srcTotal = asset.pcm.size() / srcCh;
+        if (srcTotal == 0) continue;
+
+        const double rateRatio = (double)std::max(1, asset.sampleRate) / outSr;
+        const bool sameRate = (asset.sampleRate == outSampleRate);
+        const ma_uint64 ovStart = std::max(startTimelineFrame, sp.startFrame);
+        const ma_uint64 ovEnd = std::min(chunkEnd, spEnd);
+        const int iStart = (int)(ovStart - startTimelineFrame);
+        const int iEnd = (int)(ovEnd - startTimelineFrame);
+        const float clipGain = sp.gain;
+        const ma_uint64 fadeLen = (ma_uint64)std::max(1, std::min<int>(declickFrames, (int)std::min<ma_uint64>(sp.durationFrames / 2, 256)));
+
+        float tPeakL = (outTrackPeakL && sp.trackIdx >= 0 && sp.trackIdx < MAX_TRACK_METERS) ? outTrackPeakL[sp.trackIdx] : 0.0f;
+        float tPeakR = (outTrackPeakR && sp.trackIdx >= 0 && sp.trackIdx < MAX_TRACK_METERS) ? outTrackPeakR[sp.trackIdx] : 0.0f;
+
+        for (int i = iStart; i < iEnd; ++i) {
+            const ma_uint64 tlFrame = startTimelineFrame + (ma_uint64)i;
+            const ma_uint64 localInClip = tlFrame - sp.startFrame;
+            const ma_uint64 srcDevFrame = localInClip + sp.sourceOffsetFrames;
+
+            float sL = 0.0f, sR = 0.0f;
+            if (sameRate) {
+                if (srcDevFrame < (ma_uint64)srcTotal) {
+                    size_t idx = (size_t)srcDevFrame * srcCh;
+                    sL = asset.pcm[idx];
+                    sR = (srcCh > 1) ? asset.pcm[idx + 1] : sL;
+                }
+                else {
+                    continue;
+                }
+            }
+            else {
+                double fSrc = (double)srcDevFrame * rateRatio;
+                size_t i0 = (size_t)std::floor(fSrc);
+                if (i0 >= srcTotal) continue;
+                size_t i1 = std::min(i0 + 1, srcTotal - 1);
+                float frac = (float)(fSrc - (double)i0);
+                float l0 = asset.pcm[i0 * srcCh];
+                float r0 = (srcCh > 1) ? asset.pcm[i0 * srcCh + 1] : l0;
+                float l1 = asset.pcm[i1 * srcCh];
+                float r1 = (srcCh > 1) ? asset.pcm[i1 * srcCh + 1] : l1;
+                sL = l0 + (l1 - l0) * frac;
+                sR = r0 + (r1 - r0) * frac;
+            }
+
+            float env = clipGain;
+            if (localInClip < fadeLen) {
+                env *= (float)(localInClip + 1) / (float)fadeLen;
+            }
+            ma_uint64 rem = sp.durationFrames - localInClip;
+            if (rem <= fadeLen) {
+                env *= (float)(rem > 0 ? rem - 1 : 0) / (float)fadeLen;
+            }
+            sL *= env;
+            sR *= env;
+
+            outStereo[i * 2 + 0] += sL;
+            outStereo[i * 2 + 1] += sR;
+            anyAudible = true;
+
+            float aL = std::abs(sL);
+            float aR = std::abs(sR);
+            if (aL > tPeakL) tPeakL = aL;
+            if (aR > tPeakR) tPeakR = aR;
+        }
+
+        if (outTrackPeakL && outTrackPeakR && sp.trackIdx >= 0 && sp.trackIdx < MAX_TRACK_METERS) {
+            outTrackPeakL[sp.trackIdx] = tPeakL;
+            outTrackPeakR[sp.trackIdx] = tPeakR;
+        }
+    }
+    return anyAudible;
 }
 
 // ====================================================================================
@@ -168,8 +393,10 @@ inline void RegisterAutomatableParam(const std::string& name, float* ptr, float 
 }
 
 inline AutomatableParamDesc* FindAutomatableParamByName(const std::string& name) {
+    // 구버전 .avproj 하위 호환 별칭: "Visualizer Gamma" -> "Master Gamma"
+    const std::string lookup = (name == "Visualizer Gamma") ? std::string("Master Gamma") : name;
     for (auto& p : g_AutomatableParams) {
-        if (p.name == name) return &p;
+        if (p.name == lookup) return &p;
     }
     return nullptr;
 }
@@ -238,18 +465,48 @@ inline float EvaluateAutomationClipNormalized(const PlaylistClip& clip, float lo
     return clip.points.back().valueNorm;
 }
 
+inline float GetDefaultNewClipDurationSec() {
+    if (u_timeline_grid_mode == 0) {
+        return std::max(0.25f, (60.0f / std::max(20.0f, u_bpm)) * 4.0f); // BPM 모드: 기본 1칸(1 Bar)
+    }
+    return std::max(0.5f, g_TimelineDefaultCellSec); // Time & FPS 모드: 현재 주 그리드 1칸
+}
+
 inline void EvaluateTimelineAutomations(float playheadSec) {
     bool anySolo = false;
     for (const auto& tr : g_PlaylistTracks) {
         if (!tr.disabled && tr.solo) { anySolo = true; break; }
     }
 
-    bool hsvaModified = false;
+    // 12단계 Part A-2: 동일 파라미터별로 활성 클립 평가 + 클립 경계 밖 구간 값 유지(Boundary Hold)
+    struct ParamAutoEval {
+        float* ptr = nullptr;
+        bool hasInside = false;
+        float insideStart = -1e9f;
+        float insideVal = 0.0f;
+        bool hasBefore = false;
+        float beforeMaxEnd = -1e9f;
+        float beforeEndVal = 0.0f;
+        bool hasAfter = false;
+        float afterMinStart = 1e9f;
+        float afterStartVal = 0.0f;
+    };
+    static std::vector<ParamAutoEval> evals;
+    evals.clear();
+
+    auto getOrAddEval = [&](float* ptr) -> ParamAutoEval& {
+        for (auto& e : evals) {
+            if (e.ptr == ptr) return e;
+        }
+        evals.push_back(ParamAutoEval{ ptr });
+        return evals.back();
+    };
+
     for (auto& clip : g_PlaylistClips) {
-        if (clip.clipType != CLIP_AUTOMATION || clip.muted) continue;
+        if (clip.clipType != CLIP_AUTOMATION || clip.muted || clip.points.empty()) continue;
         if (clip.trackIdx >= 0 && clip.trackIdx < (int)g_PlaylistTracks.size()) {
             const auto& tr = g_PlaylistTracks[clip.trackIdx];
-            if (tr.disabled || tr.muted) continue;
+            if (IsTrackEffectivelyDisabled(clip.trackIdx) || IsTrackEffectivelyMuted(clip.trackIdx)) continue;
             if (anySolo && !tr.solo) continue;
         }
         if (!clip.targetParamPtr && !clip.targetParamName.empty()) {
@@ -261,12 +518,50 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
         }
         if (!clip.targetParamPtr) continue;
 
-        if (playheadSec >= clip.startTimeSec && playheadSec <= clip.startTimeSec + clip.durationSec) {
-            float localT = playheadSec - clip.startTimeSec;
+        ParamAutoEval& pe = getOrAddEval(clip.targetParamPtr);
+        float cStart = clip.startTimeSec;
+        float cEnd = clip.startTimeSec + clip.durationSec;
+
+        if (playheadSec >= cStart && playheadSec <= cEnd) {
+            float localT = playheadSec - cStart;
             float normVal = std::clamp(EvaluateAutomationClipNormalized(clip, localT), 0.0f, 1.0f);
-            *clip.targetParamPtr = clip.paramMin + normVal * (clip.paramMax - clip.paramMin);
-            if (clip.targetParamPtr == &u_pt_hue || clip.targetParamPtr == &u_pt_sat ||
-                clip.targetParamPtr == &u_pt_val || clip.targetParamPtr == &u_pt_alpha) {
+            float realVal = clip.paramMin + normVal * (clip.paramMax - clip.paramMin);
+            if (!pe.hasInside || cStart >= pe.insideStart) {
+                pe.hasInside = true;
+                pe.insideStart = cStart;
+                pe.insideVal = realVal;
+            }
+        }
+        else if (cEnd < playheadSec) {
+            if (!pe.hasBefore || cEnd >= pe.beforeMaxEnd) {
+                float normEnd = std::clamp(EvaluateAutomationClipNormalized(clip, clip.durationSec), 0.0f, 1.0f);
+                pe.hasBefore = true;
+                pe.beforeMaxEnd = cEnd;
+                pe.beforeEndVal = clip.paramMin + normEnd * (clip.paramMax - clip.paramMin);
+            }
+        }
+        else if (cStart > playheadSec) {
+            if (!pe.hasAfter || cStart < pe.afterMinStart) {
+                float normStart = std::clamp(EvaluateAutomationClipNormalized(clip, 0.0f), 0.0f, 1.0f);
+                pe.hasAfter = true;
+                pe.afterMinStart = cStart;
+                pe.afterStartVal = clip.paramMin + normStart * (clip.paramMax - clip.paramMin);
+            }
+        }
+    }
+
+    bool hsvaModified = false;
+    for (const auto& pe : evals) {
+        float finalVal = 0.0f;
+        bool apply = false;
+        if (pe.hasInside) { finalVal = pe.insideVal; apply = true; }
+        else if (pe.hasBefore) { finalVal = pe.beforeEndVal; apply = true; }
+        else if (pe.hasAfter) { finalVal = pe.afterStartVal; apply = true; }
+
+        if (apply && pe.ptr) {
+            *pe.ptr = finalVal;
+            if (pe.ptr == &u_pt_hue || pe.ptr == &u_pt_sat ||
+                pe.ptr == &u_pt_val || pe.ptr == &u_pt_alpha) {
                 hsvaModified = true;
             }
         }
@@ -315,14 +610,17 @@ inline void CreateAutomationClipOnTimeline(const std::string& paramName, float* 
 
     float curVal = paramPtr ? *paramPtr : defaultVal;
     float normVal = std::clamp((curVal - minVal) / std::max(0.0001f, maxVal - minVal), 0.0f, 1.0f);
-    float clipDur = std::max(8.0f, mediaDurationSec > 1.0f ? mediaDurationSec : 32.0f);
+    // 12단계 Part A-2: 신규 오토메이션 클립 기본 길이 = 타임라인 그리드 1칸(1 Bar / 1 Cell)
+    float clipDur = GetDefaultNewClipDurationSec();
+    float startSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
+    if (startSec < 0.01f) startSec = 0.0f;
 
     PlaylistClip clip;
     clip.id = g_NextClipId++;
     clip.trackIdx = targetTrackIdx;
     clip.clipType = CLIP_AUTOMATION;
     clip.name = paramName + " (Auto)";
-    clip.startTimeSec = 0.0f;
+    clip.startTimeSec = startSec;
     clip.durationSec = clipDur;
     clip.targetParamName = paramName;
     clip.targetParamPtr = paramPtr;
@@ -342,6 +640,7 @@ inline void CreateAutomationClipOnTimeline(const std::string& paramName, float* 
     clip.points.push_back({ clipDur, normVal, 0.0f, CURVE_SINGLE });
 
     g_PlaylistClips.push_back(clip);
+    SelectSingleClip(clip.id);
     RecordUndoHistoryIfChanged();
     g_SaveStatusText = "Created Automation Clip: " + paramName;
     g_SaveStatusTimer = 3.0f;
@@ -359,7 +658,7 @@ inline bool IsBackgroundClipActiveAtTime(float playheadSec) {
             if (c.muted) continue;
             if (c.trackIdx >= 0 && c.trackIdx < (int)g_PlaylistTracks.size()) {
                 const auto& tr = g_PlaylistTracks[c.trackIdx];
-                if (tr.disabled || tr.muted) continue;
+                if (IsTrackEffectivelyDisabled(c.trackIdx) || IsTrackEffectivelyMuted(c.trackIdx)) continue;
                 if (anySolo && !tr.solo) continue;
             }
             if (playheadSec >= c.startTimeSec && playheadSec <= c.startTimeSec + c.durationSec) {
@@ -370,20 +669,97 @@ inline bool IsBackgroundClipActiveAtTime(float playheadSec) {
     return false;
 }
 
+// Part 2-1: 씬 레이어(Form / Solid / Adjustment / Pre-Comp) <-> 타임라인 CLIP_LAYER 실시간 연동
+inline bool IsSceneLayerActiveAtTime(int compId, const FormLayer& layer, float playheadSec) {
+    bool hasAnyClipForLayer = false;
+    bool anySolo = false;
+    for (size_t ti = 0; ti < g_PlaylistTracks.size(); ++ti) {
+        if (!IsTrackEffectivelyDisabled((int)ti) && g_PlaylistTracks[ti].solo) { anySolo = true; break; }
+    }
+
+    for (const auto& c : g_PlaylistClips) {
+        if (c.clipType != CLIP_LAYER) continue;
+        if (c.linkedLayerId != layer.layerId || c.linkedCompId != compId) continue;
+        hasAnyClipForLayer = true;
+        if (c.muted) continue;
+        if (c.trackIdx >= 0 && c.trackIdx < (int)g_PlaylistTracks.size()) {
+            if (IsTrackEffectivelyDisabled(c.trackIdx) || IsTrackEffectivelyMuted(c.trackIdx)) continue;
+            if (anySolo && !g_PlaylistTracks[c.trackIdx].solo) continue;
+        }
+        if (playheadSec >= c.startTimeSec && playheadSec <= c.startTimeSec + c.durationSec) {
+            return true;
+        }
+    }
+    if (!hasAnyClipForLayer && !layer.hasTimelineClipBound) {
+        return true; // 구버전 .avproj 하위 호환: 타임라인 클립 미바인딩 레이어는 상시 표시
+    }
+    return false;
+}
+
+inline void CreateLayerClipOnTimeline(FormLayer& layer, int compId, int preferredTrack = -1, bool placeAtZero = false) {
+    if (layer.layerType == LAYER_NULL) return;
+    if (g_PlaylistTracks.empty()) {
+        for (int t = 1; t <= 6; ++t) g_PlaylistTracks.push_back({ "Track " + std::to_string(t), 0, false, false, 64.0f });
+    }
+
+    int targetTrack = preferredTrack;
+    if (targetTrack < 0 || targetTrack >= (int)g_PlaylistTracks.size()) {
+        targetTrack = -1;
+        for (size_t i = 0; i < g_PlaylistTracks.size(); ++i) {
+            bool occupied = false;
+            for (const auto& c : g_PlaylistClips) {
+                if (c.trackIdx == (int)i) { occupied = true; break; }
+            }
+            if (!occupied) { targetTrack = (int)i; break; }
+        }
+        if (targetTrack == -1) {
+            targetTrack = (int)g_PlaylistTracks.size();
+            g_PlaylistTracks.push_back({ "Track " + std::to_string(targetTrack + 1), 0, false, false, 64.0f });
+        }
+    }
+
+    float startSec = 0.0f;
+    if (!placeAtZero) {
+        startSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
+        if (startSec < 0.01f) startSec = 0.0f;
+    }
+    float clipDur = GetDefaultNewClipDurationSec();
+
+    PlaylistClip clip;
+    clip.id = g_NextClipId++;
+    clip.trackIdx = targetTrack;
+    clip.clipType = CLIP_LAYER;
+    clip.name = layer.name;
+    clip.startTimeSec = startSec;
+    clip.durationSec = clipDur;
+    clip.linkedLayerId = layer.layerId;
+    clip.linkedCompId = compId;
+    clip.color = (layer.layerType == LAYER_SOLID) ? IM_COL32(138, 108, 188, 255)
+        : ((layer.layerType == LAYER_ADJUSTMENT) ? IM_COL32(84, 162, 148, 255)
+        : ((layer.layerType == LAYER_PRECOMP) ? IM_COL32(174, 126, 86, 255) : IM_COL32(96, 134, 212, 255)));
+
+    layer.hasTimelineClipBound = true;
+    g_PlaylistClips.push_back(clip);
+    SelectSingleClip(clip.id);
+    SyncAudioPlaybackSpans();
+}
+
 #endif // AETHER_AUTOMATION_ENGINE_DEFINED
 
 // 오디오, 비디오, 이미지를 로드하면 지정한 트랙(또는 비어 있는 트랙)에 클립으로 즉시 배치
+// Part A-1: 오디오 클립(CLIP_AUDIO)은 기존 클립을 덮어쓰지 않고 항상 새 다중 클립으로 추가!
 inline void SyncMediaClipToTimeline(int clipType, const std::string& name, const std::string& path, float durationSec, int preferredTrack = -1) {
     if (g_PlaylistTracks.empty()) {
         for (int t = 1; t <= 6; ++t) g_PlaylistTracks.push_back({ "Track " + std::to_string(t), 0, false, false, 64.0f });
     }
 
-    if (preferredTrack < 0) {
+    if (preferredTrack < 0 && clipType != CLIP_AUDIO) {
         for (auto& c : g_PlaylistClips) {
             if (c.clipType == clipType) {
                 c.name = name;
                 c.mediaPath = path;
                 c.durationSec = std::max(1.0f, durationSec);
+                SyncAudioPlaybackSpans();
                 return;
             }
         }
@@ -412,10 +788,12 @@ inline void SyncMediaClipToTimeline(int clipType, const std::string& name, const
     clip.name = name;
     clip.mediaPath = path;
     clip.startTimeSec = 0.0f;
-    clip.durationSec = std::max(1.0f, durationSec);
+    clip.durationSec = std::max(0.25f, durationSec);
+    clip.gain = 1.0f;
     clip.color = (clipType == CLIP_AUDIO) ? IM_COL32(64, 132, 196, 255)
         : (clipType == CLIP_VIDEO ? IM_COL32(176, 114, 78, 255) : IM_COL32(82, 152, 132, 255));
     g_PlaylistClips.push_back(clip);
+    SelectSingleClip(clip.id);
     SyncAudioPlaybackSpans();
 }
 
@@ -1067,11 +1445,22 @@ inline void LoadAppSettings() {
 // 공통 트랜스포트 제어 (Play / Pause / Stop 3버튼 및 Spacebar 동작 통일)
 inline void TransportPlay() {
     currentMode = MODE_MEDIA;
+    SyncAudioPlaybackSpans();
     if (!isMediaPlaying.load(std::memory_order_relaxed)) {
         double sr = (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed));
-        ma_uint64 endFrames = (ma_uint64)std::max<long long>(1LL, std::llround((double)std::max(1.0f, mediaDurationSec) * sr));
+        double masterDur = ComputeMasterTimelineDurationSec();
+        ma_uint64 endFrames = (ma_uint64)std::max<long long>(1LL, std::llround(std::max(1.0, masterDur) * sr));
         ma_uint64 cur = timeline_pos.load(std::memory_order_relaxed);
-        if (cur >= endFrames) {
+        bool loopOn = g_LoopEnabledAtomic.load(std::memory_order_acquire);
+        ma_uint64 loopStartF = g_LoopStartFrameAtomic.load(std::memory_order_relaxed);
+        ma_uint64 loopEndF = g_LoopEndFrameAtomic.load(std::memory_order_relaxed);
+        if (loopOn && loopEndF > loopStartF) {
+            if (cur >= loopEndF || cur < loopStartF) {
+                cur = loopStartF;
+                timeline_pos.store(cur, std::memory_order_relaxed);
+            }
+        }
+        else if (cur >= endFrames) {
             cur = 0;
             timeline_pos.store(0, std::memory_order_relaxed);
         }
@@ -1702,7 +2091,40 @@ inline void ParseQuickMapColorStopsStr(const std::string& s, std::vector<QuickMa
     std::sort(outStops.begin(), outStops.end(), [](const QuickMapColorStop& a, const QuickMapColorStop& b) { return a.t < b.t; });
 }
 
+inline void SyncActiveEffectMirrorsFromLayer(const FormLayer& L) {
+    if (L.effects.empty()) return;
+    int idx = (L.selectedEffectIdx >= 0 && L.selectedEffectIdx < (int)L.effects.size()) ? L.selectedEffectIdx : 0;
+    const LayerEffect& fx = L.effects[idx];
+    if (fx.type == FX_COLOR_CORRECTION) {
+        u_fx_cc_exposure = fx.ccExposure; u_fx_cc_brightness = fx.ccBrightness;
+        u_fx_cc_contrast = fx.ccContrast; u_fx_cc_saturation = fx.ccSaturation; u_fx_cc_hue = fx.ccHueShift;
+    }
+    else if (fx.type == FX_GAUSSIAN_BLUR) { u_fx_blur_radius = fx.blurRadius; }
+    else if (fx.type == FX_DIR_RADIAL_BLUR) { u_fx_dirblur_amount = fx.dirBlurAmount; u_fx_dirblur_angle = fx.dirBlurAngle; }
+    else if (fx.type == FX_GLOW) { u_fx_glow_threshold = fx.glowThreshold; u_fx_glow_radius = fx.glowRadius; u_fx_glow_intensity = fx.glowIntensity; }
+    else if (fx.type == FX_CHROMATIC_ABERRATION) { u_fx_chroma_amount = fx.chromaAmount; }
+    else if (fx.type == FX_TURBULENT_DISPLACE) { u_fx_turb_amount = fx.turbAmount; u_fx_turb_evolution = fx.turbEvolution; u_fx_glitch_amount = fx.glitchAmount; }
+    else if (fx.type == FX_DISPLACEMENT_MAP) { u_fx_dmap_h = fx.dmapMaxH; u_fx_dmap_v = fx.dmapMaxV; }
+}
+
+inline void SyncActiveEffectMirrorsToLayer(FormLayer& L) {
+    if (L.effects.empty()) return;
+    int idx = (L.selectedEffectIdx >= 0 && L.selectedEffectIdx < (int)L.effects.size()) ? L.selectedEffectIdx : 0;
+    LayerEffect& fx = L.effects[idx];
+    if (fx.type == FX_COLOR_CORRECTION) {
+        fx.ccExposure = u_fx_cc_exposure; fx.ccBrightness = u_fx_cc_brightness;
+        fx.ccContrast = u_fx_cc_contrast; fx.ccSaturation = u_fx_cc_saturation; fx.ccHueShift = u_fx_cc_hue;
+    }
+    else if (fx.type == FX_GAUSSIAN_BLUR) { fx.blurRadius = u_fx_blur_radius; }
+    else if (fx.type == FX_DIR_RADIAL_BLUR) { fx.dirBlurAmount = u_fx_dirblur_amount; fx.dirBlurAngle = u_fx_dirblur_angle; }
+    else if (fx.type == FX_GLOW) { fx.glowThreshold = u_fx_glow_threshold; fx.glowRadius = u_fx_glow_radius; fx.glowIntensity = u_fx_glow_intensity; }
+    else if (fx.type == FX_CHROMATIC_ABERRATION) { fx.chromaAmount = u_fx_chroma_amount; }
+    else if (fx.type == FX_TURBULENT_DISPLACE) { fx.turbAmount = u_fx_turb_amount; fx.turbEvolution = u_fx_turb_evolution; fx.glitchAmount = u_fx_glitch_amount; }
+    else if (fx.type == FX_DISPLACEMENT_MAP) { fx.dmapMaxH = u_fx_dmap_h; fx.dmapMaxV = u_fx_dmap_v; }
+}
+
 inline void SyncGlobalsToFormLayer(FormLayer& L) {
+    SyncActiveEffectMirrorsToLayer(L);
     L.anchorX = u_layer_anchor_x; L.anchorY = u_layer_anchor_y; L.anchorZ = u_layer_anchor_z;
     L.layerPosX = u_layer_pos_x; L.layerPosY = u_layer_pos_y; L.layerPosZ = u_layer_pos_z;
     L.layerRotX = u_layer_rot_x; L.layerRotY = u_layer_rot_y; L.layerRotZ = u_layer_rot_z;
@@ -1895,6 +2317,7 @@ inline void SyncFormLayerToGlobals(const FormLayer& L) {
 
     u_precomp_source_id = L.precompSourceCompId;
     u_lmap_precomp_id = L.lmapPrecompId;
+    SyncActiveEffectMirrorsFromLayer(L);
 
     u_base_form_type = L.baseFormType;
     u_form_particles_x = L.formParticlesX; u_form_particles_y = L.formParticlesY; u_form_particles_z = L.formParticlesZ;
@@ -2215,7 +2638,125 @@ inline void EnsureLayerTempFBOs(int w, int h) {
     current_layer_temp_h = h;
 }
 
+inline void EnsureEffectPingPongFBOs(int w, int h) {
+    w = std::max(1, w);
+    h = std::max(1, h);
+    if (fxPingFBO[0] != 0 && fxPingFBO[1] != 0 && fxGlowTempFBO[0] != 0 && current_fx_fbo_w == w && current_fx_fbo_h == h) return;
+
+    for (int p = 0; p < 2; ++p) {
+        if (fxPingFBO[p] == 0) glGenFramebuffers(1, &fxPingFBO[p]);
+        if (fxPingColorTex[p][0] == 0) glGenTextures(2, fxPingColorTex[p]);
+        if (fxPingDepthRbo[p] == 0) glGenRenderbuffers(1, &fxPingDepthRbo[p]);
+        glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[p]);
+        for (int a = 0; a < 2; ++a) {
+            glBindTexture(GL_TEXTURE_2D, fxPingColorTex[p][a]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_TEXTURE_2D, fxPingColorTex[p][a], 0);
+        }
+        glBindRenderbuffer(GL_RENDERBUFFER, fxPingDepthRbo[p]);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, fxPingDepthRbo[p]);
+        GLenum att[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+        glDrawBuffers(2, att);
+
+        if (fxGlowTempFBO[p] == 0) glGenFramebuffers(1, &fxGlowTempFBO[p]);
+        if (fxGlowTempTex[p] == 0) glGenTextures(1, &fxGlowTempTex[p]);
+        glBindFramebuffer(GL_FRAMEBUFFER, fxGlowTempFBO[p]);
+        glBindTexture(GL_TEXTURE_2D, fxGlowTempTex[p]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fxGlowTempTex[p], 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    current_fx_fbo_w = w;
+    current_fx_fbo_h = h;
+}
+
+inline void CleanupEffectPingPongFBOs() {
+    for (int p = 0; p < 2; ++p) {
+        if (fxPingColorTex[p][0] != 0 || fxPingColorTex[p][1] != 0) {
+            glDeleteTextures(2, fxPingColorTex[p]);
+            fxPingColorTex[p][0] = fxPingColorTex[p][1] = 0;
+        }
+        if (fxPingDepthRbo[p] != 0) { glDeleteRenderbuffers(1, &fxPingDepthRbo[p]); fxPingDepthRbo[p] = 0; }
+        if (fxPingFBO[p] != 0) { glDeleteFramebuffers(1, &fxPingFBO[p]); fxPingFBO[p] = 0; }
+        if (fxGlowTempTex[p] != 0) { glDeleteTextures(1, &fxGlowTempTex[p]); fxGlowTempTex[p] = 0; }
+        if (fxGlowTempFBO[p] != 0) { glDeleteFramebuffers(1, &fxGlowTempFBO[p]); fxGlowTempFBO[p] = 0; }
+    }
+    current_fx_fbo_w = current_fx_fbo_h = 0;
+}
+
+inline void CleanupViewportPaneFBOs() {
+    for (int i = 0; i < 4; ++i) {
+        ViewportPaneState& p = g_ViewportPanes[i];
+        if (p.hdrColorTex[0] != 0 || p.hdrColorTex[1] != 0) {
+            glDeleteTextures(2, p.hdrColorTex);
+            p.hdrColorTex[0] = p.hdrColorTex[1] = 0;
+        }
+        if (p.hdrDepthRbo != 0) { glDeleteRenderbuffers(1, &p.hdrDepthRbo); p.hdrDepthRbo = 0; }
+        if (p.hdrFbo != 0) { glDeleteFramebuffers(1, &p.hdrFbo); p.hdrFbo = 0; }
+        if (p.outTex != 0) { glDeleteTextures(1, &p.outTex); p.outTex = 0; }
+        if (p.outFbo != 0) { glDeleteFramebuffers(1, &p.outFbo); p.outFbo = 0; }
+        p.fboW = p.fboH = 0;
+    }
+}
+
+inline void EnsureViewportPaneFBO(ViewportPaneState& p, int w, int h) {
+    w = std::max(64, w);
+    h = std::max(64, h);
+    if (p.hdrFbo != 0 && p.outFbo != 0 && p.fboW == w && p.fboH == h) return;
+
+    if (p.hdrColorTex[0] != 0 || p.hdrColorTex[1] != 0) { glDeleteTextures(2, p.hdrColorTex); p.hdrColorTex[0] = p.hdrColorTex[1] = 0; }
+    if (p.hdrDepthRbo != 0) { glDeleteRenderbuffers(1, &p.hdrDepthRbo); p.hdrDepthRbo = 0; }
+    if (p.hdrFbo != 0) { glDeleteFramebuffers(1, &p.hdrFbo); p.hdrFbo = 0; }
+    if (p.outTex != 0) { glDeleteTextures(1, &p.outTex); p.outTex = 0; }
+    if (p.outFbo != 0) { glDeleteFramebuffers(1, &p.outFbo); p.outFbo = 0; }
+
+    glGenFramebuffers(1, &p.hdrFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, p.hdrFbo);
+    glGenTextures(2, p.hdrColorTex);
+    for (int k = 0; k < 2; ++k) {
+        glBindTexture(GL_TEXTURE_2D, p.hdrColorTex[k]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, p.hdrColorTex[k], 0);
+    }
+    glGenRenderbuffers(1, &p.hdrDepthRbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, p.hdrDepthRbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, p.hdrDepthRbo);
+    GLenum att[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+    glDrawBuffers(2, att);
+
+    glGenFramebuffers(1, &p.outFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, p.outFbo);
+    glGenTextures(1, &p.outTex);
+    glBindTexture(GL_TEXTURE_2D, p.outTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p.outTex, 0);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    p.fboW = w;
+    p.fboH = h;
+}
+
 inline void CleanupStage10FBOs() {
+    CleanupEffectPingPongFBOs();
+    CleanupViewportPaneFBOs();
     for (auto& comp : g_Compositions) {
         CleanupCompositionFBO(comp);
     }
@@ -2393,10 +2934,41 @@ inline void AddNewSceneLayer(int layerType) {
 
     g_FormLayers.push_back(nl);
     active_form_layer_idx = (int)g_FormLayers.size() - 1;
+    // Part 2-1: 새 시각 레이어 생성 시 타임라인 빈 트랙에 기본 1칸 길이의 CLIP_LAYER 자동 배치
+    if (nl.layerType != LAYER_NULL) {
+        int curCompId = g_Compositions[g_ActiveCompIdx].compId;
+        CreateLayerClipOnTimeline(g_FormLayers[active_form_layer_idx], curCompId, -1, false);
+    }
     SyncActiveCompFromGlobals();
     SyncFormLayerToGlobals(g_FormLayers[active_form_layer_idx]);
     RebuildParticleBuffer();
     RecordUndoHistoryIfChanged();
+}
+
+inline void SelectSceneLayerForClip(const PlaylistClip& clip) {
+    if (clip.clipType != CLIP_LAYER || clip.linkedLayerId <= 0) return;
+    EnsureCompositionsInitialized();
+    int targetCompIdx = FindCompositionIndexById(clip.linkedCompId);
+    if (targetCompIdx >= 0 && targetCompIdx != g_ActiveCompIdx) {
+        SwitchActiveComposition(targetCompIdx);
+    }
+    int layerIdx = FindSceneLayerIndexById(clip.linkedLayerId);
+    if (layerIdx >= 0 && layerIdx < (int)g_FormLayers.size() && layerIdx != active_form_layer_idx) {
+        SelectFormLayer(layerIdx);
+    }
+}
+
+inline void EnsureDefaultLayerClipOnTimeline() {
+    EnsureCompositionsInitialized();
+    EnsureActiveFormLayerValid();
+    EnsureSceneLayerIdsValid();
+    if (g_FormLayers.empty()) return;
+    int compId = g_Compositions[g_ActiveCompIdx].compId;
+    for (const auto& c : g_PlaylistClips) {
+        if (c.clipType == CLIP_LAYER) return;
+    }
+    CreateLayerClipOnTimeline(g_FormLayers[0], compId, 0, true);
+    SyncActiveCompFromGlobals();
 }
 
 inline void AddNewFormLayer() {
@@ -2435,6 +3007,10 @@ inline void DuplicateActiveFormLayer() {
     }
     g_CompLayerGpu[g_ActiveCompIdx][active_form_layer_idx + 1].velocityInitialized = false;
     active_form_layer_idx += 1;
+    if (g_FormLayers[active_form_layer_idx].layerType != LAYER_NULL) {
+        int curCompId = g_Compositions[g_ActiveCompIdx].compId;
+        CreateLayerClipOnTimeline(g_FormLayers[active_form_layer_idx], curCompId, -1, false);
+    }
     SyncActiveCompFromGlobals();
     SyncFormLayerToGlobals(g_FormLayers[active_form_layer_idx]);
     RebuildParticleBuffer();
@@ -2456,6 +3032,14 @@ inline void DeleteActiveFormLayer() {
         if (L.trackMatteSourceLayerId == deletedId) L.trackMatteSourceLayerId = -1;
     }
     if (u_cam_parent_layer_id == deletedId) u_cam_parent_layer_id = -1;
+    int delCompId = g_Compositions[g_ActiveCompIdx].compId;
+    g_PlaylistClips.erase(
+        std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
+            [&](const PlaylistClip& c) {
+                return (c.clipType == CLIP_LAYER && c.linkedLayerId == deletedId && c.linkedCompId == delCompId);
+            }),
+        g_PlaylistClips.end());
+    SyncAudioPlaybackSpans();
     active_form_layer_idx = std::clamp(active_form_layer_idx, 0, (int)g_FormLayers.size() - 1);
     SyncActiveCompFromGlobals();
     SyncFormLayerToGlobals(g_FormLayers[active_form_layer_idx]);
@@ -2759,6 +3343,7 @@ inline void RenumberDefaultTrackNames() {
     const std::string kPrefixEn = "Track ";
     const std::string kPrefixKo = "트랙 ";
     for (size_t i = 0; i < g_PlaylistTracks.size(); ++i) {
+        if (g_PlaylistTracks[i].hasCustomName) continue;
         std::string& nm = g_PlaylistTracks[i].name;
         if (nm.size() > kPrefixEn.size() && nm.compare(0, kPrefixEn.size(), kPrefixEn) == 0 && isAllDigits(nm, kPrefixEn.size())) {
             nm = kPrefixEn + std::to_string(i + 1);
@@ -2951,23 +3536,480 @@ inline void EvaluateModulationRoutes(float dtSec) {
     }
 }
 
+// ====================================================================================
+// --- 12단계-B1: 경량 바이트코드 수식 표현식 엔진 (컴파일 1회 -> 프레임당 고속 스택 평가) ---
+// ====================================================================================
+inline uint32_t HashExprParamSeed(const std::string& s) {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : s) {
+        h ^= (uint32_t)c;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+inline float ExprHash1D(int n, uint32_t seed) {
+    uint32_t x = (uint32_t)n ^ (seed * 2654435761u);
+    x = (x << 13u) ^ x;
+    x = x * (x * x * 15731u + 789221u) + 1376312589u;
+    return ((float)(x & 0x7fffffffu) / 1073741823.5f) - 1.0f; // -1.0 ~ +1.0
+}
+
+inline float ExprSmoothNoise1D(float x, uint32_t seed) {
+    if (!std::isfinite(x)) return 0.0f;
+    int i0 = (int)std::floor(x);
+    float f = x - (float)i0;
+    float u = f * f * (3.0f - 2.0f * f);
+    float v0 = ExprHash1D(i0, seed);
+    float v1 = ExprHash1D(i0 + 1, seed);
+    return v0 + (v1 - v0) * u;
+}
+
+inline float ExprWiggleNoise(float tSec, float freq, float amp, uint32_t seed) {
+    if (!std::isfinite(freq) || !std::isfinite(amp) || std::abs(amp) <= 1e-7f) return 0.0f;
+    float p = tSec * std::clamp(freq, 0.0f, 120.0f);
+    float n1 = ExprSmoothNoise1D(p, seed);
+    float n2 = ExprSmoothNoise1D(p * 2.03f + 19.7f, seed ^ 0x9e3779b9u) * 0.45f;
+    return ((n1 + n2) / 1.45f) * amp;
+}
+
+struct ExprCompiler {
+    const char* src = nullptr;
+    size_t pos = 0;
+    size_t len = 0;
+    std::vector<ExprInstr>* out = nullptr;
+    std::string error;
+
+    void skipWs() {
+        while (pos < len && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) pos++;
+    }
+    bool matchChar(char c) {
+        skipWs();
+        if (pos < len && src[pos] == c) { pos++; return true; }
+        return false;
+    }
+    char peekChar() {
+        skipWs();
+        return (pos < len) ? src[pos] : '\0';
+    }
+    void setErr(const std::string& msg) {
+        if (error.empty()) error = msg;
+    }
+
+    bool parseExpression() {
+        if (!parseAddSub()) return false;
+        skipWs();
+        if (pos < len) {
+            setErr(std::string("Unexpected token '") + src[pos] + "'");
+            return false;
+        }
+        return error.empty();
+    }
+
+    bool parseAddSub() {
+        if (!parseMulDiv()) return false;
+        while (error.empty()) {
+            if (matchChar('+')) {
+                if (!parseMulDiv()) return false;
+                out->push_back({ EX_ADD, 0.0f, 0 });
+            }
+            else if (matchChar('-')) {
+                if (!parseMulDiv()) return false;
+                out->push_back({ EX_SUB, 0.0f, 0 });
+            }
+            else break;
+        }
+        return error.empty();
+    }
+
+    bool parseMulDiv() {
+        if (!parsePow()) return false;
+        while (error.empty()) {
+            if (matchChar('*')) {
+                if (!parsePow()) return false;
+                out->push_back({ EX_MUL, 0.0f, 0 });
+            }
+            else if (matchChar('/')) {
+                if (!parsePow()) return false;
+                out->push_back({ EX_DIV, 0.0f, 0 });
+            }
+            else if (matchChar('%')) {
+                if (!parsePow()) return false;
+                out->push_back({ EX_MOD, 0.0f, 0 });
+            }
+            else break;
+        }
+        return error.empty();
+    }
+
+    bool parsePow() {
+        if (!parseUnary()) return false;
+        if (error.empty() && matchChar('^')) {
+            if (!parsePow()) return false; // right-associative
+            out->push_back({ EX_POW, 0.0f, 0 });
+        }
+        return error.empty();
+    }
+
+    bool parseUnary() {
+        skipWs();
+        if (matchChar('+')) return parseUnary();
+        if (matchChar('-')) {
+            if (!parseUnary()) return false;
+            out->push_back({ EX_NEG, 0.0f, 0 });
+            return true;
+        }
+        return parsePrimary();
+    }
+
+    bool parsePrimary() {
+        skipWs();
+        if (pos >= len) {
+            setErr("Unexpected end of expression");
+            return false;
+        }
+        char c = src[pos];
+        if (c == '(') {
+            pos++;
+            if (!parseAddSub()) return false;
+            if (!matchChar(')')) {
+                setErr("Missing closing ')'");
+                return false;
+            }
+            return true;
+        }
+        if ((c >= '0' && c <= '9') || c == '.') {
+            char* endPtr = nullptr;
+            double v = std::strtod(src + pos, &endPtr);
+            if (!endPtr || endPtr == src + pos) {
+                setErr("Invalid number literal");
+                return false;
+            }
+            pos = (size_t)(endPtr - src);
+            out->push_back({ EX_PUSH_CONST, (float)v, 0 });
+            return true;
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+            size_t start = pos;
+            while (pos < len && ((src[pos] >= 'a' && src[pos] <= 'z') || (src[pos] >= 'A' && src[pos] <= 'Z') || (src[pos] >= '0' && src[pos] <= '9') || src[pos] == '_')) {
+                pos++;
+            }
+            std::string ident(src + start, pos - start);
+            std::string low = ident;
+            for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+
+            if (peekChar() == '(') {
+                pos++; // consume '('
+                int argCnt = 0;
+                if (peekChar() != ')') {
+                    while (true) {
+                        if (!parseAddSub()) return false;
+                        argCnt++;
+                        if (matchChar(',')) continue;
+                        break;
+                    }
+                }
+                if (!matchChar(')')) {
+                    setErr("Missing ')' in call to " + ident);
+                    return false;
+                }
+                auto reqArgs = [&](int req, ExprOpCode op) -> bool {
+                    if (argCnt != req) {
+                        setErr(ident + "() expects " + std::to_string(req) + " arg(s)");
+                        return false;
+                    }
+                    out->push_back({ op, 0.0f, 0 });
+                    return true;
+                };
+                if (low == "sin") return reqArgs(1, EX_SIN);
+                if (low == "cos") return reqArgs(1, EX_COS);
+                if (low == "tan") return reqArgs(1, EX_TAN);
+                if (low == "abs") return reqArgs(1, EX_ABS);
+                if (low == "floor") return reqArgs(1, EX_FLOOR);
+                if (low == "fract") return reqArgs(1, EX_FRACT);
+                if (low == "sqrt") return reqArgs(1, EX_SQRT);
+                if (low == "noise") return reqArgs(1, EX_NOISE);
+                if (low == "min") return reqArgs(2, EX_MIN);
+                if (low == "max") return reqArgs(2, EX_MAX);
+                if (low == "pow") return reqArgs(2, EX_POW);
+                if (low == "wiggle") return reqArgs(2, EX_WIGGLE);
+                if (low == "clamp") return reqArgs(3, EX_CLAMP);
+                if (low == "lerp" || low == "mix") return reqArgs(3, EX_LERP);
+                if (low == "smoothstep") return reqArgs(3, EX_SMOOTHSTEP);
+                setErr("Unknown function: " + ident);
+                return false;
+            }
+            else {
+                if (low == "time" || low == "t") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_TIME }); return true; }
+                if (low == "frame") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_FRAME }); return true; }
+                if (low == "bpm") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_BPM }); return true; }
+                if (low == "beat") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_BEAT }); return true; }
+                if (low == "value" || low == "val") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_VALUE }); return true; }
+                if (low == "audiolevel" || low == "audio") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_AUDIO_LEVEL }); return true; }
+                if (low == "bass") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_BASS }); return true; }
+                if (low == "mid") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_MID }); return true; }
+                if (low == "high") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_HIGH }); return true; }
+                if (low == "pi") { out->push_back({ EX_PUSH_VAR, 0.0f, EXVAR_PI }); return true; }
+                setErr("Unknown variable: " + ident);
+                return false;
+            }
+        }
+        setErr(std::string("Unexpected character '") + c + "'");
+        return false;
+    }
+};
+
+inline bool CompileParamExpression(ParamExpression& expr) {
+    expr.bytecode.clear();
+    expr.errorMsg.clear();
+    expr.seedHash = HashExprParamSeed(expr.paramName);
+
+    // 공백뿐인 수식은 value 그대로 패스스루
+    bool onlyWs = true;
+    for (char c : expr.code) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') { onlyWs = false; break; }
+    }
+    if (onlyWs) {
+        expr.valid = true;
+        expr.bytecode.push_back({ EX_PUSH_VAR, 0.0f, EXVAR_VALUE });
+        return true;
+    }
+
+    ExprCompiler comp;
+    comp.src = expr.code.c_str();
+    comp.pos = 0;
+    comp.len = expr.code.size();
+    comp.out = &expr.bytecode;
+    bool ok = comp.parseExpression();
+    expr.valid = ok && !expr.bytecode.empty();
+    if (!expr.valid) {
+        expr.errorMsg = comp.error.empty() ? "Invalid expression syntax" : comp.error;
+        expr.bytecode.clear();
+    }
+    return expr.valid;
+}
+
+inline float EvalCompiledExpression(
+    const ParamExpression& expr,
+    float timeSec, float frameNum, float bpmVal, float beatVal,
+    float baseVal, float audioLvl, float bassVal, float midVal, float highVal,
+    bool* outDivZeroOrNan = nullptr)
+{
+    if (outDivZeroOrNan) *outDivZeroOrNan = false;
+    if (!expr.valid || expr.bytecode.empty()) return baseVal;
+
+    float st[64];
+    int sp = 0;
+    auto push = [&](float v) {
+        if (sp < 64) st[sp++] = v;
+    };
+    auto pop = [&]() -> float {
+        return (sp > 0) ? st[--sp] : 0.0f;
+    };
+
+    for (const auto& ins : expr.bytecode) {
+        switch (ins.op) {
+        case EX_PUSH_CONST: push(ins.imm); break;
+        case EX_PUSH_VAR:
+            switch (ins.varId) {
+            case EXVAR_TIME:        push(timeSec); break;
+            case EXVAR_FRAME:       push(frameNum); break;
+            case EXVAR_BPM:         push(bpmVal); break;
+            case EXVAR_BEAT:        push(beatVal); break;
+            case EXVAR_VALUE:       push(baseVal); break;
+            case EXVAR_AUDIO_LEVEL: push(audioLvl); break;
+            case EXVAR_BASS:        push(bassVal); break;
+            case EXVAR_MID:         push(midVal); break;
+            case EXVAR_HIGH:        push(highVal); break;
+            case EXVAR_PI:          push(3.1415926535f); break;
+            default:                push(0.0f); break;
+            }
+            break;
+        case EX_ADD: { float b = pop(), a = pop(); push(a + b); break; }
+        case EX_SUB: { float b = pop(), a = pop(); push(a - b); break; }
+        case EX_MUL: { float b = pop(), a = pop(); push(a * b); break; }
+        case EX_DIV: {
+            float b = pop(), a = pop();
+            if (std::abs(b) < 1e-7f) {
+                if (outDivZeroOrNan) *outDivZeroOrNan = true;
+                return baseVal;
+            }
+            push(a / b);
+            break;
+        }
+        case EX_MOD: {
+            float b = pop(), a = pop();
+            if (std::abs(b) < 1e-7f) {
+                if (outDivZeroOrNan) *outDivZeroOrNan = true;
+                return baseVal;
+            }
+            push(std::fmod(a, b));
+            break;
+        }
+        case EX_POW: {
+            float b = pop(), a = pop();
+            if (a < 0.0f && std::floor(b) != b) {
+                push(std::pow(std::abs(a), b));
+            }
+            else {
+                push(std::pow(a, b));
+            }
+            break;
+        }
+        case EX_NEG: { push(-pop()); break; }
+        case EX_SIN: { push(std::sin(pop())); break; }
+        case EX_COS: { push(std::cos(pop())); break; }
+        case EX_TAN: { push(std::tan(pop())); break; }
+        case EX_ABS: { push(std::abs(pop())); break; }
+        case EX_FLOOR: { push(std::floor(pop())); break; }
+        case EX_FRACT: { float a = pop(); push(a - std::floor(a)); break; }
+        case EX_SQRT: { float a = pop(); push(std::sqrt(std::max(0.0f, a))); break; }
+        case EX_NOISE: { float a = pop(); push(ExprSmoothNoise1D(a, expr.seedHash)); break; }
+        case EX_MIN: { float b = pop(), a = pop(); push(std::min(a, b)); break; }
+        case EX_MAX: { float b = pop(), a = pop(); push(std::max(a, b)); break; }
+        case EX_WIGGLE: {
+            float amp = pop(), freq = pop();
+            push(baseVal + ExprWiggleNoise(timeSec, freq, amp, expr.seedHash));
+            break;
+        }
+        case EX_CLAMP: {
+            float hi = pop(), lo = pop(), x = pop();
+            if (lo > hi) std::swap(lo, hi);
+            push(std::clamp(x, lo, hi));
+            break;
+        }
+        case EX_LERP: {
+            float t = pop(), b = pop(), a = pop();
+            push(a + (b - a) * t);
+            break;
+        }
+        case EX_SMOOTHSTEP: {
+            float x = pop(), e1 = pop(), e0 = pop();
+            float denom = e1 - e0;
+            if (std::abs(denom) < 1e-7f) push((x < e0) ? 0.0f : 1.0f);
+            else {
+                float t = std::clamp((x - e0) / denom, 0.0f, 1.0f);
+                push(t * t * (3.0f - 2.0f * t));
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+
+    float res = (sp > 0) ? st[sp - 1] : baseVal;
+    if (!std::isfinite(res)) {
+        if (outDivZeroOrNan) *outDivZeroOrNan = true;
+        return baseVal;
+    }
+    return res;
+}
+
+inline ParamExpression* FindParamExpressionByName(const std::string& paramName) {
+    for (auto& ex : g_ParamExpressions) {
+        if (ex.paramName == paramName) return &ex;
+    }
+    return nullptr;
+}
+
+inline ParamExpression* FindParamExpressionByPtr(float* ptr) {
+    if (!ptr || g_ParamExpressions.empty()) return nullptr;
+    const AutomatableParamDesc* desc = FindAutomatableParamByPtr(ptr);
+    if (!desc) return nullptr;
+    return FindParamExpressionByName(desc->name);
+}
+
+inline ParamExpression& GetOrCreateParamExpression(const std::string& paramName) {
+    if (auto* ex = FindParamExpressionByName(paramName)) return *ex;
+    ParamExpression ne;
+    ne.paramName = paramName;
+    ne.code = "value";
+    ne.enabled = true;
+    CompileParamExpression(ne);
+    g_ParamExpressions.push_back(ne);
+    return g_ParamExpressions.back();
+}
+
+inline void OpenExpressionEditorForParam(const std::string& paramName) {
+    g_ActiveExprParamName = paramName;
+    ParamExpression& ex = GetOrCreateParamExpression(paramName);
+    snprintf(g_ExprEditorBuf, sizeof(g_ExprEditorBuf), "%s", ex.code.c_str());
+    show_expression_editor = true;
+}
+
+inline void RemoveParamExpressionByName(const std::string& paramName) {
+    g_ParamExpressions.erase(
+        std::remove_if(g_ParamExpressions.begin(), g_ParamExpressions.end(),
+            [&](const ParamExpression& e) { return e.paramName == paramName; }),
+        g_ParamExpressions.end());
+    if (g_ActiveExprParamName == paramName) g_ActiveExprParamName.clear();
+    RecordUndoHistoryIfChanged();
+}
+
 inline std::vector<std::pair<float*, float>> g_ModSavedBaseValues;
 inline bool g_ModSavedHsvaTouched = false;
 
-inline void BeginNonDestructiveModulationFrame() {
+inline void BeginNonDestructiveModulationFrame(float exprTimeSec = 0.0f) {
     g_ModSavedBaseValues.clear();
     g_ModSavedHsvaTouched = false;
-    if (g_ModParamEvals.empty()) return;
 
-    g_ModSavedBaseValues.reserve(g_ModParamEvals.size());
+    bool hasAnyActiveExpr = false;
+    for (const auto& ex : g_ParamExpressions) {
+        if (ex.enabled) { hasAnyActiveExpr = true; break; }
+    }
+    if (g_ModParamEvals.empty() && !hasAnyActiveExpr) return;
+
+    auto savePtrOnce = [&](float* ptr) {
+        for (const auto& kv : g_ModSavedBaseValues) {
+            if (kv.first == ptr) return;
+        }
+        g_ModSavedBaseValues.push_back({ ptr, *ptr });
+    };
+
+    g_ModSavedBaseValues.reserve(g_ModParamEvals.size() + g_ParamExpressions.size());
     for (const auto& e : g_ModParamEvals) {
         if (!e.ptr) continue;
-        g_ModSavedBaseValues.push_back({ e.ptr, *e.ptr });
+        savePtrOnce(e.ptr);
         *e.ptr = e.effectiveVal;
         if (e.ptr == &u_pt_hue || e.ptr == &u_pt_sat || e.ptr == &u_pt_val || e.ptr == &u_pt_alpha) {
             g_ModSavedHsvaTouched = true;
         }
     }
+
+    if (hasAnyActiveExpr) {
+        float fpsVal = (float)std::max(1, target_render_fps);
+        float frameNum = (currentMode == MODE_RENDER) ? (float)render_current_frame : (exprTimeSec * fpsVal);
+        float bpmVal = std::max(20.0f, u_bpm);
+        float beatVal = exprTimeSec * (bpmVal / 60.0f);
+        float audioLvl = std::max(g_ModSourceValues[MOD_AUDIO_RMS], g_ModSourceValues[MOD_AUDIO_PEAK]);
+        float bassVal = std::max(g_ModSourceValues[MOD_AUDIO_BASS], g_ModSourceValues[MOD_AUDIO_SUB]);
+        float midVal = g_ModSourceValues[MOD_AUDIO_MID];
+        float highVal = g_ModSourceValues[MOD_AUDIO_HIGH];
+
+        for (auto& ex : g_ParamExpressions) {
+            if (!ex.enabled || !ex.valid || ex.bytecode.empty()) continue;
+            const AutomatableParamDesc* desc = FindAutomatableParamByName(ex.paramName);
+            if (!desc || !desc->ptr) continue;
+
+            float baseNow = *(desc->ptr);
+            bool runtimeErr = false;
+            float res = EvalCompiledExpression(ex, exprTimeSec, frameNum, bpmVal, beatVal, baseNow, audioLvl, bassVal, midVal, highVal, &runtimeErr);
+            ex.lastBaseVal = baseNow;
+            if (!runtimeErr && std::isfinite(res)) {
+                float clamped = std::clamp(res, desc->minVal, desc->maxVal);
+                ex.lastEvalVal = clamped;
+                savePtrOnce(desc->ptr);
+                *(desc->ptr) = clamped;
+                if (desc->ptr == &u_pt_hue || desc->ptr == &u_pt_sat || desc->ptr == &u_pt_val || desc->ptr == &u_pt_alpha) {
+                    g_ModSavedHsvaTouched = true;
+                }
+            }
+            else {
+                ex.lastEvalVal = baseNow;
+            }
+        }
+    }
+
     if (g_ModSavedHsvaTouched) SyncHSVAToRGB();
 }
 
@@ -3000,7 +4042,12 @@ inline bool DeleteTimelineClipById(int clipId) {
     }
     if (removedType == -1) return false;
 
-    if (g_SelectedTimelineClipId == clipId) g_SelectedTimelineClipId = -1;
+    g_SelectedTimelineClipIds.erase(
+        std::remove(g_SelectedTimelineClipIds.begin(), g_SelectedTimelineClipIds.end(), clipId),
+        g_SelectedTimelineClipIds.end());
+    if (g_SelectedTimelineClipId == clipId) {
+        g_SelectedTimelineClipId = g_SelectedTimelineClipIds.empty() ? -1 : g_SelectedTimelineClipIds.back();
+    }
 
     // 재생 중이든 정지 상태이든 오디오 재생 스팬을 뮤텍스로 즉시 갱신해 크래시·잔여 소리 원천 차단
     SyncAudioPlaybackSpans();
@@ -3021,6 +4068,39 @@ inline bool DeleteTimelineClipById(int clipId) {
     return true;
 }
 
+inline bool DeleteSelectedTimelineClips() {
+    std::vector<int> targets = g_SelectedTimelineClipIds;
+    if (targets.empty() && g_SelectedTimelineClipId >= 0) targets.push_back(g_SelectedTimelineClipId);
+    if (targets.empty()) return false;
+
+    bool anyRemoved = false;
+    bool anyAudioRemoved = false;
+    g_PlaylistClips.erase(
+        std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
+            [&](const PlaylistClip& c) {
+                for (int tid : targets) {
+                    if (c.id == tid) {
+                        anyRemoved = true;
+                        if (c.clipType == CLIP_AUDIO) anyAudioRemoved = true;
+                        return true;
+                    }
+                }
+                return false;
+            }),
+        g_PlaylistClips.end());
+    if (!anyRemoved) return false;
+
+    ClearClipSelection();
+    SyncAudioPlaybackSpans();
+    if (anyAudioRemoved) {
+        bool anyAudioLeft = false;
+        for (const auto& c : g_PlaylistClips) if (c.clipType == CLIP_AUDIO) { anyAudioLeft = true; break; }
+        if (!anyAudioLeft) ResetAllTrackMeters();
+    }
+    RecordUndoHistoryIfChanged();
+    return true;
+}
+
 inline bool DuplicateTimelineClipById(int clipId) {
     if (clipId < 0) return false;
     for (size_t i = 0; i < g_PlaylistClips.size(); ++i) {
@@ -3029,13 +4109,120 @@ inline bool DuplicateTimelineClipById(int clipId) {
             dup.id = g_NextClipId++;
             dup.startTimeSec = g_PlaylistClips[i].startTimeSec + g_PlaylistClips[i].durationSec;
             g_PlaylistClips.push_back(dup);
-            g_SelectedTimelineClipId = dup.id;
+            SelectSingleClip(dup.id);
             SyncAudioPlaybackSpans();
             RecordUndoHistoryIfChanged();
             return true;
         }
     }
     return false;
+}
+
+inline bool DuplicateSelectedTimelineClips() {
+    std::vector<int> targets = g_SelectedTimelineClipIds;
+    if (targets.empty() && g_SelectedTimelineClipId >= 0) targets.push_back(g_SelectedTimelineClipId);
+    if (targets.empty()) return false;
+    if (targets.size() == 1) return DuplicateTimelineClipById(targets[0]);
+
+    float minStart = 1e9f, maxEnd = 0.0f;
+    std::vector<PlaylistClip> copies;
+    for (const auto& c : g_PlaylistClips) {
+        for (int tid : targets) {
+            if (c.id == tid) {
+                minStart = std::min(minStart, c.startTimeSec);
+                maxEnd = std::max(maxEnd, c.startTimeSec + c.durationSec);
+                copies.push_back(c);
+                break;
+            }
+        }
+    }
+    if (copies.empty()) return false;
+    float shiftSec = std::max(0.25f, maxEnd - minStart);
+    ClearClipSelection();
+    for (auto& dup : copies) {
+        dup.id = g_NextClipId++;
+        dup.startTimeSec += shiftSec;
+        g_PlaylistClips.push_back(dup);
+        AddClipToSelection(dup.id);
+    }
+    SyncAudioPlaybackSpans();
+    RecordUndoHistoryIfChanged();
+    return true;
+}
+
+inline bool SplitSingleClipAtTimeEngine(int clipIdx, float sliceTimeSec) {
+    if (clipIdx < 0 || clipIdx >= (int)g_PlaylistClips.size()) return false;
+    PlaylistClip orig = g_PlaylistClips[clipIdx];
+    float localSplit = sliceTimeSec - orig.startTimeSec;
+    if (localSplit <= 0.02f || localSplit >= orig.durationSec - 0.02f) return false;
+
+    PlaylistClip rightClip = orig;
+    rightClip.id = g_NextClipId++;
+    rightClip.startTimeSec = sliceTimeSec;
+    rightClip.durationSec = orig.durationSec - localSplit;
+    rightClip.sourceOffsetSec = orig.sourceOffsetSec + localSplit;
+
+    g_PlaylistClips[clipIdx].durationSec = localSplit;
+
+    if (orig.clipType == CLIP_AUTOMATION) {
+        float splitVal = EvaluateAutomationClipNormalized(orig, localSplit);
+        int splitMode = CURVE_SINGLE;
+        float splitTension = 0.0f;
+        for (size_t i = 0; i + 1 < orig.points.size(); ++i) {
+            if (localSplit >= orig.points[i].timeOffsetSec && localSplit <= orig.points[i + 1].timeOffsetSec) {
+                splitMode = orig.points[i + 1].mode;
+                splitTension = orig.points[i + 1].tension;
+                break;
+            }
+        }
+        std::vector<AutomationPoint> leftPts, rightPts;
+        for (const auto& pt : orig.points) {
+            if (pt.timeOffsetSec < localSplit - 1e-4f) leftPts.push_back(pt);
+        }
+        leftPts.push_back({ localSplit, splitVal, splitTension * 0.5f, splitMode });
+
+        rightPts.push_back({ 0.0f, splitVal, 0.0f, splitMode });
+        for (const auto& pt : orig.points) {
+            if (pt.timeOffsetSec > localSplit + 1e-4f) {
+                AutomationPoint shifted = pt;
+                shifted.timeOffsetSec -= localSplit;
+                rightPts.push_back(shifted);
+            }
+        }
+        if (rightPts.size() == 1) {
+            rightPts.push_back({ rightClip.durationSec, splitVal, 0.0f, splitMode });
+        }
+        g_PlaylistClips[clipIdx].points = leftPts;
+        rightClip.points = rightPts;
+    }
+
+    g_PlaylistClips.push_back(rightClip);
+    return true;
+}
+
+inline int SplitSelectedClipsAtTime(float sliceTimeSec) {
+    std::vector<int> targets = g_SelectedTimelineClipIds;
+    if (targets.empty() && g_SelectedTimelineClipId >= 0) targets.push_back(g_SelectedTimelineClipId);
+    if (targets.empty()) return 0;
+
+    int splitCount = 0;
+    int origCount = (int)g_PlaylistClips.size();
+    for (int i = 0; i < origCount; ++i) {
+        bool isTarget = false;
+        for (int tid : targets) {
+            if (g_PlaylistClips[i].id == tid) { isTarget = true; break; }
+        }
+        if (isTarget) {
+            if (SplitSingleClipAtTimeEngine(i, sliceTimeSec)) {
+                splitCount++;
+            }
+        }
+    }
+    if (splitCount > 0) {
+        SyncAudioPlaybackSpans();
+        RecordUndoHistoryIfChanged();
+    }
+    return splitCount;
 }
 
 inline void EnsureAudioFft1DTexture() {
@@ -3129,7 +4316,7 @@ inline void LoadBackgroundImage(std::string path, int preferredTrack = -1) {
         glGenerateMipmap(GL_TEXTURE_2D); stbi_image_free(data);
         useBgImage = true; loadedBgPath = path;
 
-        SyncMediaClipToTimeline(CLIP_IMAGE, GetShortFileName(path), path, std::max(16.0f, mediaDurationSec), preferredTrack);
+        SyncMediaClipToTimeline(CLIP_IMAGE, GetShortFileName(path), path, GetDefaultNewClipDurationSec(), preferredTrack);
     }
 }
 
@@ -3351,9 +4538,15 @@ struct NativeMp4RenderState {
         pInVideo->Release();
         if (FAILED(outHr)) { ReleaseWriter(); return false; }
 
-        // 3) AAC 오디오 스트림 (Windows 내장 AAC 인코더는 44100/48000 Hz, 16-bit PCM 입력 지원)
+        // 3) AAC 오디오 스트림 (다중 클립 실시간 믹싱 지원, 오디오 클립이 없으면 영상 전용 MP4로 깔끔하게 인코딩)
         hasAudio = false;
-        if (!fullAudioPCM.empty() && audioChannels > 0) {
+        std::vector<AudioClipPlaybackSpan> snapSpans;
+        {
+            std::lock_guard<std::mutex> lk(g_AudioSpanMutex);
+            snapSpans = g_AudioPlaybackSpans;
+        }
+        double masterDur = ComputeMasterTimelineDurationSec();
+        if (!snapSpans.empty() && masterDur > 0.05) {
             encAudioSampleRate = (srcSr == 44100) ? 44100 : 48000;
             const UINT32 tryBitrates[] = { 24000, 16000 }; // 192 kbps, 128 kbps
             for (UINT32 avgBytesPerSec : tryBitrates) {
@@ -3399,8 +4592,7 @@ struct NativeMp4RenderState {
         height = h;
         fps = std::max(1, targetFps);
         srcAudioSampleRate = std::max(1, srcSr);
-        ma_uint64 srcTotalFrames = (audioChannels > 0) ? (ma_uint64)(fullAudioPCM.size() / (size_t)audioChannels) : 0;
-        totalEncAudioFrames = (ma_uint64)std::llround((double)srcTotalFrames * (double)encAudioSampleRate / (double)srcAudioSampleRate);
+        totalEncAudioFrames = hasAudio ? (ma_uint64)std::max<long long>(1LL, std::llround(masterDur * (double)encAudioSampleRate)) : 0;
         audioFramesWritten = 0;
         active = true;
         return true;
@@ -3471,8 +4663,8 @@ struct NativeMp4RenderState {
         pBuf->Release();
         if (FAILED(hr)) return false;
 
-        // 해당 비디오 프레임 구간까지의 오디오 PCM을 16-bit 스테레오로 인터리빙 기록
-        if (hasAudio && !fullAudioPCM.empty() && audioChannels > 0) {
+        // 해당 비디오 프레임 구간까지의 다중 오디오 클립 믹스 PCM을 16-bit 스테레오로 인터리빙 기록
+        if (hasAudio && totalEncAudioFrames > 0) {
             ma_uint64 targetEncFrame = (ma_uint64)std::llround(((double)(frameIdx + 1) / (double)fps) * (double)encAudioSampleRate);
             targetEncFrame = std::min(targetEncFrame, totalEncAudioFrames);
             if (targetEncFrame > audioFramesWritten) {
@@ -3483,36 +4675,27 @@ struct NativeMp4RenderState {
                     BYTE* pADst = nullptr;
                     if (SUCCEEDED(pABuf->Lock(&pADst, nullptr, nullptr)) && pADst) {
                         int16_t* pcm16 = reinterpret_cast<int16_t*>(pADst);
-                        const size_t srcCh = (size_t)audioChannels;
-                        const size_t srcTotal = fullAudioPCM.size() / srcCh;
-                        const double ratio = (double)srcAudioSampleRate / (double)encAudioSampleRate;
-
+                        std::vector<AudioClipPlaybackSpan> encSpans;
+                        {
+                            std::lock_guard<std::mutex> lk(g_AudioSpanMutex);
+                            encSpans = g_AudioPlaybackSpans;
+                        }
+                        // 스팬 프레임은 장치 샘플레이트 기준이므로 인코더 샘플레이트와 다르면 비율 보정
+                        int devSr = std::max(1, audioSampleRate.load(std::memory_order_relaxed));
+                        if (devSr != encAudioSampleRate) {
+                            double scale = (double)encAudioSampleRate / (double)devSr;
+                            for (auto& sp : encSpans) {
+                                sp.startFrame = (ma_uint64)std::llround((double)sp.startFrame * scale);
+                                sp.durationFrames = (ma_uint64)std::max<long long>(1LL, std::llround((double)sp.durationFrames * scale));
+                                sp.sourceOffsetFrames = (ma_uint64)std::llround((double)sp.sourceOffsetFrames * scale);
+                            }
+                        }
+                        static std::vector<float> encMixBuf;
+                        if (encMixBuf.size() < count * 2) encMixBuf.resize(count * 2);
+                        MixTimelineAudioChunk(audioFramesWritten, (int)count, encAudioSampleRate, encSpans, encMixBuf.data(), nullptr, nullptr, 192);
                         for (size_t i = 0; i < count; ++i) {
-                            ma_uint64 encIdx = audioFramesWritten + (ma_uint64)i;
-                            float l = 0.0f, r = 0.0f;
-                            if (srcAudioSampleRate == encAudioSampleRate) {
-                                size_t sIdx = (size_t)encIdx;
-                                if (sIdx < srcTotal) {
-                                    l = fullAudioPCM[sIdx * srcCh];
-                                    r = (srcCh > 1) ? fullAudioPCM[sIdx * srcCh + 1] : l;
-                                }
-                            }
-                            else {
-                                double fSrc = (double)encIdx * ratio;
-                                size_t i0 = (size_t)std::floor(fSrc);
-                                size_t i1 = std::min(i0 + 1, srcTotal > 0 ? srcTotal - 1 : 0);
-                                float frac = (float)(fSrc - (double)i0);
-                                if (i0 < srcTotal) {
-                                    float l0 = fullAudioPCM[i0 * srcCh];
-                                    float r0 = (srcCh > 1) ? fullAudioPCM[i0 * srcCh + 1] : l0;
-                                    float l1 = fullAudioPCM[i1 * srcCh];
-                                    float r1 = (srcCh > 1) ? fullAudioPCM[i1 * srcCh + 1] : l1;
-                                    l = l0 + (l1 - l0) * frac;
-                                    r = r0 + (r1 - r0) * frac;
-                                }
-                            }
-                            l = std::clamp(SoftLimitAudioSample(l), -1.0f, 1.0f);
-                            r = std::clamp(SoftLimitAudioSample(r), -1.0f, 1.0f);
+                            float l = std::clamp(SoftLimitAudioSample(encMixBuf[i * 2 + 0]), -1.0f, 1.0f);
+                            float r = std::clamp(SoftLimitAudioSample(encMixBuf[i * 2 + 1]), -1.0f, 1.0f);
                             pcm16[i * 2]     = (int16_t)std::llround((double)l * 32767.0);
                             pcm16[i * 2 + 1] = (int16_t)std::llround((double)r * 32767.0);
                         }
@@ -3545,10 +4728,71 @@ inline void StopRenderVideo(bool completed = false) {
         g_NativeMp4Render.Shutdown(completed);
     }
     if (ffmpegPipe) { _pclose(ffmpegPipe); ffmpegPipe = nullptr; }
+    if (!g_TempExportAudioWavPath.empty()) {
+        DeleteFileA(g_TempExportAudioWavPath.c_str());
+        g_TempExportAudioWavPath.clear();
+    }
     if (frameBuffer) { delete[] frameBuffer; frameBuffer = nullptr; }
     isRendering = false; currentMode = MODE_MEDIA;
     std::lock_guard<std::mutex> lock(audioMutex);
     current_bass = 0.0f; meter_in = 0.0f; meter_out = 0.0f; meter_gr = 1.0f; lim_env = 0.0f;
+}
+
+inline bool WriteMixedTimelineAudioWavFile(const std::string& wavPath, double durationSec, int sampleRate) {
+    std::vector<AudioClipPlaybackSpan> spans;
+    {
+        std::lock_guard<std::mutex> lk(g_AudioSpanMutex);
+        spans = g_AudioPlaybackSpans;
+    }
+    if (spans.empty() || durationSec <= 0.01) return false;
+
+    int devSr = std::max(1, audioSampleRate.load(std::memory_order_relaxed));
+    if (devSr != sampleRate) {
+        double scale = (double)sampleRate / (double)devSr;
+        for (auto& sp : spans) {
+            sp.startFrame = (ma_uint64)std::llround((double)sp.startFrame * scale);
+            sp.durationFrames = (ma_uint64)std::max<long long>(1LL, std::llround((double)sp.durationFrames * scale));
+            sp.sourceOffsetFrames = (ma_uint64)std::llround((double)sp.sourceOffsetFrames * scale);
+        }
+    }
+
+    uint64_t totalFrames = (uint64_t)std::max<long long>(1LL, std::llround(durationSec * (double)sampleRate));
+    uint32_t dataBytes = (uint32_t)std::min<uint64_t>(totalFrames * 4ULL, 0xFFFFFF00ULL);
+    totalFrames = dataBytes / 4ULL;
+
+    std::ofstream out(wavPath, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    uint32_t riffSize = 36u + dataBytes;
+    uint32_t fmtSize = 16u;
+    uint16_t audioFmt = 1u;
+    uint16_t numCh = 2u;
+    uint32_t srU32 = (uint32_t)sampleRate;
+    uint32_t byteRate = srU32 * 4u;
+    uint16_t blockAlign = 4u;
+    uint16_t bitsPerSample = 16u;
+
+    out.write("RIFF", 4); out.write((const char*)&riffSize, 4); out.write("WAVE", 4);
+    out.write("fmt ", 4); out.write((const char*)&fmtSize, 4); out.write((const char*)&audioFmt, 2);
+    out.write((const char*)&numCh, 2); out.write((const char*)&srU32, 4); out.write((const char*)&byteRate, 4);
+    out.write((const char*)&blockAlign, 2); out.write((const char*)&bitsPerSample, 2);
+    out.write("data", 4); out.write((const char*)&dataBytes, 4);
+
+    constexpr int CHUNK = 4096;
+    std::vector<float> mixF(CHUNK * 2);
+    std::vector<int16_t> pcm16(CHUNK * 2);
+    uint64_t written = 0;
+    while (written < totalFrames) {
+        int n = (int)std::min<uint64_t>((uint64_t)CHUNK, totalFrames - written);
+        MixTimelineAudioChunk(written, n, sampleRate, spans, mixF.data(), nullptr, nullptr, 192);
+        for (int i = 0; i < n * 2; ++i) {
+            float v = std::clamp(SoftLimitAudioSample(mixF[i]), -1.0f, 1.0f);
+            pcm16[i] = (int16_t)std::llround((double)v * 32767.0);
+        }
+        out.write((const char*)pcm16.data(), (std::streamsize)n * 4);
+        written += (uint64_t)n;
+    }
+    return out.good();
 }
 
 inline void WriteRenderedVideoFrame(int frameIdx) {
@@ -3568,18 +4812,23 @@ inline void WriteRenderedVideoFrame(int frameIdx) {
 }
 
 inline void StartRenderVideoWithPath(std::string savePath, int base_width, int target_fps) {
-    if (loadedAudioPath.empty()) {
-        g_ErrorMessage = Tr("오디오 파일이 로드되지 않았습니다.", "Audio file is not loaded.");
+    SyncAudioPlaybackSpans();
+    double masterDur = ComputeMasterTimelineDurationSec();
+    if (masterDur <= 0.05) {
+        g_ErrorMessage = Tr("타임라인에 렌더링할 클립(오디오·비디오·이미지·오토메이션)이 없습니다.",
+            "There are no clips on the timeline to render.");
         g_ShowError = true;
         return;
     }
     if (savePath.empty()) return;
     renderSavePath = savePath;
-    if (renderSavePath == loadedAudioPath) {
-        g_ErrorMessage = Tr("원본 오디오 파일에 덮어쓸 수 없습니다. 다른 파일 이름을 선택해 주세요.",
-            "Cannot overwrite the original audio file. Please choose a different filename.");
-        g_ShowError = true;
-        return;
+    for (const auto& c : g_PlaylistClips) {
+        if (c.clipType == CLIP_AUDIO && !c.mediaPath.empty() && renderSavePath == c.mediaPath) {
+            g_ErrorMessage = Tr("원본 오디오 파일에 덮어쓸 수 없습니다. 다른 파일 이름을 선택해 주세요.",
+                "Cannot overwrite an original audio file. Please choose a different filename.");
+            g_ShowError = true;
+            return;
+        }
     }
 
     if (u_render_backend_idx == 0) u_render_format_idx = 0;
@@ -3593,13 +4842,13 @@ inline void StartRenderVideoWithPath(std::string savePath, int base_width, int t
     }
 
     ComputeRenderResolution(base_width, render_w_fixed, render_h_fixed);
+    int exportSr = std::max(44100, audioSampleRate.load(std::memory_order_relaxed));
 
     if (useNativeBackend) {
-        int srcSr = (decodedAudioSampleRate > 0) ? decodedAudioSampleRate : audioSampleRate.load(std::memory_order_relaxed);
-        if (g_NativeMp4Render.Start(renderSavePath, render_w_fixed, render_h_fixed, target_fps, srcSr)) {
+        if (g_NativeMp4Render.Start(renderSavePath, render_w_fixed, render_h_fixed, target_fps, exportSr)) {
             if (frameBuffer) delete[] frameBuffer;
             frameBuffer = new uint8_t[(size_t)render_w_fixed * (size_t)render_h_fixed * 4];
-            render_total_frames = std::max(1, (int)std::llround((double)mediaDurationSec * (double)target_fps));
+            render_total_frames = std::max(1, (int)std::llround(masterDur * (double)target_fps));
             render_current_frame = 0; isRendering = true; currentMode = MODE_RENDER;
             std::lock_guard<std::mutex> lock(audioMutex);
             current_bass = 0.0f; meter_in = 0.0f; meter_out = 0.0f; meter_gr = 1.0f; lim_env = 0.0f;
@@ -3613,53 +4862,93 @@ inline void StartRenderVideoWithPath(std::string savePath, int base_width, int t
         return;
     }
 
-    std::string ext = "";
-    size_t dotPos = loadedAudioPath.find_last_of('.');
-    if (dotPos != std::string::npos) {
-        ext = loadedAudioPath.substr(dotPos);
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    // FFmpeg 백엔드: 다중 오디오 클립이 있으면 마스터 길이 기준 믹스 WAV 생성, 오디오가 없으면 영상 전용 출력
+    g_TempExportAudioWavPath.clear();
+    bool hasMixedAudio = false;
+    {
+        bool anySpan = false;
+        {
+            std::lock_guard<std::mutex> lk(g_AudioSpanMutex);
+            anySpan = !g_AudioPlaybackSpans.empty();
+        }
+        if (anySpan) {
+            std::string wavTmp = renderSavePath + ".avmix.wav";
+            if (WriteMixedTimelineAudioWavFile(wavTmp, masterDur, exportSr)) {
+                g_TempExportAudioWavPath = wavTmp;
+                hasMixedAudio = true;
+            }
+        }
     }
 
     char cmd[2048];
     if (u_render_format_idx == 1) {
-        // 투명 MOV (Animation RLE RGBA Alpha) + BT.709 Full-Range RGB 색공간 메타데이터
-        snprintf(cmd, sizeof(cmd),
-            "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -i \"%s\" "
-            "-map 0:v:0 -map 1:a:0 -vf \"vflip\" "
-            "-c:v qtrle -pix_fmt argb -color_primaries bt709 -color_trc bt709 -color_range pc "
-            "-c:a aac -b:a 320k -shortest \"%s\"",
-            render_w_fixed, render_h_fixed, target_fps, loadedAudioPath.c_str(), renderSavePath.c_str());
+        if (hasMixedAudio) {
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -i \"%s\" "
+                "-map 0:v:0 -map 1:a:0 -vf \"vflip\" "
+                "-c:v qtrle -pix_fmt argb -color_primaries bt709 -color_trc bt709 -color_range pc "
+                "-c:a aac -b:a 320k -shortest \"%s\"",
+                render_w_fixed, render_h_fixed, target_fps, g_TempExportAudioWavPath.c_str(), renderSavePath.c_str());
+        }
+        else {
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - "
+                "-map 0:v:0 -vf \"vflip\" "
+                "-c:v qtrle -pix_fmt argb -color_primaries bt709 -color_trc bt709 -color_range pc \"%s\"",
+                render_w_fixed, render_h_fixed, target_fps, renderSavePath.c_str());
+        }
     }
     else if (u_render_format_idx == 2) {
-        // 투명 WebM (VP9 YUVA Alpha) + BT.709 TV Range 명시 변환 및 메타데이터
-        snprintf(cmd, sizeof(cmd),
-            "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -i \"%s\" "
-            "-map 0:v:0 -map 1:a:0 -vf \"vflip,scale=in_range=full:out_color_matrix=bt709:out_range=tv\" "
-            "-c:v libvpx-vp9 -pix_fmt yuva420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "
-            "-b:v 0 -crf 18 -c:a libopus -b:a 192k -shortest \"%s\"",
-            render_w_fixed, render_h_fixed, target_fps, loadedAudioPath.c_str(), renderSavePath.c_str());
+        if (hasMixedAudio) {
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -i \"%s\" "
+                "-map 0:v:0 -map 1:a:0 -vf \"vflip,scale=in_range=full:out_color_matrix=bt709:out_range=tv\" "
+                "-c:v libvpx-vp9 -pix_fmt yuva420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "
+                "-b:v 0 -crf 18 -c:a libopus -b:a 192k -shortest \"%s\"",
+                render_w_fixed, render_h_fixed, target_fps, g_TempExportAudioWavPath.c_str(), renderSavePath.c_str());
+        }
+        else {
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - "
+                "-map 0:v:0 -vf \"vflip,scale=in_range=full:out_color_matrix=bt709:out_range=tv\" "
+                "-c:v libvpx-vp9 -pix_fmt yuva420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "
+                "-b:v 0 -crf 18 \"%s\"",
+                render_w_fixed, render_h_fixed, target_fps, renderSavePath.c_str());
+        }
     }
     else {
-        // 표준 MP4 (H.264) + BT.709 TV Range 명시 변환(Full RGB -> BT.709 TV) 및 VUI 색공간 메타데이터 + yuv420p/yuv444p 선택
-        const char* audioCodecOpt = (ext == ".mp3" || ext == ".m4a" || ext == ".aac") ? "-c:a copy" : "-c:a aac -b:a 320k";
         const char* pixFmt = (u_render_chroma_idx == 1) ? "yuv444p" : "yuv420p";
-        snprintf(cmd, sizeof(cmd),
-            "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -i \"%s\" "
-            "-map 0:v:0 -map 1:a:0 -vf \"vflip,scale=in_range=full:out_color_matrix=bt709:out_range=tv\" "
-            "-c:v libx264 -pix_fmt %s -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "
-            "-preset fast -crf 18 -movflags +faststart %s -shortest \"%s\"",
-            render_w_fixed, render_h_fixed, target_fps, loadedAudioPath.c_str(), pixFmt, audioCodecOpt, renderSavePath.c_str());
+        if (hasMixedAudio) {
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -i \"%s\" "
+                "-map 0:v:0 -map 1:a:0 -vf \"vflip,scale=in_range=full:out_color_matrix=bt709:out_range=tv\" "
+                "-c:v libx264 -pix_fmt %s -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "
+                "-preset fast -crf 18 -movflags +faststart -c:a aac -b:a 320k -shortest \"%s\"",
+                render_w_fixed, render_h_fixed, target_fps, g_TempExportAudioWavPath.c_str(), pixFmt, renderSavePath.c_str());
+        }
+        else {
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgba -s %dx%d -r %d -i - "
+                "-map 0:v:0 -vf \"vflip,scale=in_range=full:out_color_matrix=bt709:out_range=tv\" "
+                "-c:v libx264 -pix_fmt %s -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "
+                "-preset fast -crf 18 -movflags +faststart \"%s\"",
+                render_w_fixed, render_h_fixed, target_fps, pixFmt, renderSavePath.c_str());
+        }
     }
     ffmpegPipe = _popen(cmd, "wb");
     if (ffmpegPipe) {
         if (frameBuffer) delete[] frameBuffer;
         frameBuffer = new uint8_t[(size_t)render_w_fixed * (size_t)render_h_fixed * 4];
-        render_total_frames = std::max(1, (int)std::llround((double)mediaDurationSec * (double)target_fps));
+        render_total_frames = std::max(1, (int)std::llround(masterDur * (double)target_fps));
         render_current_frame = 0; isRendering = true; currentMode = MODE_RENDER;
         std::lock_guard<std::mutex> lock(audioMutex);
         current_bass = 0.0f; meter_in = 0.0f; meter_out = 0.0f; meter_gr = 1.0f; lim_env = 0.0f;
     }
     else {
+        if (!g_TempExportAudioWavPath.empty()) {
+            DeleteFileA(g_TempExportAudioWavPath.c_str());
+            g_TempExportAudioWavPath.clear();
+        }
         g_ErrorMessage = Tr("FFmpeg를 시작할 수 없습니다. 시스템 PATH에 ffmpeg.exe가 있는지 확인하거나, Render Settings에서 Native (Windows Built-in) 백엔드를 선택해 주세요.",
             "Failed to start FFmpeg. Check that ffmpeg.exe is in your system PATH, or switch to the Native (Windows Built-in) backend in Render Settings.");
         g_ShowError = true;
@@ -4074,7 +5363,7 @@ inline void ApplyFadeOutRamp(float* outStereo, int maxFrames, int declickFrames)
         g_PlaybackDeclick.fadeOutTotal = declickFrames;
         g_PlaybackDeclick.fadeOutRemaining = declickFrames;
         g_PlaybackDeclick.wasAudible = false;
-        g_PlaybackDeclick.expectedNextSrcFrame = UINT64_MAX;
+        g_PlaybackDeclick.expectedNextTimelineFrame = UINT64_MAX;
     }
     if (g_PlaybackDeclick.fadeOutRemaining > 0 && maxFrames > 0) {
         int n = std::min(maxFrames, g_PlaybackDeclick.fadeOutRemaining);
@@ -4116,95 +5405,69 @@ inline void media_playback_callback(ma_device* pDevice, void* pOutput, const voi
 
     // 타임라인 클립 스팬 스냅샷 (논블로킹 복사)
     static std::vector<AudioClipPlaybackSpan> localSpans;
-    static bool localHasAudioClips = false;
     static ma_uint64 localMaxTimelineFrames = 48000;
     {
         std::unique_lock<std::mutex> spanLock(g_AudioSpanMutex, std::try_to_lock);
         if (spanLock.owns_lock()) {
             localSpans = g_AudioPlaybackSpans;
-            localHasAudioClips = g_HasAnyAudioClipsSnap;
             localMaxTimelineFrames = g_AudioTimelineEndFrames;
         }
     }
 
     ma_uint64 origTimelinePos = timeline_pos.load(std::memory_order_relaxed);
     ma_uint64 curTimelineFrame = origTimelinePos;
-    ma_uint64 minEndFrames = (ma_uint64)std::max<long long>(1LL, std::llround((double)std::max(1.0f, mediaDurationSec) * (double)devRate));
-    ma_uint64 maxTimelineFrames = std::max(minEndFrames, localMaxTimelineFrames);
+    bool loopOn = g_LoopEnabledAtomic.load(std::memory_order_acquire);
+    ma_uint64 loopStartF = g_LoopStartFrameAtomic.load(std::memory_order_relaxed);
+    ma_uint64 loopEndF = g_LoopEndFrameAtomic.load(std::memory_order_relaxed);
+    if (!(loopOn && loopEndF > loopStartF)) {
+        loopOn = false;
+    }
 
-    if (curTimelineFrame >= maxTimelineFrames) {
+    ma_uint64 maxTimelineFrames = std::max<ma_uint64>(1ULL, localMaxTimelineFrames);
+    if (loopOn && loopEndF > maxTimelineFrames) maxTimelineFrames = loopEndF;
+
+    if (!loopOn && curTimelineFrame >= maxTimelineFrames) {
         isMediaPlaying.store(false, std::memory_order_relaxed);
         ResetAllTrackMeters();
         ApplyFadeOutRamp(outF, (int)frameCount, declickFrames);
         return;
     }
+    if (loopOn && curTimelineFrame >= loopEndF) {
+        curTimelineFrame = loopStartF;
+    }
 
-    static std::vector<float> zeroBuf(8192 * 2, 0.0f);
-    static std::vector<float> resampleBuf(8192 * 2, 0.0f);
-    if ((int)zeroBuf.size() < (int)frameCount * 2) zeroBuf.assign((size_t)frameCount * 2, 0.0f);
+    static std::vector<float> mixBuf(8192 * 2, 0.0f);
+    if ((int)mixBuf.size() < (int)frameCount * 2) mixBuf.resize((size_t)frameCount * 2, 0.0f);
 
     float blkTrackPeakL[MAX_TRACK_METERS] = { 0 };
     float blkTrackPeakR[MAX_TRACK_METERS] = { 0 };
 
-    int srcCh = std::max(1, audioChannels);
-    size_t totalAudioFrames = fullAudioPCM.size() / (size_t)srcCh;
-    bool needRateConvert = (decodedAudioSampleRate > 0 && decodedAudioSampleRate != devRate);
-    double rateRatio = needRateConvert ? ((double)decodedAudioSampleRate / (double)devRate) : 1.0;
-    ma_uint64 effectiveTotalDevFrames = needRateConvert
-        ? (ma_uint64)std::floor((double)totalAudioFrames / std::max(1e-6, rateRatio))
-        : (ma_uint64)totalAudioFrames;
-
     ma_uint32 processed = 0;
     while (processed < frameCount) {
-        if (curTimelineFrame >= maxTimelineFrames) {
+        if (loopOn && curTimelineFrame >= loopEndF) {
+            curTimelineFrame = loopStartF;
+        }
+        if (!loopOn && curTimelineFrame >= maxTimelineFrames) {
             isMediaPlaying.store(false, std::memory_order_relaxed);
             ApplyFadeOutRamp(outF + (size_t)processed * 2, (int)(frameCount - processed), declickFrames);
             break;
         }
 
-        ma_uint64 srcFrame = 0;
-        ma_uint64 spanRemaining = 0;
-        ma_uint64 nextSpanStart = UINT64_MAX;
-        int activeTrackIdx = -1;
-        bool clipActive = MapTimelineToAudioFrameExact(curTimelineFrame, localSpans, localHasAudioClips, srcFrame, spanRemaining, nextSpanStart, activeTrackIdx);
+        ma_uint64 limitEnd = loopOn ? loopEndF : maxTimelineFrames;
+        ma_uint64 remAvail = std::min<ma_uint64>((ma_uint64)(frameCount - processed), limitEnd - curTimelineFrame);
+        int chunkFrames = (int)remAvail;
+        if (chunkFrames <= 0) break;
 
-        bool audible = clipActive && !fullAudioPCM.empty() && srcFrame < effectiveTotalDevFrames;
-        if (audible) {
-            ma_uint64 maxAvail = std::min<ma_uint64>((ma_uint64)(frameCount - processed), std::min(spanRemaining, effectiveTotalDevFrames - srcFrame));
-            maxAvail = std::min<ma_uint64>(maxAvail, maxTimelineFrames - curTimelineFrame);
-            int chunkFrames = (int)maxAvail;
-            if (chunkFrames <= 0) break;
+        float* chunkOut = outF + (size_t)processed * 2;
+        bool anyAudible = MixTimelineAudioChunk(curTimelineFrame, chunkFrames, devRate, localSpans,
+            mixBuf.data(), blkTrackPeakL, blkTrackPeakR, declickFrames);
 
-            float* chunkOut = outF + (size_t)processed * 2;
-            if (!needRateConvert) {
-                ProcessAudioChunk(&fullAudioPCM[(size_t)srcFrame * (size_t)srcCh], chunkOut, chunkFrames, srcCh, (float)devRate, false);
-            }
-            else {
-                if ((int)resampleBuf.size() < chunkFrames * 2) resampleBuf.resize((size_t)chunkFrames * 2);
-                for (int i = 0; i < chunkFrames; ++i) {
-                    double fIdx = (double)(srcFrame + (ma_uint64)i) * rateRatio;
-                    size_t i0 = (size_t)std::floor(fIdx);
-                    size_t i1 = std::min(i0 + 1, totalAudioFrames > 0 ? totalAudioFrames - 1 : 0);
-                    float frac = (float)(fIdx - (double)i0);
-                    if (i0 < totalAudioFrames) {
-                        float l0 = fullAudioPCM[i0 * (size_t)srcCh];
-                        float r0 = (srcCh > 1) ? fullAudioPCM[i0 * (size_t)srcCh + 1] : l0;
-                        float l1 = fullAudioPCM[i1 * (size_t)srcCh];
-                        float r1 = (srcCh > 1) ? fullAudioPCM[i1 * (size_t)srcCh + 1] : l1;
-                        resampleBuf[i * 2] = l0 + (l1 - l0) * frac;
-                        resampleBuf[i * 2 + 1] = r0 + (r1 - r0) * frac;
-                    }
-                    else {
-                        resampleBuf[i * 2] = 0.0f;
-                        resampleBuf[i * 2 + 1] = 0.0f;
-                    }
-                }
-                ProcessAudioChunk(resampleBuf.data(), chunkOut, chunkFrames, 2, (float)devRate, false);
-            }
+        if (anyAudible) {
+            ProcessAudioChunk(mixBuf.data(), chunkOut, chunkFrames, 2, (float)devRate, false);
 
-            // 재생 시작 / 탐색(Seek) / 클립 경계 점프 / DSP·VST3 모니터 전환 시 4ms 디클릭 크로스페이드
+            // 재생 시작 / 탐색(Seek) / 루프 점프 / DSP·VST3 모니터 전환 시 4ms 디클릭 크로스페이드
             bool discontinuous = (!g_PlaybackDeclick.wasAudible)
-                || (srcFrame != g_PlaybackDeclick.expectedNextSrcFrame)
+                || (curTimelineFrame != g_PlaybackDeclick.expectedNextTimelineFrame)
                 || (u_monitor_dsp_audio != g_PlaybackDeclick.prevMonitorDsp)
                 || (u_monitor_vst_audio != g_PlaybackDeclick.prevMonitorVst);
             if (discontinuous) {
@@ -4213,63 +5476,30 @@ inline void media_playback_callback(ma_device* pDevice, void* pOutput, const voi
                 float prevR = g_PlaybackDeclick.lastOutR;
                 for (int i = 0; i < nFade; ++i) {
                     float g = (float)(i + 1) / (float)nFade;
-                    chunkOut[i * 2] = prevL * (1.0f - g) + chunkOut[i * 2] * g;
+                    chunkOut[i * 2]     = prevL * (1.0f - g) + chunkOut[i * 2] * g;
                     chunkOut[i * 2 + 1] = prevR * (1.0f - g) + chunkOut[i * 2 + 1] * g;
-                }
-            }
-
-            // 클립 끝/파일 끝 직전 짧은 페이드 아웃
-            ma_uint64 remToClipEnd = std::min(spanRemaining, effectiveTotalDevFrames - srcFrame);
-            if (remToClipEnd <= (ma_uint64)declickFrames) {
-                for (int i = 0; i < chunkFrames; ++i) {
-                    ma_uint64 rem = remToClipEnd - (ma_uint64)i;
-                    if (rem <= (ma_uint64)declickFrames) {
-                        float g = (float)(rem > 0 ? rem - 1 : 0) / (float)declickFrames;
-                        chunkOut[i * 2] *= g;
-                        chunkOut[i * 2 + 1] *= g;
-                    }
                 }
             }
 
             g_PlaybackDeclick.lastOutL = chunkOut[(chunkFrames - 1) * 2];
             g_PlaybackDeclick.lastOutR = chunkOut[(chunkFrames - 1) * 2 + 1];
-            g_PlaybackDeclick.expectedNextSrcFrame = srcFrame + (ma_uint64)chunkFrames;
+            g_PlaybackDeclick.expectedNextTimelineFrame = curTimelineFrame + (ma_uint64)chunkFrames;
             g_PlaybackDeclick.wasAudible = true;
             g_PlaybackDeclick.prevMonitorDsp = u_monitor_dsp_audio;
             g_PlaybackDeclick.prevMonitorVst = u_monitor_vst_audio;
             g_PlaybackDeclick.fadeOutRemaining = 0;
-
-            if (activeTrackIdx >= 0 && activeTrackIdx < MAX_TRACK_METERS) {
-                float pL = blkTrackPeakL[activeTrackIdx];
-                float pR = blkTrackPeakR[activeTrackIdx];
-                for (int i = 0; i < chunkFrames; ++i) {
-                    float aL = std::abs(chunkOut[i * 2]);
-                    float aR = std::abs(chunkOut[i * 2 + 1]);
-                    if (aL > pL) pL = aL;
-                    if (aR > pR) pR = aR;
-                }
-                blkTrackPeakL[activeTrackIdx] = pL;
-                blkTrackPeakR[activeTrackIdx] = pR;
-            }
-
-            curTimelineFrame += (ma_uint64)chunkFrames;
-            processed += (ma_uint32)chunkFrames;
         }
         else {
-            ma_uint64 gapFrames = (ma_uint64)(frameCount - processed);
-            if (nextSpanStart != UINT64_MAX && nextSpanStart > curTimelineFrame) {
-                gapFrames = std::min(gapFrames, nextSpanStart - curTimelineFrame);
-            }
-            gapFrames = std::min(gapFrames, maxTimelineFrames - curTimelineFrame);
-            int chunkFrames = (int)gapFrames;
-            if (chunkFrames <= 0) break;
-
-            ApplyFadeOutRamp(outF + (size_t)processed * 2, chunkFrames, declickFrames);
-            ProcessAudioChunk(zeroBuf.data(), nullptr, chunkFrames, 2, (float)devRate, false);
-
-            curTimelineFrame += (ma_uint64)chunkFrames;
-            processed += (ma_uint32)chunkFrames;
+            ApplyFadeOutRamp(chunkOut, chunkFrames, declickFrames);
+            ProcessAudioChunk(mixBuf.data(), nullptr, chunkFrames, 2, (float)devRate, false);
+            g_PlaybackDeclick.expectedNextTimelineFrame = curTimelineFrame + (ma_uint64)chunkFrames;
         }
+
+        curTimelineFrame += (ma_uint64)chunkFrames;
+        if (loopOn && curTimelineFrame >= loopEndF) {
+            curTimelineFrame = loopStartF;
+        }
+        processed += (ma_uint32)chunkFrames;
     }
 
     // 트랙별 L/R 스테레오 피크를 락프리 atomic으로 UI에 게시
@@ -4752,20 +5982,110 @@ inline bool DecodeAudioWithFFmpegW(const std::wstring& wpath, int targetSampleRa
     return true;
 }
 
-inline void LoadMediaFile(std::string path, int preferredTrack = -1) {
-    if (path.empty()) return;
-    UnloadMediaFile();
+inline void BuildWaveformLodsForAsset(AudioAssetBuffer& asset) {
+    asset.lods.clear();
+    asset.peaks.clear();
+    if (asset.totalFrames == 0 || asset.pcm.empty() || asset.channels <= 0) return;
 
-    std::lock_guard<std::mutex> lock(audioMutex);
+    const size_t ch = (size_t)asset.channels;
+    const size_t pcmSize = asset.pcm.size();
+
+    // Level 0: 64-샘플 블록
+    const int kBaseBlk = 64;
+    size_t nBase = (size_t)((asset.totalFrames + kBaseBlk - 1) / kBaseBlk);
+    WaveformLodLevel lvl0;
+    lvl0.blockSize = kBaseBlk;
+    lvl0.peaks.resize(nBase);
+    for (size_t b = 0; b < nBase; ++b) {
+        ma_uint64 f0 = (ma_uint64)b * (ma_uint64)kBaseBlk;
+        ma_uint64 f1 = std::min<ma_uint64>(asset.totalFrames, f0 + (ma_uint64)kBaseBlk);
+        float min_v = 1.0f, max_v = -1.0f, sum_sq = 0.0f;
+        ma_uint64 cnt = 0;
+        for (ma_uint64 f = f0; f < f1; ++f) {
+            size_t idx = (size_t)f * ch;
+            if (idx >= pcmSize) break;
+            float L = asset.pcm[idx];
+            float R = (ch > 1 && idx + 1 < pcmSize) ? asset.pcm[idx + 1] : L;
+            float m = (L + R) * 0.5f;
+            if (m < min_v) min_v = m;
+            if (m > max_v) max_v = m;
+            sum_sq += m * m;
+            ++cnt;
+        }
+        if (cnt == 0) { min_v = 0.0f; max_v = 0.0f; }
+        float rms = (cnt > 0) ? std::sqrt(sum_sq / (float)cnt) : 0.0f;
+        lvl0.peaks[b] = { min_v, max_v, rms };
+    }
+    asset.lods.push_back(std::move(lvl0));
+
+    // 상위 LOD (512, 4096)
+    const int nextBlocks[2] = { 512, 4096 };
+    for (int blk : nextBlocks) {
+        const auto& prev = asset.lods.back();
+        int ratio = std::max(1, blk / prev.blockSize);
+        size_t nCur = (prev.peaks.size() + (size_t)ratio - 1) / (size_t)ratio;
+        WaveformLodLevel cur;
+        cur.blockSize = blk;
+        cur.peaks.resize(nCur);
+        for (size_t b = 0; b < nCur; ++b) {
+            size_t p0 = b * (size_t)ratio;
+            size_t p1 = std::min(prev.peaks.size(), p0 + (size_t)ratio);
+            float min_v = prev.peaks[p0].minVal;
+            float max_v = prev.peaks[p0].maxVal;
+            float sumRmsSq = 0.0f;
+            size_t cnt = 0;
+            for (size_t p = p0; p < p1; ++p) {
+                if (prev.peaks[p].minVal < min_v) min_v = prev.peaks[p].minVal;
+                if (prev.peaks[p].maxVal > max_v) max_v = prev.peaks[p].maxVal;
+                float r = prev.peaks[p].rmsVal;
+                sumRmsSq += r * r;
+                ++cnt;
+            }
+            cur.peaks[b] = { min_v, max_v, (cnt > 0) ? std::sqrt(sumRmsSq / (float)cnt) : 0.0f };
+        }
+        asset.lods.push_back(std::move(cur));
+    }
+
+    // 8192 폴백 피크
+    const int numBuckets = 8192;
+    asset.peaks.assign(numBuckets, { 0.0f, 0.0f, 0.0f });
+    for (int i = 0; i < numBuckets; ++i) {
+        ma_uint64 f0 = (ma_uint64)i * asset.totalFrames / numBuckets;
+        ma_uint64 f1 = std::min<ma_uint64>(asset.totalFrames, ((ma_uint64)(i + 1) * asset.totalFrames) / numBuckets);
+        if (f1 <= f0) f1 = std::min<ma_uint64>(asset.totalFrames, f0 + 1);
+        float min_v = 0.0f, max_v = 0.0f, sum_sq = 0.0f;
+        ma_uint64 cnt = 0;
+        for (ma_uint64 f = f0; f < f1; ++f) {
+            size_t idx = (size_t)f * ch;
+            if (idx < pcmSize) {
+                float L = asset.pcm[idx];
+                float R = (ch > 1 && idx + 1 < pcmSize) ? asset.pcm[idx + 1] : L;
+                float m = (L + R) * 0.5f;
+                if (m < min_v) min_v = m;
+                if (m > max_v) max_v = m;
+                sum_sq += m * m;
+                ++cnt;
+            }
+        }
+        asset.peaks[i] = { min_v, max_v, (cnt > 0) ? std::sqrt(sum_sq / (float)cnt) : 0.0f };
+    }
+}
+
+inline std::shared_ptr<AudioAssetBuffer> LoadOrGetAudioAsset(const std::string& path, bool showError) {
+    if (path.empty()) return nullptr;
+    if (auto cached = GetCachedAudioAsset(path)) return cached;
+
     int targetSampleRate = audioSampleRate.load(std::memory_order_relaxed);
     if (targetSampleRate <= 0) { targetSampleRate = 48000; audioSampleRate.store(48000, std::memory_order_relaxed); }
 
     bool fileExists = false;
     std::wstring wpath = ResolveWindowsWidePath(path, &fileExists);
     if (wpath.empty() || !fileExists) {
-        g_ErrorMessage = std::string(Tr("오디오 파일을 찾을 수 없습니다:\n", "Audio file not found:\n")) + path;
-        g_ShowError = true;
-        return;
+        if (showError) {
+            g_ErrorMessage = std::string(Tr("오디오 파일을 찾을 수 없습니다:\n", "Audio file not found:\n")) + path;
+            g_ShowError = true;
+        }
+        return nullptr;
     }
 
     std::vector<float> decodedPCM;
@@ -4773,70 +6093,56 @@ inline void LoadMediaFile(std::string path, int preferredTrack = -1) {
     int decodedSr = targetSampleRate;
     std::string errMa, errMf, errFf;
 
-    // 1차 miniaudio (WAV/MP3/FLAC) -> 2차 Windows Media Foundation (FLAC 24/32-bit, M4A, OGG 등) -> 3차 FFmpeg 파이프 폴백
     bool ok = DecodeAudioWithMiniaudioW(wpath, targetSampleRate, decodedPCM, decodedCh, decodedSr, errMa);
-    if (!ok) {
-        ok = DecodeAudioWithMediaFoundationW(wpath, targetSampleRate, decodedPCM, decodedCh, decodedSr, errMf);
-    }
-    if (!ok) {
-        ok = DecodeAudioWithFFmpegW(wpath, targetSampleRate, decodedPCM, decodedCh, decodedSr, errFf);
-    }
+    if (!ok) ok = DecodeAudioWithMediaFoundationW(wpath, targetSampleRate, decodedPCM, decodedCh, decodedSr, errMf);
+    if (!ok) ok = DecodeAudioWithFFmpegW(wpath, targetSampleRate, decodedPCM, decodedCh, decodedSr, errFf);
 
     if (!ok || decodedPCM.empty()) {
-        std::ostringstream oss;
-        oss << Tr("오디오 파일을 디코딩할 수 없습니다 (손상된 파일이거나 미지원 코덱):\n",
-                  "Failed to decode audio file (corrupted file or unsupported codec):\n")
-            << path << "\n\n"
-            << "1) miniaudio: " << errMa << "\n"
-            << "2) Media Foundation: " << errMf << "\n"
-            << "3) FFmpeg Fallback: " << errFf;
-        g_ErrorMessage = oss.str();
-        g_ShowError = true;
-        return;
-    }
-
-    loadedAudioPath = path;
-    audioChannels = std::max(1, decodedCh);
-    decodedAudioSampleRate = std::max(1, decodedSr);
-    fullAudioPCM.swap(decodedPCM);
-
-    ma_uint64 totalFrames = (ma_uint64)(fullAudioPCM.size() / (size_t)audioChannels);
-    if (totalFrames > 0) {
-        mediaDurationSec = (float)((double)totalFrames / (double)std::max(1, decodedAudioSampleRate));
-
-        // 다단계 LOD 피크 캐시 생성 (64 / 512 / 4096 샘플 블록)
-        BuildWaveformLodCache(totalFrames);
-
-        int numBuckets = 8192;
-        waveformUI.clear();
-        waveformPeaks.assign(numBuckets, { 0.0f, 0.0f, 0.0f });
-
-        for (int i = 0; i < numBuckets; i++) {
-            float min_v = 0.0f, max_v = 0.0f, sum_sq = 0.0f;
-            ma_uint64 count = 0;
-            ma_uint64 startF = (ma_uint64)i * totalFrames / numBuckets;
-            ma_uint64 endF = std::min<ma_uint64>(totalFrames, ((ma_uint64)(i + 1) * totalFrames) / numBuckets);
-            if (endF <= startF) endF = std::min<ma_uint64>(totalFrames, startF + 1);
-
-            for (ma_uint64 f = startF; f < endF; ++f) {
-                size_t idx = (size_t)(f * (ma_uint64)audioChannels);
-                if (idx < fullAudioPCM.size()) {
-                    float L = fullAudioPCM[idx];
-                    float R = (audioChannels > 1 && idx + 1 < fullAudioPCM.size()) ? fullAudioPCM[idx + 1] : L;
-                    float mono = (L + R) * 0.5f;
-                    if (mono < min_v) min_v = mono;
-                    if (mono > max_v) max_v = mono;
-                    sum_sq += mono * mono;
-                    count++;
-                }
-            }
-            float rms = (count > 0) ? std::sqrt(sum_sq / (float)count) : 0.0f;
-            waveformPeaks[i] = { min_v, max_v, rms };
-            waveformUI.push_back(std::max(std::abs(min_v), std::abs(max_v)));
+        if (showError) {
+            std::ostringstream oss;
+            oss << Tr("오디오 파일을 디코딩할 수 없습니다 (손상된 파일이거나 미지원 코덱):\n",
+                      "Failed to decode audio file (corrupted file or unsupported codec):\n")
+                << path << "\n\n"
+                << "1) miniaudio: " << errMa << "\n"
+                << "2) Media Foundation: " << errMf << "\n"
+                << "3) FFmpeg Fallback: " << errFf;
+            g_ErrorMessage = oss.str();
+            g_ShowError = true;
         }
-        SyncMediaClipToTimeline(CLIP_AUDIO, GetShortFileName(path), path, mediaDurationSec, preferredTrack);
+        return nullptr;
     }
-    g_PlaybackDeclick.reset();
+
+    auto asset = std::make_shared<AudioAssetBuffer>();
+    asset->path = path;
+    asset->channels = std::max(1, decodedCh);
+    asset->sampleRate = std::max(1, decodedSr);
+    asset->pcm.swap(decodedPCM);
+    asset->totalFrames = (ma_uint64)(asset->pcm.size() / (size_t)asset->channels);
+    asset->durationSec = (double)asset->totalFrames / (double)asset->sampleRate;
+    BuildWaveformLodsForAsset(*asset);
+
+    {
+        std::lock_guard<std::mutex> lk(g_AudioAssetCacheMutex);
+        g_AudioAssetCache[path] = asset;
+    }
+    return asset;
+}
+
+// Part A-1: 기존 오디오 클립을 삭제하지 않고 경로별 캐시 + 새 타임라인 클립으로 비파괴 추가
+inline void LoadMediaFile(std::string path, int preferredTrack = -1) {
+    if (path.empty()) return;
+    auto asset = LoadOrGetAudioAsset(path, true);
+    if (!asset || asset->totalFrames == 0) return;
+
+    {
+        std::lock_guard<std::mutex> lock(audioMutex);
+        loadedAudioPath = path;
+        audioChannels = asset->channels;
+        decodedAudioSampleRate = asset->sampleRate;
+        g_PlaybackDeclick.reset();
+    }
+
+    SyncMediaClipToTimeline(CLIP_AUDIO, GetShortFileName(path), path, (float)asset->durationSec, preferredTrack);
     currentMode = MODE_MEDIA;
 }
 
@@ -4897,6 +6203,25 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "MatteHide = " << (L.trackMatteHideSource ? 1 : 0) << "\n";
     f << p << "PreCompId = " << L.precompSourceCompId << "\n";
     f << p << "LMPreCompId = " << L.lmapPrecompId << "\n";
+    f << p << "FXCount = " << L.effects.size() << "\n";
+    for (size_t fi = 0; fi < L.effects.size(); ++fi) {
+        const LayerEffect& fx = L.effects[fi];
+        f << p << "FX_" << fi << " = "
+          << fx.effectId << " " << fx.type << " " << (fx.enabled ? 1 : 0) << " "
+          << fx.ccExposure << " " << fx.ccBrightness << " " << fx.ccContrast << " " << fx.ccSaturation << " "
+          << fx.ccHueShift << " " << fx.ccTemperature << " " << fx.ccTint << " "
+          << fx.ccBlackPoint << " " << fx.ccWhitePoint << " " << fx.ccGamma << " "
+          << fx.blurRadius << " " << fx.blurEdgeMode << " "
+          << fx.dirBlurMode << " " << fx.dirBlurAmount << " " << fx.dirBlurAngle << " "
+          << fx.dirBlurCenterX << " " << fx.dirBlurCenterY << " " << fx.dirBlurSamples << " "
+          << fx.glowThreshold << " " << fx.glowRadius << " " << fx.glowIntensity << " " << fx.glowBlendMode << " "
+          << fx.glowTint[0] << " " << fx.glowTint[1] << " " << fx.glowTint[2] << " "
+          << fx.chromaAmount << " " << fx.chromaMode << " " << fx.chromaAngle << " "
+          << fx.turbAmount << " " << fx.turbSize << " " << fx.turbEvolution << " "
+          << fx.glitchAmount << " " << fx.glitchScanlines << " "
+          << fx.dmapSourceMode << " " << fx.dmapPrecompId << " " << fx.dmapChannelMode << " "
+          << fx.dmapMaxH << " " << fx.dmapMaxV << "\n";
+    }
 
     f << p << "FormType = " << L.baseFormType << "\n";
     f << p << "Px = " << L.formParticlesX << "\n";
@@ -5080,6 +6405,40 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "MatteHide") { L.trackMatteHideSource = ((int)value != 0); return; }
     else if (field == "PreCompId") { L.precompSourceCompId = (int)value; return; }
     else if (field == "LMPreCompId") { L.lmapPrecompId = (int)value; return; }
+    else if (field == "FXCount") {
+        int fc = std::clamp((int)value, 0, MAX_LAYER_EFFECTS);
+        L.effects.assign(fc, LayerEffect{});
+        return;
+    }
+    else if (field.rfind("FX_", 0) == 0 && field.size() >= 4) {
+        int fi = std::atoi(field.substr(3).c_str());
+        if (fi >= 0 && fi < MAX_LAYER_EFFECTS) {
+            if (fi >= (int)L.effects.size()) L.effects.resize(fi + 1);
+            LayerEffect& fx = L.effects[fi];
+            std::istringstream iss(valStr);
+            int enInt = 1;
+            if (iss >> fx.effectId >> fx.type >> enInt
+                >> fx.ccExposure >> fx.ccBrightness >> fx.ccContrast >> fx.ccSaturation
+                >> fx.ccHueShift >> fx.ccTemperature >> fx.ccTint
+                >> fx.ccBlackPoint >> fx.ccWhitePoint >> fx.ccGamma
+                >> fx.blurRadius >> fx.blurEdgeMode
+                >> fx.dirBlurMode >> fx.dirBlurAmount >> fx.dirBlurAngle
+                >> fx.dirBlurCenterX >> fx.dirBlurCenterY >> fx.dirBlurSamples
+                >> fx.glowThreshold >> fx.glowRadius >> fx.glowIntensity >> fx.glowBlendMode
+                >> fx.glowTint[0] >> fx.glowTint[1] >> fx.glowTint[2]
+                >> fx.chromaAmount >> fx.chromaMode >> fx.chromaAngle
+                >> fx.turbAmount >> fx.turbSize >> fx.turbEvolution
+                >> fx.glitchAmount >> fx.glitchScanlines
+                >> fx.dmapSourceMode >> fx.dmapPrecompId >> fx.dmapChannelMode
+                >> fx.dmapMaxH >> fx.dmapMaxV) {
+                fx.enabled = (enInt != 0);
+                fx.type = std::clamp(fx.type, 0, (int)FX_TYPE_COUNT - 1);
+                fx.expanded = false;
+                g_NextEffectId = std::max(g_NextEffectId, fx.effectId + 1);
+            }
+        }
+        return;
+    }
     else if (field == "Name") { L.name = UnescapeSingleLineText(valStr); return; }
     else if (field == "Visible") { L.visible = ((int)value != 0); return; }
     else if (field == "Blend") { L.blendMode = std::clamp((int)value, 0, 3); return; }
@@ -5317,6 +6676,23 @@ inline void RegisterAllCoreAutomatableParams() {
     R("Mask Scale X", &u_mask_scale_x, 5.0f, 250.0f, 60.0f, "%.1f%%");
     R("Mask Scale Y", &u_mask_scale_y, 5.0f, 250.0f, 60.0f, "%.1f%%");
     R("Mask Rotation", &u_mask_rotation, -180.0f, 180.0f, 0.0f, "%.1f deg");
+    R("FX Exposure", &u_fx_cc_exposure, -4.0f, 4.0f, 0.0f, "%+.2f EV");
+    R("FX Brightness", &u_fx_cc_brightness, -1.0f, 1.0f, 0.0f, "%+.2f");
+    R("FX Contrast", &u_fx_cc_contrast, 0.0f, 3.0f, 1.0f, "%.2f");
+    R("FX Saturation", &u_fx_cc_saturation, 0.0f, 3.0f, 1.0f, "%.2f");
+    R("FX Hue Shift", &u_fx_cc_hue, -180.0f, 180.0f, 0.0f, "%+.1f deg");
+    R("FX Blur Radius", &u_fx_blur_radius, 0.0f, 100.0f, 12.0f, "%.1f px");
+    R("FX Motion/Zoom Blur", &u_fx_dirblur_amount, 0.0f, 120.0f, 18.0f, "%.1f");
+    R("FX Blur Angle", &u_fx_dirblur_angle, -180.0f, 180.0f, 0.0f, "%.1f deg");
+    R("FX Glow Threshold", &u_fx_glow_threshold, 0.0f, 2.0f, 0.35f, "%.2f");
+    R("FX Glow Radius", &u_fx_glow_radius, 1.0f, 80.0f, 20.0f, "%.1f px");
+    R("FX Glow Intensity", &u_fx_glow_intensity, 0.0f, 4.0f, 1.2f, "%.2f");
+    R("FX Chromatic Aberration", &u_fx_chroma_amount, 0.0f, 50.0f, 8.0f, "%.1f px");
+    R("FX Turbulent Amount", &u_fx_turb_amount, 0.0f, 150.0f, 24.0f, "%.1f px");
+    R("FX Turbulent Evolution", &u_fx_turb_evolution, 0.0f, 3600.0f, 0.0f, "%.1f deg");
+    R("FX Glitch Amount", &u_fx_glitch_amount, 0.0f, 1.0f, 0.0f, "%.2f");
+    R("FX DispMap Horiz", &u_fx_dmap_h, -200.0f, 200.0f, 30.0f, "%+.1f px");
+    R("FX DispMap Vert", &u_fx_dmap_v, -200.0f, 200.0f, 30.0f, "%+.1f px");
     R("Form Size X", &u_form_size_x, 50.0f, 1200.0f, 400.0f, "%.1f");
     R("Form Size Y", &u_form_size_y, 50.0f, 1200.0f, 400.0f, "%.1f");
     R("Form Size Z", &u_form_size_z, 0.0f, 1200.0f, 200.0f, "%.1f");
@@ -5396,7 +6772,7 @@ inline void RegisterAllCoreAutomatableParams() {
     R("Color Saturation (S)", &u_pt_sat, 0.0f, 100.0f, 85.0f, "%.1f%%");
     R("Color Brightness (V)", &u_pt_val, 0.0f, 100.0f, 100.0f, "%.1f%%");
     R("Color Alpha (A)", &u_pt_alpha, 0.0f, 100.0f, 100.0f, "%.1f%%");
-    R("Visualizer Gamma", &u_gamma, 0.1f, 3.0f, 1.0f, "%.2f");
+    R("Master Gamma", &u_gamma, 0.1f, 3.0f, 1.0f, "%.2f");
     R("Glow Intensity", &u_glow_int, 0.0f, 10.0f, 1.5f, "%.2f");
     R("Shadow Opacity", &u_shadow_opacity, 0.0f, 2.0f, 0.75f, "%.2f");
     R("Chromatic Shift (1=None, 20=Max)", &u_chroma_shift, 1.0f, 20.0f, 5.5f, "%.2f");
@@ -5427,6 +6803,9 @@ inline std::string SerializeCurrentStateToString() {
     f << "Timeline_Grid_Mode = " << u_timeline_grid_mode << "\n";
     f << "Snap_Enabled = " << (u_snap_enabled ? 1 : 0) << "\n";
     f << "Snap_Mode_Idx = " << u_snap_mode_idx << "\n";
+    f << "Loop_Enabled = " << (u_loop_enabled ? 1 : 0) << "\n";
+    f << "Loop_Start = " << u_loop_start_sec << "\n";
+    f << "Loop_End = " << u_loop_end_sec << "\n";
     f << "App_Theme = " << u_app_theme << "\n";
     f << "App_Language = " << u_app_language << "\n";
     f << "Spacebar_Behavior = " << u_spacebar_behavior << "\n";
@@ -5631,6 +7010,13 @@ inline std::string SerializeCurrentStateToString() {
         f << "ModRoute_" << r << "_Sm = " << mr.smoothing << "\n";
         f << "ModRoute_" << r << "_En = " << (mr.enabled ? 1 : 0) << "\n";
     }
+    f << "Expr_Count = " << g_ParamExpressions.size() << "\n";
+    for (size_t e = 0; e < g_ParamExpressions.size(); ++e) {
+        const auto& ex = g_ParamExpressions[e];
+        f << "Expr_" << e << "_Param = " << EscapeSingleLineText(ex.paramName) << "\n";
+        f << "Expr_" << e << "_En = " << (ex.enabled ? 1 : 0) << "\n";
+        f << "Expr_" << e << "_Code = " << EscapeSingleLineText(ex.code) << "\n";
+    }
     f << "Audio_Sense = " << u_audio_sense << "\n";
     f << "Audio_Detect_Mode = " << u_audio_detect_mode << "\n";
     f << "Gravity_Speed = " << u_gravity_speed << "\n";
@@ -5662,6 +7048,9 @@ inline std::string SerializeTimelineStateToString() {
         f << "TL_Track_" << i << "_Solo = " << (tr.solo ? 1 : 0) << "\n";
         f << "TL_Track_" << i << "_Disabled = " << (tr.disabled ? 1 : 0) << "\n";
         f << "TL_Track_" << i << "_Height = " << tr.height << "\n";
+        f << "TL_Track_" << i << "_Grouped = " << (tr.groupedWithAbove ? 1 : 0) << "\n";
+        f << "TL_Track_" << i << "_Collapsed = " << (tr.groupCollapsed ? 1 : 0) << "\n";
+        f << "TL_Track_" << i << "_CustomName = " << (tr.hasCustomName ? 1 : 0) << "\n";
     }
     f << "Timeline_Clip_Count = " << g_PlaylistClips.size() << "\n";
     for (size_t i = 0; i < g_PlaylistClips.size(); ++i) {
@@ -5673,8 +7062,13 @@ inline std::string SerializeTimelineStateToString() {
         f << "TL_Clip_" << i << "_Start = " << c.startTimeSec << "\n";
         f << "TL_Clip_" << i << "_Dur = " << c.durationSec << "\n";
         f << "TL_Clip_" << i << "_Offset = " << c.sourceOffsetSec << "\n";
+        f << "TL_Clip_" << i << "_Gain = " << c.gain << "\n";
         f << "TL_Clip_" << i << "_Mute = " << (c.muted ? 1 : 0) << "\n";
         f << "TL_Clip_" << i << "_Color = " << (unsigned int)c.color << "\n";
+        if (c.clipType == CLIP_LAYER) {
+            f << "TL_Clip_" << i << "_LayerId = " << c.linkedLayerId << "\n";
+            f << "TL_Clip_" << i << "_CompId = " << c.linkedCompId << "\n";
+        }
         if (c.clipType == CLIP_AUTOMATION) {
             f << "TL_Clip_" << i << "_Param = " << c.targetParamName << "\n";
             f << "TL_Clip_" << i << "_Min = " << c.paramMin << "\n";
@@ -5709,12 +7103,18 @@ inline bool IsSameUndoSnapshot(const UndoStateSnapshot& a, const UndoStateSnapsh
     if (a.paramState != b.paramState) return false;
     if (a.tracks.size() != b.tracks.size() || a.clips.size() != b.clips.size()) return false;
     for (size_t i = 0; i < a.tracks.size(); ++i) {
-        if (a.tracks[i].name != b.tracks[i].name || a.tracks[i].muted != b.tracks[i].muted || a.tracks[i].solo != b.tracks[i].solo || a.tracks[i].disabled != b.tracks[i].disabled) return false;
+        if (a.tracks[i].name != b.tracks[i].name || a.tracks[i].muted != b.tracks[i].muted ||
+            a.tracks[i].solo != b.tracks[i].solo || a.tracks[i].disabled != b.tracks[i].disabled ||
+            a.tracks[i].groupedWithAbove != b.tracks[i].groupedWithAbove ||
+            a.tracks[i].groupCollapsed != b.tracks[i].groupCollapsed ||
+            a.tracks[i].hasCustomName != b.tracks[i].hasCustomName) return false;
     }
     for (size_t i = 0; i < a.clips.size(); ++i) {
         const auto& ca = a.clips[i];
         const auto& cb = b.clips[i];
         if (ca.id != cb.id || ca.trackIdx != cb.trackIdx || ca.muted != cb.muted ||
+            ca.linkedLayerId != cb.linkedLayerId || ca.linkedCompId != cb.linkedCompId ||
+            ca.mediaPath != cb.mediaPath || std::abs(ca.gain - cb.gain) > 1e-4f ||
             std::abs(ca.startTimeSec - cb.startTimeSec) > 1e-4f ||
             std::abs(ca.durationSec - cb.durationSec) > 1e-4f ||
             std::abs(ca.sourceOffsetSec - cb.sourceOffsetSec) > 1e-4f ||
@@ -5749,12 +7149,14 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
     bool loadedStage6Fluid = false;
     bool loadedMultiFormLayers = false;
     bool loadedModRoutes = false;
+    bool loadedExpressions = false;
     bool loadedCompositions = false;
     int  parsedActiveLayerIdx = 0;
     int  parsedActiveCompIdx = 0;
     std::vector<FormLayer> parsedFormLayers;
     std::vector<SceneComposition> parsedPreComps;
     std::vector<ModulationRoute> parsedModRoutes;
+    std::vector<ParamExpression> parsedExpressions;
 
     while (std::getline(f, line)) {
         size_t eqPos = line.find(" = ");
@@ -5772,7 +7174,10 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
         else if (key == "BPM") { u_bpm = std::clamp(value, 20.0f, 999.0f); continue; }
         else if (key == "Timeline_Grid_Mode") { u_timeline_grid_mode = (int)value; continue; }
         else if (key == "Snap_Enabled") { u_snap_enabled = ((int)value != 0); continue; }
-        else if (key == "Snap_Mode_Idx") { u_snap_mode_idx = (int)value; continue; }
+        else if (key == "Snap_Mode_Idx") { u_snap_mode_idx = std::clamp((int)value, 0, 14); continue; }
+        else if (key == "Loop_Enabled") { u_loop_enabled = ((int)value != 0); continue; }
+        else if (key == "Loop_Start") { u_loop_start_sec = std::max(0.0f, value); continue; }
+        else if (key == "Loop_End") { u_loop_end_sec = std::max(0.0f, value); continue; }
         else if (key == "App_Theme") { u_app_theme = std::clamp((int)value, 0, 1); ApplyStudioTheme(); continue; }
         else if (key == "App_Language") { u_app_language = std::clamp((int)value, 0, 1); continue; }
         else if (key == "Spacebar_Behavior") { u_spacebar_behavior = std::clamp((int)value, 0, 1); continue; }
@@ -6096,6 +7501,29 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
             }
             continue;
         }
+        else if (key == "Expr_Count") {
+            int cnt = std::clamp((int)value, 0, 128);
+            parsedExpressions.assign(cnt, ParamExpression{});
+            loadedExpressions = true;
+            continue;
+        }
+        else if (key.rfind("Expr_", 0) == 0) {
+            size_t restPos = 5;
+            size_t uPos = key.find('_', restPos);
+            if (uPos != std::string::npos) {
+                int eIdx = std::atoi(key.substr(restPos, uPos - restPos).c_str());
+                std::string ef = key.substr(uPos + 1);
+                if (eIdx >= 0 && eIdx < 128) {
+                    if (eIdx >= (int)parsedExpressions.size()) parsedExpressions.resize(eIdx + 1);
+                    loadedExpressions = true;
+                    auto& ex = parsedExpressions[eIdx];
+                    if (ef == "Param") ex.paramName = UnescapeSingleLineText(valStr);
+                    else if (ef == "En") ex.enabled = ((int)value != 0);
+                    else if (ef == "Code") ex.code = UnescapeSingleLineText(valStr);
+                }
+            }
+            continue;
+        }
 
         // 4) Audio DSP (Core Filter / Dynamics Limiter / VST3 Monitor)
         if (key == "Audio_Sense") u_audio_sense = value;
@@ -6200,7 +7628,19 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
         migrateLegacyReact(u_react_sat, "Color Saturation (S)", 1.0f);
         migrateLegacyReact(u_react_val, "Color Brightness (V)", 1.0f);
         migrateLegacyReact(u_react_alpha, "Color Alpha (A)", 1.0f);
-        migrateLegacyReact(u_react_gamma, "Visualizer Gamma", 0.5f);
+        migrateLegacyReact(u_react_gamma, "Master Gamma", 0.5f);
+    }
+    if (loadedExpressions) {
+        g_ParamExpressions.clear();
+        for (auto& ex : parsedExpressions) {
+            if (!ex.paramName.empty()) {
+                CompileParamExpression(ex);
+                g_ParamExpressions.push_back(ex);
+            }
+        }
+    }
+    else {
+        g_ParamExpressions.clear();
     }
     if (loadedHSVA) SyncHSVAToRGB();
     else SyncRGBToHSVA();
@@ -6295,6 +7735,9 @@ inline void ApplyTimelineStringInMemory(const std::string& stateText) {
                     else if (field == "Solo") parsedTracks[idx].solo = (std::atoi(valStr.c_str()) != 0);
                     else if (field == "Disabled") parsedTracks[idx].disabled = (std::atoi(valStr.c_str()) != 0);
                     else if (field == "Height") parsedTracks[idx].height = std::clamp((float)std::atof(valStr.c_str()), 36.0f, 200.0f);
+                    else if (field == "Grouped") parsedTracks[idx].groupedWithAbove = (std::atoi(valStr.c_str()) != 0);
+                    else if (field == "Collapsed") parsedTracks[idx].groupCollapsed = (std::atoi(valStr.c_str()) != 0);
+                    else if (field == "CustomName") parsedTracks[idx].hasCustomName = (std::atoi(valStr.c_str()) != 0);
                 }
             }
         }
@@ -6318,8 +7761,11 @@ inline void ApplyTimelineStringInMemory(const std::string& stateText) {
                     else if (field == "Start") c.startTimeSec = std::max(0.0f, (float)std::atof(valStr.c_str()));
                     else if (field == "Dur") c.durationSec = std::max(0.1f, (float)std::atof(valStr.c_str()));
                     else if (field == "Offset") c.sourceOffsetSec = std::max(0.0f, (float)std::atof(valStr.c_str()));
+                    else if (field == "Gain") c.gain = std::clamp((float)std::atof(valStr.c_str()), 0.0f, 4.0f);
                     else if (field == "Mute") c.muted = (std::atoi(valStr.c_str()) != 0);
                     else if (field == "Color") c.color = (ImU32)std::strtoul(valStr.c_str(), nullptr, 10);
+                    else if (field == "LayerId") c.linkedLayerId = std::atoi(valStr.c_str());
+                    else if (field == "CompId") c.linkedCompId = std::atoi(valStr.c_str());
                     else if (field == "Param") {
                         c.targetParamName = valStr;
                         if (auto* desc = FindAutomatableParamByName(c.targetParamName)) {
@@ -6348,6 +7794,7 @@ inline void ApplyTimelineStringInMemory(const std::string& stateText) {
 
     if (trackCount > 0) {
         g_PlaylistTracks = parsedTracks;
+        SanitizeTrackGroupFlags();
     }
     if (clipCount >= 0) {
         for (auto& c : parsedClips) {
@@ -6361,6 +7808,21 @@ inline void ApplyTimelineStringInMemory(const std::string& stateText) {
             }
         }
         g_PlaylistClips = parsedClips;
+    }
+    // 로드된 CLIP_LAYER가 있는 레이어는 타임라인 바인딩 플래그 동기화 (구버전 .avproj는 미바인딩 상시 표시 유지)
+    for (const auto& c : g_PlaylistClips) {
+        if (c.clipType != CLIP_LAYER || c.linkedLayerId <= 0) continue;
+        int cIdx = FindCompositionIndexById(c.linkedCompId);
+        if (cIdx >= 0 && cIdx < (int)g_Compositions.size()) {
+            for (auto& L : g_Compositions[cIdx].layers) {
+                if (L.layerId == c.linkedLayerId) L.hasTimelineClipBound = true;
+            }
+            if (cIdx == g_ActiveCompIdx) {
+                for (auto& L : g_FormLayers) {
+                    if (L.layerId == c.linkedLayerId) L.hasTimelineClipBound = true;
+                }
+            }
+        }
     }
 }
 
@@ -6386,6 +7848,10 @@ inline void PerformUndo() {
     g_PlaylistTracks = snap.tracks;
     g_PlaylistClips = snap.clips;
     SyncAudioPlaybackSpans();
+    {
+        std::lock_guard<std::mutex> lk(audioMutex);
+        g_PlaybackDeclick.reset();
+    }
     g_SaveStatusText = "Undo Performed";
     g_SaveStatusTimer = 1.8f;
 }
@@ -6399,6 +7865,10 @@ inline void PerformRedo() {
     g_PlaylistTracks = snap.tracks;
     g_PlaylistClips = snap.clips;
     SyncAudioPlaybackSpans();
+    {
+        std::lock_guard<std::mutex> lk(audioMutex);
+        g_PlaybackDeclick.reset();
+    }
     g_SaveStatusText = "Redo Performed";
     g_SaveStatusTimer = 1.8f;
 }
@@ -6515,11 +7985,16 @@ inline void LoadProjectSectionFromPath(std::string path, bool loadPreviousVersio
     }
     RebuildParticleBuffer();
 
-    if (!newAudioPath.empty()) LoadMediaFile(newAudioPath);
     if (!newBgVidPath.empty()) LoadBackgroundVideo(newBgVidPath);
     else if (!newBgImgPath.empty()) LoadBackgroundImage(newBgImgPath);
 
     ApplyTimelineStringInMemory(parsedStr);
+    // 다중 오디오 클립 에셋 일괄 로드; 구버전 프로젝트에 오디오 클립이 없으면 레거시 Audio_Path 폴백 로드
+    bool hadAudioInTimeline = HasAnyAudioClipOnTimeline();
+    if (!hadAudioInTimeline && !newAudioPath.empty()) {
+        LoadMediaFile(newAudioPath);
+    }
+    SyncAudioPlaybackSpans();
 
     for (int s = 0; s < MAX_VST_SLOTS; ++s) {
         if (!vstPaths[s].empty()) {

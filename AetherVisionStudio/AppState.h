@@ -26,6 +26,8 @@
 #include <cmath>
 #include <algorithm>
 #include <functional>
+#include <memory>
+#include <unordered_map>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -732,6 +734,93 @@ inline Mat4f g_LastFrameCamProjMat;
 inline Mat4f g_LastFrameSceneBaseMat;
 inline bool  g_HasLastFrameCameraMats = false;
 
+// ====================================================================================
+// --- 12단계-B2: 멀티 카메라 뷰 & 3D 분할 뷰포트 (1 / 2 / 4 Views) ---
+// ====================================================================================
+enum ViewportLayoutMode {
+	VIEW_LAYOUT_1 = 0, // 기본값: 단일 Active Camera 뷰 (추가 렌더 비용 0)
+	VIEW_LAYOUT_2 = 1, // 2분할 좌/우 뷰
+	VIEW_LAYOUT_4 = 2  // 4분할 2x2 뷰
+};
+
+enum ViewportCameraType {
+	VCAM_ACTIVE = 0,
+	VCAM_FRONT = 1,
+	VCAM_TOP = 2,
+	VCAM_LEFT = 3,
+	VCAM_RIGHT = 4,
+	VCAM_CUSTOM_3D = 5,
+	VCAM_TYPE_COUNT = 6
+};
+
+struct CameraRenderOverride {
+	bool  enabled = false;
+	bool  isOrtho = false;
+	Mat4f viewMat;
+	Mat4f projMat;
+	Mat4f orthoMat;
+	Vec3f eyePos = { 0.0f, 0.0f, 600.0f };
+	Vec3f camRight = { 1.0f, 0.0f, 0.0f };
+	Vec3f camUp = { 0.0f, 1.0f, 0.0f };
+	Vec3f camFwd = { 0.0f, 0.0f, -1.0f };
+	float camDist = 600.0f;
+	float tanHalfFov = 0.41421356f;
+	float camNear = 1.0f;
+	float camFar = 12000.0f;
+};
+
+struct ViewportPaneState {
+	int   camType = VCAM_ACTIVE;
+	// Custom 3D 자유 탐색 카메라 상태 (Active Camera 독립)
+	float customYawDeg = 35.0f;
+	float customPitchDeg = 22.0f;
+	float customDist = 920.0f;
+	float customTargetX = 0.0f;
+	float customTargetY = 0.0f;
+	float customTargetZ = 0.0f;
+	// 직교 뷰(Front / Top / Left / Right) 독립 팬/줌 상태
+	float orthoPanX = 0.0f;
+	float orthoPanY = 0.0f;
+	float orthoZoom = 1.0f;
+	// 보조 뷰 전용 오프스크린 렌더링 리소스
+	GLuint hdrFbo = 0;
+	GLuint hdrColorTex[2] = { 0, 0 };
+	GLuint hdrDepthRbo = 0;
+	GLuint outFbo = 0;
+	GLuint outTex = 0;
+	int    fboW = 0;
+	int    fboH = 0;
+	// 3D 가이드 와이어프레임 투영용 캐시
+	Mat4f  lastViewMat;
+	Mat4f  lastProjMat;
+	bool   hasLastMats = false;
+};
+
+inline int u_viewport_layout = VIEW_LAYOUT_1;
+inline int u_active_viewport_pane = 0;
+inline ViewportPaneState g_ViewportPanes[4];
+inline bool g_ShowViewportGuides = true;
+
+inline void ResetViewportPaneCamera(ViewportPaneState& pane) {
+	pane.customYawDeg = 35.0f;
+	pane.customPitchDeg = 22.0f;
+	pane.customDist = 920.0f;
+	pane.customTargetX = 0.0f;
+	pane.customTargetY = 0.0f;
+	pane.customTargetZ = 0.0f;
+	pane.orthoPanX = 0.0f;
+	pane.orthoPanY = 0.0f;
+	pane.orthoZoom = 1.0f;
+}
+
+inline void InitDefaultViewportPanes() {
+	g_ViewportPanes[0].camType = VCAM_ACTIVE;
+	g_ViewportPanes[1].camType = VCAM_TOP;
+	g_ViewportPanes[2].camType = VCAM_FRONT;
+	g_ViewportPanes[3].camType = VCAM_CUSTOM_3D;
+	for (int i = 0; i < 4; ++i) ResetViewportPaneCamera(g_ViewportPanes[i]);
+}
+
 // 활성 레이어 메타 편집용 전역 미러 (오토메이션·Modulation Matrix·Alt+클릭 리셋·UI 공유)
 inline float u_layer_anchor_x = 0.0f;
 inline float u_layer_anchor_y = 0.0f;
@@ -784,6 +873,111 @@ inline bool  u_track_matte_hide_source = true;
 
 inline int   u_precomp_source_id = -1;     // LAYER_PRECOMP 참조 대상 Comp ID
 inline int   u_lmap_precomp_id = -1;       // Form Layer Map (LMAP_PRECOMP) 참조 대상 Comp ID
+
+// ====================================================================================
+// --- 11단계: 레이어별 모듈형 이펙트 파이프라인 (Modular Per-Layer Effect Stack) ---
+// ====================================================================================
+enum LayerEffectType {
+	FX_COLOR_CORRECTION = 0,
+	FX_GAUSSIAN_BLUR = 1,
+	FX_DIR_RADIAL_BLUR = 2,
+	FX_GLOW = 3,
+	FX_CHROMATIC_ABERRATION = 4,
+	FX_TURBULENT_DISPLACE = 5,
+	FX_DISPLACEMENT_MAP = 6,
+	FX_TYPE_COUNT = 7
+};
+
+inline constexpr int MAX_LAYER_EFFECTS = 16;
+inline int g_NextEffectId = 1;
+
+struct LayerEffect {
+	int   effectId = 1;
+	int   type = FX_COLOR_CORRECTION;
+	bool  enabled = true;
+	bool  expanded = false; // 앱 시작 및 추가 시 기본 접힘
+
+	// 1) Color Correction
+	float ccExposure = 0.0f;       // -4.0 ~ 4.0 EV
+	float ccBrightness = 0.0f;     // -1.0 ~ 1.0
+	float ccContrast = 1.0f;       // 0.0 ~ 3.0
+	float ccSaturation = 1.0f;     // 0.0 ~ 3.0
+	float ccHueShift = 0.0f;       // -180.0 ~ 180.0 deg
+	float ccTemperature = 0.0f;    // -1.0 ~ 1.0
+	float ccTint = 0.0f;           // -1.0 ~ 1.0
+	float ccBlackPoint = 0.0f;     // 0.0 ~ 0.9
+	float ccWhitePoint = 1.0f;     // 0.1 ~ 1.0
+	float ccGamma = 1.0f;          // 0.2 ~ 3.0
+
+	// 2) Gaussian Blur (2-Pass Separable)
+	float blurRadius = 12.0f;      // 0.0 ~ 100.0 px
+	int   blurEdgeMode = 0;        // 0: Clamp, 1: Repeat
+
+	// 3) Directional / Radial(Zoom) Blur
+	int   dirBlurMode = 0;         // 0: Directional, 1: Radial Zoom
+	float dirBlurAmount = 18.0f;   // 0.0 ~ 120.0
+	float dirBlurAngle = 0.0f;     // -180.0 ~ 180.0 deg
+	float dirBlurCenterX = 0.5f;   // 0.0 ~ 1.0
+	float dirBlurCenterY = 0.5f;   // 0.0 ~ 1.0
+	int   dirBlurSamples = 16;     // 8 ~ 32
+
+	// 4) Per-Layer Glow (Bloom)
+	float glowThreshold = 0.35f;   // 0.0 ~ 2.0
+	float glowRadius = 20.0f;      // 1.0 ~ 80.0 px
+	float glowIntensity = 1.2f;    // 0.0 ~ 4.0
+	int   glowBlendMode = 0;       // 0: Additive, 1: Screen
+	float glowTint[3] = { 1.0f, 1.0f, 1.0f };
+
+	// 5) Chromatic Aberration
+	float chromaAmount = 8.0f;     // 0.0 ~ 50.0 px
+	int   chromaMode = 1;          // 0: Directional, 1: Radial
+	float chromaAngle = 0.0f;      // -180.0 ~ 180.0 deg
+
+	// 6) Turbulent Displace / Glitch
+	float turbAmount = 24.0f;      // 0.0 ~ 150.0 px
+	float turbSize = 90.0f;        // 10.0 ~ 400.0 px
+	float turbEvolution = 0.0f;    // 0.0 ~ 3600.0 deg
+	float glitchAmount = 0.0f;     // 0.0 ~ 1.0
+	float glitchScanlines = 48.0f; // 8.0 ~ 240.0
+
+	// 7) Displacement Map (Layer / Timeline Media / Pre-Comp)
+	int   dmapSourceMode = 0;      // 0: Timeline Media, 1: Pre-Comp
+	int   dmapPrecompId = -1;
+	int   dmapChannelMode = 0;     // 0: Luminance, 1: R/G Channels
+	float dmapMaxH = 30.0f;        // -200.0 ~ 200.0 px
+	float dmapMaxV = 30.0f;        // -200.0 ~ 200.0 px
+};
+
+inline void ResetLayerEffectParams(LayerEffect& fx) {
+	int keepId = fx.effectId;
+	int keepType = fx.type;
+	bool keepEn = fx.enabled;
+	bool keepExp = fx.expanded;
+	fx = LayerEffect{};
+	fx.effectId = keepId;
+	fx.type = keepType;
+	fx.enabled = keepEn;
+	fx.expanded = keepExp;
+}
+
+// 활성 이펙트 핵심 파라미터 오토메이션/Modulation Matrix 바인딩 미러
+inline float u_fx_cc_exposure = 0.0f;
+inline float u_fx_cc_brightness = 0.0f;
+inline float u_fx_cc_contrast = 1.0f;
+inline float u_fx_cc_saturation = 1.0f;
+inline float u_fx_cc_hue = 0.0f;
+inline float u_fx_blur_radius = 12.0f;
+inline float u_fx_dirblur_amount = 18.0f;
+inline float u_fx_dirblur_angle = 0.0f;
+inline float u_fx_glow_threshold = 0.35f;
+inline float u_fx_glow_radius = 20.0f;
+inline float u_fx_glow_intensity = 1.2f;
+inline float u_fx_chroma_amount = 8.0f;
+inline float u_fx_turb_amount = 24.0f;
+inline float u_fx_turb_evolution = 0.0f;
+inline float u_fx_glitch_amount = 0.0f;
+inline float u_fx_dmap_h = 30.0f;
+inline float u_fx_dmap_v = 30.0f;
 
 inline std::vector<Vec2f> DefaultMaskPolygonPoints() {
 	return { { 0.25f, 0.25f }, { 0.75f, 0.25f }, { 0.75f, 0.75f }, { 0.25f, 0.75f } };
@@ -842,6 +1036,10 @@ struct FormLayer {
 	// 10단계: Pre-Composition 참조 ID (LAYER_PRECOMP & LMAP_PRECOMP)
 	int   precompSourceCompId = -1;
 	int   lmapPrecompId = -1;
+
+	// 11단계: 레이어별 모듈형 이펙트 스택 (Modular Per-Layer Effect Stack)
+	std::vector<LayerEffect> effects;
+	int   selectedEffectIdx = -1;
 
 	// Base Form
 	int   baseFormType = FORM_BOX_GRID;
@@ -969,6 +1167,9 @@ struct FormLayer {
 	float ptVal = 100.0f;
 	float ptAlpha = 100.0f;
 	float reactHue = 0.0f, reactSat = 0.0f, reactVal = 0.0f, reactAlpha = 0.0f, reactGamma = 0.0f;
+
+	// Part 2-1: 타임라인 CLIP_LAYER 연동 여부 (구버전 .avproj 하위 호환용: false면 기존처럼 상시 표시)
+	bool hasTimelineClipBound = false;
 };
 
 struct FormLayerGpuCache {
@@ -1085,6 +1286,120 @@ inline std::vector<ModParamEvalInfo> g_ModParamEvals;
 inline bool show_mod_matrix_window = false;
 inline int  u_inspector_tab = 0; // 0: Form & Particles, 1: Fields & Physics, 2: Camera & Lights, 3: Audio & Mod, 4: Render
 inline int  g_SelectedTimelineClipId = -1;
+inline std::vector<int> g_SelectedTimelineClipIds;
+inline bool  g_HasActiveAlignGuide = false;
+inline float g_ActiveAlignGuideSec = 0.0f;
+
+inline bool IsClipSelected(int clipId) {
+	if (clipId < 0) return false;
+	for (int id : g_SelectedTimelineClipIds) {
+		if (id == clipId) return true;
+	}
+	return (g_SelectedTimelineClipId == clipId);
+}
+
+inline void ClearClipSelection() {
+	g_SelectedTimelineClipIds.clear();
+	g_SelectedTimelineClipId = -1;
+}
+
+inline void SelectSingleClip(int clipId) {
+	g_SelectedTimelineClipIds.clear();
+	if (clipId >= 0) {
+		g_SelectedTimelineClipIds.push_back(clipId);
+		g_SelectedTimelineClipId = clipId;
+	}
+	else {
+		g_SelectedTimelineClipId = -1;
+	}
+}
+
+inline void AddClipToSelection(int clipId) {
+	if (clipId < 0) return;
+	if (!IsClipSelected(clipId)) {
+		g_SelectedTimelineClipIds.push_back(clipId);
+	}
+	g_SelectedTimelineClipId = clipId;
+}
+
+inline void ToggleClipSelection(int clipId) {
+	if (clipId < 0) return;
+	for (auto it = g_SelectedTimelineClipIds.begin(); it != g_SelectedTimelineClipIds.end(); ++it) {
+		if (*it == clipId) {
+			g_SelectedTimelineClipIds.erase(it);
+			g_SelectedTimelineClipId = g_SelectedTimelineClipIds.empty() ? -1 : g_SelectedTimelineClipIds.back();
+			return;
+		}
+	}
+	g_SelectedTimelineClipIds.push_back(clipId);
+	g_SelectedTimelineClipId = clipId;
+}
+
+// ====================================================================================
+// --- 12단계-B1: 경량 바이트코드 수식 표현식 엔진 (Expression Engine) ---
+// ====================================================================================
+enum ExprOpCode : uint8_t {
+	EX_PUSH_CONST = 0,
+	EX_PUSH_VAR,
+	EX_ADD,
+	EX_SUB,
+	EX_MUL,
+	EX_DIV,
+	EX_MOD,
+	EX_POW,
+	EX_NEG,
+	EX_SIN,
+	EX_COS,
+	EX_TAN,
+	EX_ABS,
+	EX_FLOOR,
+	EX_FRACT,
+	EX_SQRT,
+	EX_NOISE,
+	EX_MIN,
+	EX_MAX,
+	EX_WIGGLE,
+	EX_CLAMP,
+	EX_LERP,
+	EX_SMOOTHSTEP
+};
+
+enum ExprVarId : int {
+	EXVAR_TIME = 0,
+	EXVAR_FRAME = 1,
+	EXVAR_BPM = 2,
+	EXVAR_BEAT = 3,
+	EXVAR_VALUE = 4,
+	EXVAR_AUDIO_LEVEL = 5,
+	EXVAR_BASS = 6,
+	EXVAR_MID = 7,
+	EXVAR_HIGH = 8,
+	EXVAR_PI = 9
+};
+
+struct ExprInstr {
+	ExprOpCode op = EX_PUSH_CONST;
+	float imm = 0.0f;
+	int varId = 0;
+};
+
+struct ParamExpression {
+	std::string paramName;
+	std::string code;
+	bool enabled = false;
+	bool valid = true;
+	std::string errorMsg;
+	std::vector<ExprInstr> bytecode;
+	float lastEvalVal = 0.0f;
+	float lastBaseVal = 0.0f;
+	uint32_t seedHash = 1u;
+};
+
+inline std::vector<ParamExpression> g_ParamExpressions;
+inline bool show_expression_editor = false;
+inline std::string g_ActiveExprParamName = "";
+inline char g_ExprEditorBuf[1024] = "";
+inline float g_TimelineDefaultCellSec = 2.0f; // 현재 타임라인 그리드 1칸 길이 (BPM=1 Bar, Time=Major Cell)
 
 inline const char* GetModSourceShortName(int src) {
 	switch (src) {
@@ -1698,13 +2013,21 @@ inline const StudioThemePalette& GetTheme() {
 inline float u_bpm = 128.0f;
 inline int u_timeline_grid_mode = 0; // 0: BPM (Bars / Beats / Steps), 1: Time & Frames
 inline bool u_snap_enabled = true;
-// 0:Line, 1:Cell, 2:1/4 Step, 3:1/2 Step, 4:Step, 5:1/4 Beat, 6:1/2 Beat, 7:Beat, 8:Bar, 9:1 Frame, 10:0.1 Sec, 11:1.0 Sec
+// 0:None, 1:Line, 2:Cell, 3:1/6 Beat, 4:1/4 Beat, 5:1/3 Beat, 6:1/2 Beat, 7:Beat, 8:Bar, 9:1/4 Step, 10:1/2 Step, 11:Step, 12:1 Frame, 13:0.1 Sec, 14:1.0 Sec
 inline int u_snap_mode_idx = 7;
 // 0:Draw(P), 1:Paint(B), 2:Slice(C), 3:Delete(D), 4:Mute(T), 5:Slip(S)
 inline int u_playlist_tool = 0;
 inline float u_timeline_zoom = 28.0f;
 inline float u_timeline_scroll_x = 0.0f;
 inline float u_timeline_scroll_y = 0.0f;
+
+// Part A-4: 타임라인 구간 반복(Loop Region) 상태 및 오디오 스레드 락프리 미러
+inline bool  u_loop_enabled = false;
+inline float u_loop_start_sec = 0.0f;
+inline float u_loop_end_sec = 0.0f;
+inline std::atomic<bool>      g_LoopEnabledAtomic{ false };
+inline std::atomic<ma_uint64> g_LoopStartFrameAtomic{ 0 };
+inline std::atomic<ma_uint64> g_LoopEndFrameAtomic{ 0 };
 
 enum AutoCurveMode {
 	CURVE_SMOOTH = 0,
@@ -1726,7 +2049,8 @@ enum PlaylistClipType {
 	CLIP_AUDIO = 0,
 	CLIP_VIDEO = 1,
 	CLIP_IMAGE = 2,
-	CLIP_AUTOMATION = 3
+	CLIP_AUTOMATION = 3,
+	CLIP_LAYER = 4
 };
 
 struct PlaylistClip {
@@ -1738,8 +2062,13 @@ struct PlaylistClip {
 	float startTimeSec = 0.0f;
 	float durationSec = 16.0f;
 	float sourceOffsetSec = 0.0f;
+	float gain = 1.0f;
 	bool muted = false;
 	ImU32 color = IM_COL32(60, 150, 220, 255);
+
+	// Part 2-1: CLIP_LAYER 연동 대상 (SceneLayer ID 및 Composition ID)
+	int linkedLayerId = -1;
+	int linkedCompId = 1;
 
 	std::string targetParamName = "";
 	float* targetParamPtr = nullptr;
@@ -1755,6 +2084,9 @@ struct PlaylistTrack {
 	bool solo = false;
 	float height = 68.0f;
 	bool disabled = false;
+	bool groupedWithAbove = false;
+	bool groupCollapsed = false;
+	bool hasCustomName = false;
 };
 
 inline constexpr int MAX_TRACK_METERS = 64;
@@ -1800,6 +2132,21 @@ struct WaveformLodLevel {
 inline std::vector<WaveformPeak> waveformPeaks;
 inline std::vector<WaveformLodLevel> g_WaveformLods;
 inline ma_uint64 g_WaveformTotalFrames = 0;
+
+// Part A-1: 다중 오디오 클립 실시간 믹싱 & Undo/Redo 완벽 동기화용 경로별 PCM/파형 에셋 캐시
+struct AudioAssetBuffer {
+	std::string path = "";
+	std::vector<float> pcm;
+	int channels = 2;
+	int sampleRate = 48000;
+	double durationSec = 0.0;
+	ma_uint64 totalFrames = 0;
+	std::vector<WaveformPeak> peaks;
+	std::vector<WaveformLodLevel> lods;
+};
+inline std::unordered_map<std::string, std::shared_ptr<AudioAssetBuffer>> g_AudioAssetCache;
+inline std::mutex g_AudioAssetCacheMutex;
+inline std::string g_TempExportAudioWavPath = "";
 
 inline std::string currentProjectPath = "";
 inline bool g_HasPreviousVersionInProject = false;
@@ -1867,6 +2214,7 @@ inline WNDPROC g_OrigWndProc = nullptr;
 inline int window_width = 1600, window_height = 900;
 inline int win_x = 100, win_y = 100, win_w = 1600, win_h = 900;
 inline GLuint computeProgram = 0, particleProgram = 0, particleQuadProgram = 0, particleMotionBlurProgram = 0, shadowMapProgram = 0, solidPlaneProgram = 0, adjustmentProgram = 0, maskMatteCompositeProgram = 0, blurProgram = 0, compositeProgram = 0;
+inline GLuint fxColorCorrectionProgram = 0, fxGaussianBlurProgram = 0, fxDirRadialBlurProgram = 0, fxGlowExtractProgram = 0, fxGlowCompositeProgram = 0, fxChromaticAberrationProgram = 0, fxTurbulentDisplaceProgram = 0, fxDisplacementMapProgram = 0;
 inline GLuint quadVAO = 0, quadVBO = 0, particleVAO = 0, unitQuadVAO = 0, unitQuadVBO = 0;
 inline GLuint hdrFBO = 0, colorBuffers[2] = { 0,0 }, pingpongFBO[2] = { 0,0 }, pingpongColorbuffers[2] = { 0,0 };
 inline GLuint adjScratchFBO = 0, adjScratchColorTex[2] = { 0, 0 };
@@ -1874,6 +2222,9 @@ inline int current_adj_w = 0, current_adj_h = 0;
 inline GLuint layerTempFBO = 0, layerTempColorTex[2] = { 0, 0 }, layerTempDepthRbo = 0;
 inline GLuint matteTempFBO = 0, matteTempColorTex[2] = { 0, 0 }, matteTempDepthRbo = 0;
 inline int current_layer_temp_w = 0, current_layer_temp_h = 0;
+inline GLuint fxPingFBO[2] = { 0, 0 }, fxPingColorTex[2][2] = { { 0, 0 }, { 0, 0 } }, fxPingDepthRbo[2] = { 0, 0 };
+inline GLuint fxGlowTempFBO[2] = { 0, 0 }, fxGlowTempTex[2] = { 0, 0 };
+inline int current_fx_fbo_w = 0, current_fx_fbo_h = 0;
 inline GLuint exportFBO = 0, exportTex = 0, depthRBO = 0;
 inline GLuint shadowMapFBO = 0, shadowMapDepthTex = 0;
 inline constexpr int SHADOW_MAP_SIZE = 512;
@@ -1955,6 +2306,7 @@ struct LimiterHistInit {
 		ResetSphericalFieldsToDefault();
 		ResetSceneLightsToDefault();
 		ResetTrackMeterUiState();
+		InitDefaultViewportPanes();
 		SyncRGBToHSVA();
 		for (int t = 1; t <= 6; ++t) {
 			g_PlaylistTracks.push_back({ "Track " + std::to_string(t), 0, false, false, 64.0f });

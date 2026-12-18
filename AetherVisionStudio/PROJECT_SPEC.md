@@ -304,6 +304,70 @@
    - **Form Layer Map `LMAP_PRECOMP`:** `Layer Maps` 소스에 `Pre-Comp Source`를 추가해 선택한 Pre-Comp의 실시간 렌더링 결과를 `GL_TEXTURE1` (`u_layer_map_tex`)으로 직접 공급하여 Color/Alpha·Displace·Size·Disperse·Fractal·Rotation·Twist·Audio Strength를 실시간 제어.
    - `WouldCreateCompCycle()` 및 최대 재귀 깊이(`<= 4`) 가드로 상호 순환 참조를 UI와 렌더 패스 양쪽에서 원천 차단하고, 기존 단일 컴프 `.avproj` 파일과 100% 하위 호환.
 
+### U. 11단계: 다중 오디오 믹싱·Undo 동기화, 타임라인 Snap/마스터 길이/루프 구간/클립 선택 개선 & 레이어별 모듈형 이펙트 파이프라인
+1. **다중 오디오 클립 실시간 믹싱 및 Undo/Redo 동기화 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - 단일 글로벌 PCM 덮어쓰기 구조를 제거하고 파일 경로 기반 디코딩 오디오 자산 캐시(`g_AudioAssetCache`: PCM + 다단계 LOD 64/512/4096 + 8192 폴백 피크)를 도입해 여러 오디오 클립을 다중 트랙·시간대에 자유롭게 추가·배치·편집·동시 재생할 수 있도록 리팩토링.
+   - 각 오디오 클립은 고유 ID·파일 경로·`sourceOffsetSec`·트림·`gain` (`0~200%`, 클립 우클릭 메뉴 조절 및 파형 진폭 반영)·뮤트를 독립 관리하며, `MixTimelineAudioChunk()`가 실시간 오디오 콜백과 오프라인 비디오 렌더링 모두에서 현재 재생 시점과 겹치는 모든 활성 클립을 실시간 합산(Mixing)해 VST3 → Core Filter → Dynamics Limiter → 스피커 및 FFT 비주얼라이저로 전달.
+   - `PerformUndo()` / `PerformRedo()` 및 모든 클립 편집 직후 `SyncAudioPlaybackSpans()`를 즉시 호출해 타임라인 UI와 실제 재생 오디오 엔진 간 상태 불일치를 원천 제거.
+2. **타임라인 Snap 단위 적용 수정 (`GuiPanels.h`, `AppState.h`):**
+   - `snap_items`를 15개 단위(`None`, `Line`, `Cell`, `1/6 Beat`, `1/4 Beat`, `1/3 Beat`, `1/2 Beat`, `Beat`, `Bar`, `1/4 Step`, `1/2 Step`, `Step`, `1 Frame`, `0.1 Sec`, `1.0 Sec`)로 정비하고, `GetCurrentSnapIntervalSecDouble()` / `SnapTimelineTimeDouble()`에서 `Line`/`Cell`이 현재 적응형 줌 그리드에 동적 연동되며 모든 음악적 박자/프레임/초 단위가 고정밀 `double` BPM 수식으로 계산되도록 수정.
+   - 눈금자 클릭/스크럽, 빈 공간 클릭, 클립 이동/양쪽 트림/분할(Slice), 오토메이션 제어점 이동, 루프 구간 생성·조절 전 경로가 선택된 Snap 단위를 일관 적용(`None` 또는 `Alt` 키 입력 시 자유 이동).
+3. **전체 트랙 기준 마스터 타임라인 길이 & 무오디오 재생/내보내기 (`AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `ComputeMasterTimelineDurationSec()`가 비활성화되지 않은 모든 트랙의 모든 클립(오디오·비디오·이미지·오토메이션)의 `max(startTimeSec + durationSec)`를 동적 산출.
+   - 오디오 클립이 0개이거나 비디오/이미지/오토메이션 클립이 오디오보다 길게 배치된 경우에도 마스터 타임라인 끝까지 재생 및 Windows Native MP4 / FFmpeg 최종 영상 내보내기가 정상 동작(다중 오디오 클립은 임시 WAV 믹스다운으로 무손실 합성).
+4. **타임라인 루프 구간(Loop Region) (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`):**
+   - 눈금자에서 `Ctrl+좌드래그` 또는 `우드래그`로 스냅 적용 루프 구간(`u_loop_start_sec ~ u_loop_end_sec`) 생성/재설정, 눈금자 양끝 핸들 호버(`ResizeEW`) 드래그로 시작/종료 경계 조절, `Ctrl+좌클릭` 또는 눈금자 더블클릭으로 해제(Undo/Redo 및 `.avproj` 저장 지원).
+   - 눈금자 선명한 크림슨 하이라이트 바 + 상단 네비게이터 바 미니 루프 바 + 전체 트랙 레인 반투명 오버레이 및 수직 경계선 표시. 재생 중 `loopEnd` 도달 시 4ms 디클릭 크로스페이드와 함께 `loopStart`로 오디오·비주얼·오토메이션이 심리스 반복.
+5. **클립 선택 하이라이트 스타일 개선 (`GuiPanels.h`):**
+   - 선택된 클립의 두꺼운 외곽선 대신 클립 타이틀 바·본체 전체에 은은한 반투명 크림슨 틴트 오버레이와 클립 모서리 라운딩(`4.5f`)에 일치하는 선명한 `1.25px` 고대비 테두리를 적용.
+6. **11단계: 레이어별 모듈형 이펙트 파이프라인 (`AppState.h`, `Shaders.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - 모든 시각적 `SceneLayer`(`LAYER_FORM`, `LAYER_SOLID`, `LAYER_PRECOMP`, `LAYER_ADJUSTMENT`)에 `std::vector<LayerEffect> effects` (최대 16개, `.avproj` 및 Undo/Redo 완전 지원)를 도입하고, 활성 이펙트가 0개인 레이어는 기존 직행 렌더 경로로 제로 오버헤드 처리.
+   - **GPU Ping-Pong FBO 파이프라인:** `fxPingFBO[0/1]` (`GL_RGBA16F` scene + bright 듀얼 어태치먼트) 및 `fxGlowTempFBO[0/1]`을 통해 활성 이펙트를 위에서 아래로 순차 실행한 뒤 Stage 10 Mask/Track Matte/Blend 합성에 연결하며, 프리뷰와 최종 영상 렌더링에서 동일한 파이프라인과 색·알파 보존(Premultiplied Alpha 안전 처리, 검은 외곽선 방지)을 보장.
+   - **4대 카테고리 7종 내장 GLSL 이펙트:**
+     - **Color Correction:** `FX_COLOR_CORRECTION` (Exposure, Brightness, Contrast, Saturation, Hue Shift, Temperature, Tint, Levels Black/White/Gamma)
+     - **Blur:** `FX_GAUSSIAN_BLUR` (2-Pass Separable H+V, Clamp/Repeat Edge), `FX_DIR_RADIAL_BLUR` (Directional Motion Blur / Radial Zoom Blur, Center X/Y, Samples)
+     - **Glow:** `FX_GLOW` (Threshold Extract → 2-Pass Separable Blur → Additive/Screen Composite + Tint)
+     - **Distortion:** `FX_CHROMATIC_ABERRATION` (Directional/Radial RGB 분리), `FX_TURBULENT_DISPLACE` (2-Octave Noise UV 왜곡 + Glitch/Scanline 블록 찢김), `FX_DISPLACEMENT_MAP` (Timeline Media 또는 실시간 Pre-Comp FBO 텍스처 참조, Luma/R&G 채널)
+   - **Effect Controls UI & 오토메이션/모듈레이션 연동:** Inspector Tab 0에 기본 접힘(Collapsed) 상태의 `Effect Controls` 섹션 및 기본 접힘 이펙트 카드를 추가하고, 카테고리별 `+ Add Effect` 팝업, 드래그 앤 드롭 및 위/아래 순서 변경, Bypass/Reset/Delete, 17개 핵심 FX 파라미터(`u_fx_*`) 우클릭 오토메이션 및 Modulation Matrix 드래그 앤 드롭 연결을 완벽 지원.
+
+### V. 12단계: 오토메이션 시인성·타임라인 편집 UX 고도화, 바이트코드 수식 표현식 엔진(Expressions) & 멀티 카메라 3D 분할 뷰포트
+1. **오토메이션 클립 곡선 슬림화·상하 명암 대비 & 텐션 핸들 정돈 (`GuiPanels.h`):**
+   - 오토메이션 곡선 선 굵기를 안티앨리어싱 `1.35px`로 얇고 정교하게 줄이고, 곡선 아래쪽은 클립 고유 색상 기반 반투명 채움(~26%), 곡선 위쪽은 은은한 어두운 음영(~6~8%)으로 대비시켜 얇은 선에서도 경계가 즉각 읽히도록 개선.
+   - 텐션 핸들의 튀는 원색 스타일을 제거하고 현재 `StudioThemePalette` 및 클립 색상에 조화롭게 녹아드는 저채도 반투명 원형 링(`1.0px` 테두리)으로 변경(호버/드래그 시에만 액센트 점등).
+2. **신규 클립 기본 길이(1칸) & 오토메이션 경계 밖 값 유지(Boundary Hold) (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`):**
+   - `GetDefaultNewClipDurationSec()`를 도입해 신규 오토메이션 클립 및 고정 재생 길이가 없는 이미지 클립은 타임라인 그리드 1칸(BPM 모드=1 Bar, Time 모드=현재 주 그리드 1칸) 길이로 생성(오디오·비디오 미디어는 원본 길이 보존).
+   - `EvaluateTimelineAutomations()`에서 플레이헤드가 오토메이션 클립 밖으로 벗어나도 값이 기본값으로 튀지 않고, 동일 파라미터의 직전 클립 끝점(End Point) 또는 첫 클립 이전 구간에서는 시작점(Start Point) 값을 연속 유지(Boundary Hold).
+3. **클립 자르기(Cut/Razor) 및 자석 정렬 가이드 (`GuiPanels.h`, `AudioEngine.h`, `main.cpp`):**
+   - 타임라인 툴바의 `[C]Cut` 자르기 도구(`C` 토글 / `V` 또는 `P` 선택 모드 복귀) 및 선택 클립 일괄 분할(`Ctrl+Shift+D` / 우클릭 `Split at Playhead`)을 오디오·비디오·이미지·오토메이션 전 클립에 통합 지원(오디오 오프셋 연속 유지, 오토메이션 분할 지점 곡선 값·모드·텐션 정확 보간, Undo/Redo 지원).
+   - 클립 이동(단일/다중) 및 양쪽 트림 시 그리드 스냅 외에 다른 클립의 시작점·끝점 및 현재 플레이헤드 위치(`8px` 임계값, `Alt` 임시 해제)에 자석처럼 정렬되며, 정렬 순간 눈금자부터 트랙 최하단까지 관통하는 `1.0px` 수직 정렬 가이드선 표시.
+4. **`Ctrl + 드래그` 마키 다중 선택(Marquee Selection) & 일괄 편집 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`):**
+   - `g_SelectedTimelineClipIds` 다중 선택 상태와 `Ctrl + 좌클릭 드래그` 직사각형 마키 선택(`Ctrl+Shift+드래그` 기존 선택에 추가, `Ctrl+클릭` 개별 토글)을 구현하고, 마키 박스(`1.2px`)와 선택 클립 테두리(`1.25px`)를 얇고 정교하게 유지.
+   - 다중 선택된 클립은 상대 시간·트랙 간격을 유지한 동시 드래그 이동, 일괄 삭제(`Delete`/`Backspace`), 일괄 복제(`Ctrl+D`), 플레이헤드 일괄 분할(`Ctrl+Shift+D`)을 모두 지원.
+5. **12단계-B1: 실시간 바이트코드 수식 표현식 엔진 (Expressions · `fx`) (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - 수식 수정 시 1회만 스택 바이트코드(`ExprInstr`)로 컴파일하고 매 프레임 할당 없이 고속 평가하는 경량 엔진을 구현(내장 변수: `time`, `frame`, `bpm`, `beat`, `value`, `audioLevel`, `bass`, `mid`, `high`, `pi` / 내장 함수: `sin`, `cos`, `tan`, `abs`, `min`, `max`, `clamp`, `lerp`, `smoothstep`, `pow`, `floor`, `fract`, `sqrt`, `noise`, `wiggle(freq, amp)`).
+   - 문법 오류·0으로 나누기·`NaN`/`Inf` 발생 시 크래시 없이 기존 `value`로 안전 폴백하고 편집기 옆에 오류 상태 배지를 표시하며, `BeginNonDestructiveModulationFrame()` / `EndNonDestructiveModulationFrame()`에 통합해 비파괴 적용(비활성 시 비용 0, `.avproj` 저장/불러오기 및 Undo/Redo 지원).
+   - 모든 파라미터 슬라이더/노브 우클릭 메뉴에 `Edit Expression (fx)...` 항목과 활성 시 슬라이더 우측 `fx` 배지 표시, Inspector Tab 3 기본 접힘 `Expressions (fx)` 섹션 및 플로팅 `Expression Editor` 제공.
+6. **12단계-B2: 멀티 카메라 뷰 & 3D 분할 뷰포트 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - Composition View 상단 전용 헤더 바(캔버스 바깥쪽, 0px 가림 보장)에 `1 View` / `2 Views` / `4 Views` 전환 드롭다운 및 뷰별 카메라 시점 선택(`Active Camera`, `Front`, `Top`, `Left`, `Right`, `Custom 3D View`) 추가(기본값 `1 View · Active Camera`로 추가 렌더링 비용 0).
+   - `Custom 3D View` 및 직교 투영 뷰(`Front`/`Top`/`Left`/`Right`)는 `Active Camera`와 완전히 독립된 오빗·팬·줌 탐색 및 `Rst`/`Grid` 토글을 제공하며, 보조 뷰에서는 메인 카메라 절두체(Frustum) 와이어프레임·3D 기준 그리드·`Null Object` 3축·3D 레이어 바운딩 박스를 `1.0px` 안티앨리어싱 선으로 오버레이 렌더링.
+   - 보조 뷰 렌더링 시 기존 Compute Shader 결과 SSBO를 재사용해 파티클 속도/시뮬레이션 왜곡 없이 다각도 투영을 수행하고, 최종 영상 내보내기(Export) 시에는 분할 뷰 상태와 무관하게 항상 `Active Camera` 1개만 전체 해상도로 출력.
+
+### W. 씬 레이어-타임라인 통합(`CLIP_LAYER`), 트랙 이름/그룹화, 상단 HINT 정중앙 정렬 & 용어·UI 단일화
+1. **타임라인 편집 마감 및 상단 `[HINT]` 수직 정중앙 정렬 (`GuiPanels.h`, `main.cpp`):**
+   - 클립 좌/우 트림 최소 길이를 현재 Snap 단위(`1 Frame` 등 미세 단위 포함)에 맞춰 `std::min(0.05f, max(0.01f, snapInterval))`로 유연화하고, 마키 선택 박스 테두리를 `1.0px`로 정돈.
+   - 선택된 클립의 이중 테두리(안쪽 `clipRim` + 바깥쪽 강조선)를 제거해 반투명 크림슨/코랄 틴트 오버레이 + 클립 라운딩(`4.5f`)에 일치하는 **단일 `1.2px` 고대비 외곽선**으로 마감.
+   - 상단 메인 메뉴바의 `[HINT]` 및 저장 상태 텍스트를 `ImDrawList::AddText`로 `std::floor(barPos.y + (barHeight - textH) * 0.5f)` 좌표에 직접 렌더링해 픽셀 단위 수직 중앙 정렬 보장.
+2. **씬 레이어(`Form`/`Solid`/`Adjustment`/`Pre-Comp`) ↔ 타임라인 `CLIP_LAYER` 실시간 양방향 통합 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `PlaylistClipType::CLIP_LAYER` 및 `linkedLayerId`/`linkedCompId`, `FormLayer::hasTimelineClipBound`를 도입해 신규 시각 레이어 생성·복제 및 기본 1번 Form 레이어에 기본 1칸 길이의 타임라인 클립을 자동 배치(기존 `.avproj` 미바인딩 레이어는 100% 하위 호환 상시 표시).
+   - `renderCompStack`이 `IsSceneLayerActiveAtTime()`으로 현재 플레이헤드의 클립 등장 구간·뮤트·비활성화·솔로·부모 트랙 그룹 상태를 실시간 평가해 캔버스 렌더링에 즉시 반영하며, 타임라인에서 `CLIP_LAYER` 클릭 시 Inspector 활성 씬 레이어도 자동 동기화.
+3. **트랙 이름 변경(`Rename`) & `Group with above track` 계층화 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`):**
+   - `PlaylistTrack`에 `groupedWithAbove`, `groupCollapsed`, `hasCustomName`을 추가(`.avproj` 및 Undo/Redo 지원).
+   - 트랙 헤더 더블클릭 또는 우클릭 `Rename Track...`으로 자유로운 이름 변경(`Enter` 확정/`Esc` 취소, `hasCustomName` 보호로 자동 번호 재정렬 시 덮어쓰기 방지).
+   - `Group with above track` 활성 시 하위 트랙 좌측 들여쓰기 및 계층 브랜치 연결선 표시, 부모 트랙 접기/펼치기(`v`/`>`) 버튼 제공, 부모 트랙 Mute/Disable 시 하위 그룹 트랙 자동 상속 연동.
+4. **범용 모션 그래픽·컴포지팅 용어 전면 통일 & `Render Settings` UI 단일화 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - 메인 창 제목을 `"AetherVision Studio - Motion Graphics & Compositing Workstation"`으로 갱신하고, `Crop Background`/`Background Fit Mode`/`Load Background Image·Video`/`Visualizer Gamma`/`VIZ` 등 협소한 용어를 `Crop Media`/`Media Fit Mode`/`Import Image·Video Clip`/`Master Gamma`(기존 `"Visualizer Gamma"` `.avproj` 별칭 하위 호환 유지)/`MOD`로 전면 정비.
+   - `Render Settings` 팝업 모달과 Inspector `Export & Perf` 탭에 중복 작성되어 있던 렌더링 설정 UI를 단일 공통 함수 `DrawRenderExportSettingsContents(bool inModal)`로 통합.
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)
@@ -318,6 +382,6 @@
    - 프로젝트 저장/불러오기/이전 버전 복원, 종료 시 미저장 변경사항 확인 모달, 드래그 앤 드롭 로드
 3. **빌드 안정성:** 헤더 간 `inline` 전역 변수 중복 선언 금지, `ImDrawList::PushClipRect(ImVec2, ImVec2, bool)` 3인자 규격 준수, MSVC UTF-8 문자열 처리 및 CP949 경고 방지를 위한 `/utf-8` 컴파일 옵션과 `#pragma warning(disable: 4819)` 유지.
 4. **파일 안전 및 경로 제한:**
-   - 현재 프로젝트 폴더(`C:\Users\c\Documents\GitHub\aethervision-studio\AetherVisionStudio`) 바깥의 파일·폴더는 절대 읽거나 수정하거나 삭제하지 말 것.
+   - 현재 프로젝트 폴더(`C:\Users\c\Documents\GitHub\aethervision-studio`, 소스 위치: `AetherVisionStudio\`) 바깥의 파일·폴더는 절대 읽거나 수정하거나 삭제하지 말 것.
    - 사용자의 명시적 승인 없이 파일·폴더 삭제 명령(`del`, `rm`, `rmdir`, `Remove-Item`), 덮어쓰기 초기화(`git reset --hard`, `git clean`)를 실행하지 말 것.
    - `.git` 폴더와 `.gitignore` 파일은 절대 삭제하거나 임의로 변경하지 말 것.

@@ -17,7 +17,7 @@ int main() {
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_SAMPLES, 4);
 
-    g_Window = glfwCreateWindow(window_width, window_height, "AetherVision Studio - Timeline & Audio Optical Workstation", NULL, NULL);
+    g_Window = glfwCreateWindow(window_width, window_height, "AetherVision Studio - Motion Graphics & Compositing Workstation", NULL, NULL);
     if (!g_Window) { glfwTerminate(); return -1; }
     glfwMakeContextCurrent(g_Window); glfwSwapInterval(1);
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) return -1;
@@ -56,6 +56,20 @@ int main() {
     compositeProgram = createProgram(blurVertSrc, compositeFragSrc);
     CacheAllShaderUniformLocations(computeProgram, particleProgram, particleQuadProgram, particleMotionBlurProgram, shadowMapProgram, solidPlaneProgram, adjustmentProgram, maskMatteCompositeProgram, blurProgram, compositeProgram);
 
+    // 11단계: 레이어별 모듈형 이펙트 파이프라인 8종 셰이더 컴파일 및 유니폼 캐싱
+    fxColorCorrectionProgram = createProgram(blurVertSrc, fxColorCorrectionFragSrc);
+    fxGaussianBlurProgram = createProgram(blurVertSrc, fxGaussianBlurFragSrc);
+    fxDirRadialBlurProgram = createProgram(blurVertSrc, fxDirRadialBlurFragSrc);
+    fxGlowExtractProgram = createProgram(blurVertSrc, fxGlowExtractFragSrc);
+    fxGlowCompositeProgram = createProgram(blurVertSrc, fxGlowCompositeFragSrc);
+    fxChromaticAberrationProgram = createProgram(blurVertSrc, fxChromaticAberrationFragSrc);
+    fxTurbulentDisplaceProgram = createProgram(blurVertSrc, fxTurbulentDisplaceFragSrc);
+    fxDisplacementMapProgram = createProgram(blurVertSrc, fxDisplacementMapFragSrc);
+    CacheStage11FxUniformLocations(
+        fxColorCorrectionProgram, fxGaussianBlurProgram, fxDirRadialBlurProgram,
+        fxGlowExtractProgram, fxGlowCompositeProgram,
+        fxChromaticAberrationProgram, fxTurbulentDisplaceProgram, fxDisplacementMapProgram);
+
     float quadVertices[] = { -1.0f,  1.0f, 0.0f, 1.0f,  -1.0f, -1.0f, 0.0f, 0.0f,   1.0f, -1.0f, 1.0f, 0.0f,
                              -1.0f,  1.0f, 0.0f, 1.0f,   1.0f, -1.0f, 1.0f, 0.0f,   1.0f,  1.0f, 1.0f, 1.0f };
     glGenVertexArrays(1, &quadVAO); glGenBuffers(1, &quadVBO);
@@ -81,6 +95,7 @@ int main() {
     SyncRGBToHSVA();
     EnsureCompositionsInitialized();
     RegisterAllCoreAutomatableParams();
+    EnsureDefaultLayerClipOnTimeline();
     g_LastSavedStateSnapshot = SerializeCurrentStateToString() + SerializeTimelineStateToString();
     RecordUndoHistoryIfChanged();
 
@@ -169,6 +184,14 @@ int main() {
     if (solidPlaneProgram != 0) { glDeleteProgram(solidPlaneProgram); solidPlaneProgram = 0; }
     if (adjustmentProgram != 0) { glDeleteProgram(adjustmentProgram); adjustmentProgram = 0; }
     if (maskMatteCompositeProgram != 0) { glDeleteProgram(maskMatteCompositeProgram); maskMatteCompositeProgram = 0; }
+    if (fxColorCorrectionProgram != 0) { glDeleteProgram(fxColorCorrectionProgram); fxColorCorrectionProgram = 0; }
+    if (fxGaussianBlurProgram != 0) { glDeleteProgram(fxGaussianBlurProgram); fxGaussianBlurProgram = 0; }
+    if (fxDirRadialBlurProgram != 0) { glDeleteProgram(fxDirRadialBlurProgram); fxDirRadialBlurProgram = 0; }
+    if (fxGlowExtractProgram != 0) { glDeleteProgram(fxGlowExtractProgram); fxGlowExtractProgram = 0; }
+    if (fxGlowCompositeProgram != 0) { glDeleteProgram(fxGlowCompositeProgram); fxGlowCompositeProgram = 0; }
+    if (fxChromaticAberrationProgram != 0) { glDeleteProgram(fxChromaticAberrationProgram); fxChromaticAberrationProgram = 0; }
+    if (fxTurbulentDisplaceProgram != 0) { glDeleteProgram(fxTurbulentDisplaceProgram); fxTurbulentDisplaceProgram = 0; }
+    if (fxDisplacementMapProgram != 0) { glDeleteProgram(fxDisplacementMapProgram); fxDisplacementMapProgram = 0; }
     UnloadBackgroundImage();
     UnloadMediaFile();
 
@@ -176,6 +199,152 @@ int main() {
     glfwTerminate();
     CoUninitialize();
     return 0;
+}
+
+// Part 2-3: Render Settings 모달 & Inspector Export 탭 공용 단일 렌더링 설정 UI (중복 제거)
+inline void DrawRenderExportSettingsContents(bool inModal) {
+    const StudioThemePalette& T = GetTheme();
+    static int res_width_idx = 1;
+    const int w_opts[] = { 1280, 1920, 2560, 3840 };
+    const char* w_names[] = { "HD", "FHD", "QHD", "4K UHD" };
+    for (int k = 0; k < 4; ++k) { if (target_render_w == w_opts[k]) res_width_idx = k; }
+
+    float ctrlW = inModal ? 390.0f : -1.0f;
+    ImGui::PushID(inModal ? 77101 : 77102);
+
+    ImGui::Text("%s", Tr("인코더 백엔드 (Encoder Backend)", "Encoder Backend"));
+    const char* backend_names[] = {
+        "Windows Native (Built-in, MP4)",
+        "FFmpeg (MP4, Alpha MOV, Alpha WebM)"
+    };
+    ImGui::SetNextItemWidth(ctrlW);
+    if (ImGui::Combo("##RenderBackend", &u_render_backend_idx, backend_names, IM_ARRAYSIZE(backend_names))) {
+        if (u_render_backend_idx == 0) u_render_format_idx = 0;
+        SaveAppSettings();
+    }
+    SetHoverHint(Tr("Windows Native는 외부 ffmpeg.exe 없이 표준 MP4(H.264 + AAC)를 출력합니다. FFmpeg는 yuv444p 및 투명 알파 포맷을 지원합니다.",
+        "Windows Native exports standard MP4 (H.264 + AAC) without external ffmpeg.exe. FFmpeg supports yuv444p and transparent alpha formats."));
+
+    if (u_render_backend_idx == 0) u_render_format_idx = 0;
+
+    ImGui::Spacing();
+    ImGui::Text("%s", Tr("출력 포맷 및 코덱 (Video Export Format)", "Video Export Format & Codec"));
+    ImGui::SetNextItemWidth(ctrlW);
+    if (u_render_backend_idx == 0) {
+        const char* native_fmt_names[] = { "Standard MP4 (H.264 + AAC, BT.709)" };
+        int nativeFmtIdx = 0;
+        ImGui::Combo("##RenderFmtNative", &nativeFmtIdx, native_fmt_names, IM_ARRAYSIZE(native_fmt_names));
+        u_render_format_idx = 0;
+        if (inModal) {
+            ImGui::TextColored(ColU32ToVec4(T.accent), "%s",
+                Tr("* 색공간: BT.709 TV Range (NV12, Composition 1:1 색상 일치)",
+                   "* Color Space: BT.709 TV Range (NV12, 1:1 Composition Color Match)"));
+        }
+    }
+    else {
+        const char* ffmpeg_fmt_names[] = {
+            "Standard MP4 (H.264 / Opaque)",
+            "Transparent MOV (Animation RLE / RGBA Alpha)",
+            "Transparent WebM (VP9 / YUVA Alpha)"
+        };
+        ImGui::Combo("##RenderFmtFFmpeg", &u_render_format_idx, ffmpeg_fmt_names, IM_ARRAYSIZE(ffmpeg_fmt_names));
+        if (u_render_format_idx > 0) {
+            ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s",
+                Tr("* 팁: 배경을 투명하게 내보내려면 Post 탭의 Canvas Bg Color Alpha(A)를 0으로 설정하세요.",
+                   "* Tip: Set Canvas Bg Color Alpha (A) to 0 in Post tab for transparent alpha export."));
+        }
+        else {
+            ImGui::Spacing();
+            ImGui::Text("%s", Tr("MP4 색공간 / 크로마 (FFmpeg)", "MP4 Chroma / Color Profile (FFmpeg)"));
+            const char* chroma_names[] = {
+                "BT.709 TV · YUV 4:2:0 (yuv420p, Standard)",
+                "BT.709 TV · YUV 4:4:4 (yuv444p, High Fidelity)"
+            };
+            ImGui::SetNextItemWidth(ctrlW);
+            if (ImGui::Combo("##RenderChroma", &u_render_chroma_idx, chroma_names, IM_ARRAYSIZE(chroma_names))) {
+                SaveAppSettings();
+            }
+            SetHoverHint(Tr("yuv420p는 호환성이 높고, yuv444p는 얇은 파티클과 고채도 색 경계를 선명하게 보존합니다.",
+                "yuv420p is universally playable; yuv444p preserves razor-sharp color edges and thin glowing particles."));
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::Text("%s", Tr("렌더링 화면 비율 (Render Aspect Ratio)", "Render Aspect Ratio"));
+    const char* render_aspect_names[] = { "Match Composition", "16:9", "4:3", "1:1", "Custom (Pixels)" };
+    ImGui::SetNextItemWidth(ctrlW);
+    ImGui::Combo("##RenderAspect", &u_render_aspect_idx, render_aspect_names, IM_ARRAYSIZE(render_aspect_names));
+    SetHoverHint(Tr("Composition 프리뷰 비율과 별개로 최종 렌더링 출력 비율을 지정할 수 있습니다.",
+        "Choose the export aspect ratio independently from the Composition preview aspect ratio."));
+
+    ImGui::Spacing();
+    if (u_render_aspect_idx == 4) {
+        ImGui::Text("%s", Tr("사용자 지정 출력 해상도 (Custom Pixels)", "Custom Output Resolution (Pixels)"));
+        ImGui::SetNextItemWidth(inModal ? 130.0f : 110.0f);
+        if (ImGui::InputInt("W##RendCustW", &u_render_custom_w, 16, 128)) {
+            u_render_custom_w = std::clamp(u_render_custom_w, MIN_CUSTOM_RES, MAX_CUSTOM_RES);
+        }
+        ImGui::SameLine(0, 12.0f);
+        ImGui::SetNextItemWidth(inModal ? 130.0f : 110.0f);
+        if (ImGui::InputInt("H##RendCustH", &u_render_custom_h, 16, 128)) {
+            u_render_custom_h = std::clamp(u_render_custom_h, MIN_CUSTOM_RES, MAX_CUSTOM_RES);
+        }
+    }
+    else if (u_render_aspect_idx == 0 && u_aspect_ratio_idx == 4) {
+        int cw = 0, ch = 0;
+        ComputeRenderResolution(target_render_w, cw, ch);
+        ImGui::TextColored(ColU32ToVec4(T.accent), "%s: %d x %d px",
+            Tr("Composition 사용자 지정 해상도 사용", "Using Composition Custom Pixels"), cw, ch);
+    }
+    else {
+        ImGui::Text("%s", Tr("해상도 프리셋 (Resolution Preset)", "Resolution Preset"));
+        int curW = 0, curH = 0;
+        ComputeRenderResolution(w_opts[res_width_idx], curW, curH);
+        char combo_preview[128];
+        snprintf(combo_preview, sizeof(combo_preview), "%s (%d x %d)", w_names[res_width_idx], curW, curH);
+        ImGui::SetNextItemWidth(ctrlW);
+        if (ImGui::BeginCombo("##ResWidth", combo_preview)) {
+            for (int n = 0; n < 4; n++) {
+                int optW = 0, optH = 0;
+                ComputeRenderResolution(w_opts[n], optW, optH);
+                char label[128];
+                snprintf(label, sizeof(label), "%s (%d x %d)", w_names[n], optW, optH);
+                bool is_selected = (res_width_idx == n);
+                if (ImGui::Selectable(label, is_selected)) {
+                    res_width_idx = n;
+                    target_render_w = w_opts[n];
+                }
+                if (is_selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        target_render_w = w_opts[res_width_idx];
+    }
+
+    int finalPrevW = 0, finalPrevH = 0;
+    ComputeRenderResolution(target_render_w, finalPrevW, finalPrevH);
+    ImGui::TextColored(ColU32ToVec4(T.accent), "%s: %d x %d px",
+        Tr("최종 출력 해상도 (짝수 보정)", "Final Output Resolution (Even-aligned)"), finalPrevW, finalPrevH);
+
+    ImGui::Spacing();
+    if (inModal) ImGui::SetNextItemWidth(260.0f);
+    ImGui::SliderInt("Frame Rate (FPS)##RendFps", &target_render_fps, 24, 120);
+    DrawGlossySliderGrabInt("Frame Rate (FPS)##RendFps", target_render_fps, 24, 120, "%d");
+    HandleAltClickResetInt(&target_render_fps, 60, false);
+
+    if (!inModal) {
+        ImGui::Spacing();
+        if (DrawStudioButton(Tr("비디오 렌더링 시작...##TabStartRenderBtn", "Start Video Render...##TabStartRenderBtn"), false, ImVec2(190.0f, 28.0f), BTN_TRANSPORT,
+            Tr("타임라인 전체 길이(오디오·비디오·이미지·오토메이션·레이어 포함) 기준으로 최종 영상 렌더링을 시작합니다.",
+               "Start final video export across the full master timeline duration (Audio, Video, Image, Automation, Scene Layers)."), HasRenderableTimelineContent())) {
+            show_render_confirm = true;
+        }
+    }
+
+    ImGui::PopID();
 }
 
 inline void RenderSingleFrame(GLFWwindow* window) {
@@ -537,7 +706,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 if (DrawStudioButton(tabLbl, isCurComp, ImVec2(tabW, 22.0f),
                     isCurComp ? BTN_ACTION : BTN_TOOL,
                     (ci == 0) ? Tr("메인 컴포지션으로 전환합니다.", "Switch to Main Composition.")
-                    : Tr("클릭: 이 Pre-Comp 편집 · 우클릭: Pre-Comp 삭제 메뉴.", "Left-click: edit Pre-Comp. Right-click: delete Pre-Comp."))) {
+                              : Tr("클릭: 이 Pre-Comp 편집 · 우클릭: Pre-Comp 삭제 메뉴.", "Left-click: edit Pre-Comp. Right-click: delete Pre-Comp."))) {
                     if (!isCurComp) SwitchActiveComposition(ci);
                 }
                 if (ci > 0 && ImGui::BeginPopupContextItem()) {
@@ -559,11 +728,29 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 }
             }
 
-            // 우측: 3D 기즈모 툴바 (Off [Q] / Move [W] / Rot [E] / Scale [R] / Gizmo 눈 토글 — 모두 고정 크기)
+            // 우측: 12단계 멀티 카메라 레이아웃 전환 + 3D 기즈모 툴바 (비디오 캔버스 바깥 전용 헤더, 0px 가림 보장)
+            const float viewLayoutW = (u_viewport_layout == VIEW_LAYOUT_1) ? 204.0f : 86.0f;
             const float gzBlockW = 296.0f;
-            float gzStartX = std::max(ImGui::GetCursorScreenPos().x + 8.0f, hdrMax.x - gzBlockW - 4.0f);
-            if (gzStartX + gzBlockW <= hdrMax.x + 2.0f) {
-                ImGui::SetCursorScreenPos(ImVec2(gzStartX, hdrMin.y + 3.0f));
+            const float rightTotalW = viewLayoutW + 6.0f + gzBlockW;
+            float rightStartX = std::max(ImGui::GetCursorScreenPos().x + 6.0f, hdrMax.x - rightTotalW - 4.0f);
+            if (rightStartX + rightTotalW <= hdrMax.x + 2.0f) {
+                ImGui::SetCursorScreenPos(ImVec2(rightStartX, hdrMin.y + 3.0f));
+                ImGui::SetNextItemWidth(82.0f);
+                const char* layoutItems[] = { "1 View", "2 Views", "4 Views" };
+                ImGui::Combo("##ViewLayoutCombo", &u_viewport_layout, layoutItems, IM_ARRAYSIZE(layoutItems));
+                SetHoverHint(Tr("3D 분할 뷰포트 레이아웃 전환 (1 View 기본값은 추가 렌더 비용 0 · Export는 항상 Active Camera 1개만 출력).",
+                                "Switch 3D Viewport layout (1 View default has zero extra render cost; Export always renders Active Camera only)."));
+
+                if (u_viewport_layout == VIEW_LAYOUT_1) {
+                    ImGui::SameLine(0, 4.0f);
+                    ImGui::SetNextItemWidth(116.0f);
+                    const char* camItems[] = { "Active Camera", "Front", "Top", "Left", "Right", "Custom 3D View" };
+                    ImGui::Combo("##SingleViewCam", &g_ViewportPanes[0].camType, camItems, IM_ARRAYSIZE(camItems));
+                    SetHoverHint(Tr("단일 뷰 카메라 시점 선택 (Active Camera / 직교 뷰 / Custom 3D 자유 뷰).",
+                                    "Select camera view for the viewport (Active Camera, Ortho views, or free Custom 3D View)."));
+                }
+
+                ImGui::SameLine(0, 6.0f);
                 if (DrawStudioButton("[Q] Off##GzNone", u_gizmo_mode == GIZMO_NONE, ImVec2(52.0f, 22.0f),
                     u_gizmo_mode == GIZMO_NONE ? BTN_ACTION : BTN_TOOL, Tr("기즈모 끄기 / 일반 선택 [Q]", "Hide 3D Gizmo / Select [Q]"))) {
                     u_gizmo_mode = GIZMO_NONE;
@@ -596,33 +783,129 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         }
 
         ImVec2 avail = ImGui::GetContentRegionAvail(); avail.y = std::max(10.0f, avail.y - bottom_bar_height);
+        float target_aspect = getTargetAspectRatio(avail.x, avail.y);
         if (u_aspect_ratio_idx == 3) {
             comp_target_w = std::max(10.0f, avail.x);
             comp_target_h = std::max(10.0f, avail.y);
         }
         else {
-            float target_aspect = getTargetAspectRatio(avail.x, avail.y);
             float out_w = avail.x, out_h = out_w / target_aspect;
             if (out_h > avail.y) { out_h = avail.y; out_w = out_h * target_aspect; }
             comp_target_w = std::max(10.0f, out_w); comp_target_h = std::max(10.0f, out_h);
         }
 
-        ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + (avail.x - comp_target_w) * 0.5f, ImGui::GetCursorPosY() + (avail.y - comp_target_h) * 0.5f));
-        ImVec2 compImgMin = ImGui::GetCursorScreenPos();
-        ImVec2 compImgMax = ImVec2(compImgMin.x + comp_target_w, compImgMin.y + comp_target_h);
-        if (u_bg_color[3] < 0.99f) {
-            DrawCheckerboardBackground(ImGui::GetWindowDrawList(), compImgMin, compImgMax);
+        ImVec2 viewportAreaOrigin = ImGui::GetCursorScreenPos();
+        if (u_viewport_layout == VIEW_LAYOUT_1) {
+            ViewportPaneState& p0 = g_ViewportPanes[0];
+            ImVec2 compImgMin(viewportAreaOrigin.x + (avail.x - comp_target_w) * 0.5f,
+                              viewportAreaOrigin.y + (avail.y - comp_target_h) * 0.5f);
+            ImVec2 compImgMax(compImgMin.x + comp_target_w, compImgMin.y + comp_target_h);
+            ImGui::SetCursorScreenPos(compImgMin);
+            if (u_bg_color[3] < 0.99f) {
+                DrawCheckerboardBackground(ImGui::GetWindowDrawList(), compImgMin, compImgMax);
+            }
+            GLuint dispTex = (p0.camType == VCAM_ACTIVE || p0.outTex == 0) ? exportTex : p0.outTex;
+            ImGui::Image((void*)(intptr_t)dispTex, ImVec2(comp_target_w, comp_target_h), ImVec2(0, 1), ImVec2(1, 0));
+            ImGui::SetCursorScreenPos(compImgMin);
+            ImGui::SetNextItemAllowOverlap();
+            ImGui::InvisibleButton("##CompViewport3DCam", ImVec2(comp_target_w, comp_target_h),
+                ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
+            bool compViewportHov = ImGui::IsItemHovered();
+            if (p0.camType == VCAM_ACTIVE) {
+                HandleCompositionCameraInteraction(compImgMin, compImgMax, compViewportHov);
+                DrawAndHandleViewport3DGizmo(ImGui::GetWindowDrawList(), compImgMin, compImgMax, compViewportHov);
+                DrawAndHandleViewportMaskOverlay(ImGui::GetWindowDrawList(), compImgMin, compImgMax, compViewportHov);
+            }
+            else {
+                HandleAuxiliaryViewportCameraInteraction(p0, 0, compImgMin, compImgMax, compViewportHov);
+                DrawAuxiliaryViewport3DGuides(ImGui::GetWindowDrawList(), p0, compImgMin, compImgMax, g_LastFrameSceneBaseMat, target_aspect);
+            }
+            DrawPerformanceHudOverlay(ImGui::GetWindowDrawList(), compImgMin, compImgMax);
         }
-        ImGui::Image((void*)(intptr_t)exportTex, ImVec2(comp_target_w, comp_target_h), ImVec2(0, 1), ImVec2(1, 0));
-        ImGui::SetCursorScreenPos(compImgMin);
-        ImGui::SetNextItemAllowOverlap();
-        ImGui::InvisibleButton("##CompViewport3DCam", ImVec2(comp_target_w, comp_target_h),
-            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-        bool compViewportHov = ImGui::IsItemHovered();
-        HandleCompositionCameraInteraction(compImgMin, compImgMax, compViewportHov);
-        DrawAndHandleViewport3DGizmo(ImGui::GetWindowDrawList(), compImgMin, compImgMax, compViewportHov);
-        DrawAndHandleViewportMaskOverlay(ImGui::GetWindowDrawList(), compImgMin, compImgMax, compViewportHov);
-        DrawPerformanceHudOverlay(ImGui::GetWindowDrawList(), compImgMin, compImgMax);
+        else {
+            // 12단계-B2: 2 Views (2x1) / 4 Views (2x2) 3D 분할 뷰포트
+            int cols = 2;
+            int rows = (u_viewport_layout == VIEW_LAYOUT_4) ? 2 : 1;
+            int paneCount = cols * rows;
+            const float gap = 4.0f;
+            const float paneBarH = 22.0f;
+            float cellW = std::max(60.0f, (avail.x - gap * (cols - 1)) / (float)cols);
+            float cellH = std::max(60.0f, (avail.y - gap * (rows - 1)) / (float)rows);
+            const char* camItems[] = { "Active Camera", "Front", "Top", "Left", "Right", "Custom 3D View" };
+            ImDrawList* vpDl = ImGui::GetWindowDrawList();
+
+            for (int pi = 0; pi < paneCount; ++pi) {
+                int c = pi % cols;
+                int r = pi / cols;
+                ImVec2 cellMin(viewportAreaOrigin.x + c * (cellW + gap), viewportAreaOrigin.y + r * (cellH + gap));
+                ImVec2 cellMax(cellMin.x + cellW, cellMin.y + cellH);
+                ViewportPaneState& pane = g_ViewportPanes[pi];
+                bool isActivePane = (u_active_viewport_pane == pi);
+
+                // 셀 전용 미니 헤더 바 (영상 바깥쪽 상단 22px)
+                ImVec2 barMax(cellMax.x, cellMin.y + paneBarH);
+                DrawGlassPanelSurface(vpDl, cellMin, barMax, isActivePane ? T.controlHover : T.depth1, isActivePane ? T.accent : T.border, 3.0f, T.sheenAlpha);
+
+                ImGui::PushID(6100 + pi);
+                ImGui::SetCursorScreenPos(ImVec2(cellMin.x + 4.0f, cellMin.y + 1.5f));
+                ImGui::SetNextItemWidth(std::min(122.0f, std::max(72.0f, cellW - 110.0f)));
+                if (ImGui::Combo("##PaneCam", &pane.camType, camItems, IM_ARRAYSIZE(camItems))) {
+                    u_active_viewport_pane = pi;
+                }
+                if (pane.camType != VCAM_ACTIVE) {
+                    ImGui::SameLine(0, 4.0f);
+                    if (DrawStudioButton("Rst##PaneRst", false, ImVec2(32.0f, 19.0f), BTN_TOOL,
+                        Tr("이 보조 뷰의 카메라 시점을 초기화합니다.", "Reset this auxiliary viewport camera."))) {
+                        ResetViewportPaneCamera(pane);
+                    }
+                    ImGui::SameLine(0, 3.0f);
+                    if (DrawStudioButton(g_ShowViewportGuides ? "Grid##PaneG" : "NoGd##PaneG", g_ShowViewportGuides, ImVec2(38.0f, 19.0f), BTN_TOOL,
+                        Tr("보조 뷰의 3D 가이드(카메라 절두체·Null·바운딩 박스) 표시 전환.", "Toggle 3D spatial guides (camera frustum, Nulls, bounding boxes)."))) {
+                        g_ShowViewportGuides = !g_ShowViewportGuides;
+                    }
+                }
+                ImGui::PopID();
+
+                // 셀 내부 비디오 캔버스 영역
+                ImVec2 subAvail(cellW, std::max(10.0f, cellH - paneBarH - 1.0f));
+                float pW = subAvail.x, pH = pW / std::max(0.1f, target_aspect);
+                if (pH > subAvail.y) { pH = subAvail.y; pW = pH * std::max(0.1f, target_aspect); }
+                ImVec2 imgMin(cellMin.x + (subAvail.x - pW) * 0.5f, cellMin.y + paneBarH + 1.0f + (subAvail.y - pH) * 0.5f);
+                ImVec2 imgMax(imgMin.x + pW, imgMin.y + pH);
+
+                vpDl->AddRectFilled(ImVec2(cellMin.x, cellMin.y + paneBarH), cellMax, T.canvasBg);
+                if (u_bg_color[3] < 0.99f) {
+                    DrawCheckerboardBackground(vpDl, imgMin, imgMax);
+                }
+                GLuint pTex = (pane.camType == VCAM_ACTIVE || pane.outTex == 0) ? exportTex : pane.outTex;
+                ImGui::SetCursorScreenPos(imgMin);
+                ImGui::Image((void*)(intptr_t)pTex, ImVec2(pW, pH), ImVec2(0, 1), ImVec2(1, 0));
+
+                char btnId[32];
+                snprintf(btnId, sizeof(btnId), "##PaneInteract%d", pi);
+                ImGui::SetCursorScreenPos(imgMin);
+                ImGui::SetNextItemAllowOverlap();
+                ImGui::InvisibleButton(btnId, ImVec2(pW, pH),
+                    ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
+                bool pHov = ImGui::IsItemHovered();
+                if (pHov && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1) || ImGui::IsMouseClicked(2))) {
+                    u_active_viewport_pane = pi;
+                }
+
+                if (pane.camType == VCAM_ACTIVE) {
+                    HandleCompositionCameraInteraction(imgMin, imgMax, pHov);
+                    DrawAndHandleViewport3DGizmo(vpDl, imgMin, imgMax, pHov);
+                    DrawAndHandleViewportMaskOverlay(vpDl, imgMin, imgMax, pHov);
+                    if (pi == 0) DrawPerformanceHudOverlay(vpDl, imgMin, imgMax);
+                }
+                else {
+                    HandleAuxiliaryViewportCameraInteraction(pane, pi, imgMin, imgMax, pHov);
+                    DrawAuxiliaryViewport3DGuides(vpDl, pane, imgMin, imgMax, g_LastFrameSceneBaseMat, target_aspect);
+                }
+
+                vpDl->AddRect(cellMin, cellMax, isActivePane ? T.accent : T.border, 3.0f, 0, isActivePane ? 1.25f : 1.0f);
+            }
+        }
 
         ImGui::SetCursorPosY(ImGui::GetWindowHeight() - bottom_bar_height);
         ImGui::Separator(); ImGui::AlignTextToFramePadding();
@@ -849,19 +1132,21 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         ImGui::End();
 
         if (isRendering) {
-            double frame_time = (double)render_current_frame / std::max(1, target_render_fps);
-            double render_sr = (double)std::max(1, decodedAudioSampleRate > 0 ? decodedAudioSampleRate : audioSampleRate.load(std::memory_order_relaxed));
-            size_t pcm_idx = (size_t)std::llround(frame_time * render_sr) * (size_t)audioChannels;
-            size_t next_pcm_idx = (size_t)std::llround((frame_time + 1.0 / std::max(1, target_render_fps)) * render_sr) * (size_t)audioChannels;
-            if (pcm_idx < fullAudioPCM.size()) {
-                int available_frames = (int)(fullAudioPCM.size() - pcm_idx) / std::max(1, audioChannels);
-                int frames_to_process = (int)(next_pcm_idx - pcm_idx) / std::max(1, audioChannels);
-                frames_to_process = std::min(frames_to_process, available_frames);
-                if (frames_to_process > 0) {
-                    std::lock_guard<std::mutex> lock(audioMutex);
-                    timeline_pos.store(pcm_idx / (size_t)std::max(1, audioChannels), std::memory_order_relaxed);
-                    ProcessAudioChunk(&fullAudioPCM[pcm_idx], nullptr, frames_to_process, audioChannels, (float)render_sr, true);
-                }
+            double frame_time = (double)render_current_frame / (double)std::max(1, target_render_fps);
+            double next_frame_time = (double)(render_current_frame + 1) / (double)std::max(1, target_render_fps);
+            int render_sr_int = std::max(1, audioSampleRate.load(std::memory_order_relaxed));
+            double render_sr = (double)render_sr_int;
+            ma_uint64 startFrame = (ma_uint64)std::max<long long>(0LL, std::llround(frame_time * render_sr));
+            ma_uint64 nextFrame = (ma_uint64)std::max<long long>((long long)startFrame + 1LL, std::llround(next_frame_time * render_sr));
+            int frames_to_process = std::clamp((int)(nextFrame - startFrame), 1, 8192);
+            static std::vector<float> renderMixBuf;
+            renderMixBuf.assign((size_t)frames_to_process * 2, 0.0f);
+            {
+                std::lock_guard<std::mutex> lock(audioMutex);
+                timeline_pos.store(startFrame, std::memory_order_relaxed);
+                bool anyAud = MixTimelineAudioChunk(startFrame, frames_to_process, render_sr_int, g_AudioPlaybackSpans, renderMixBuf.data(), nullptr, nullptr, 64);
+                ProcessAudioChunk(renderMixBuf.data(), nullptr, frames_to_process, 2, (float)render_sr, true);
+                (void)anyAud;
             }
             global_time_val += u_flow_speed * 0.007f * dt_scale;
             render_current_frame++;
@@ -874,142 +1159,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             show_render_settings = false;
         }
         if (ImGui::BeginPopupModal("Render Settings", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
-            static int width_idx = 1;
-            const int w_opts[] = { 1280, 1920, 2560, 3840 };
-            const char* w_names[] = { "HD", "FHD", "QHD", "4K UHD" };
-
-            ImGui::Text("%s", Tr("인코더 백엔드 (Encoder Backend)", "Encoder Backend"));
-            const char* backend_names[] = {
-                "Windows Native (Built-in, MP4)",
-                "FFmpeg (MP4, Alpha MOV, Alpha WebM)"
-            };
-            ImGui::SetNextItemWidth(390.0f);
-            if (ImGui::Combo("##RenderBackend", &u_render_backend_idx, backend_names, IM_ARRAYSIZE(backend_names))) {
-                if (u_render_backend_idx == 0) u_render_format_idx = 0;
-                SaveAppSettings();
-            }
-            SetHoverHint(Tr("Windows Native는 외부 ffmpeg.exe 없이 표준 MP4(H.264 + AAC)를 출력합니다. FFmpeg는 yuv444p 및 투명 알파 포맷을 지원합니다.",
-                "Windows Native exports standard MP4 (H.264 + AAC) without external ffmpeg.exe. FFmpeg supports yuv444p and transparent alpha formats."));
-
-            if (u_render_backend_idx == 0) u_render_format_idx = 0;
-
-            ImGui::Spacing();
-            ImGui::Text("%s", Tr("출력 포맷 및 코덱 (Video Export Format)", "Video Export Format & Codec"));
-            ImGui::SetNextItemWidth(390.0f);
-            if (u_render_backend_idx == 0) {
-                const char* native_fmt_names[] = {
-                    "Standard MP4 (H.264 / Opaque Background)"
-                };
-                int nativeFmtIdx = 0;
-                ImGui::Combo("##RenderFmtNative", &nativeFmtIdx, native_fmt_names, IM_ARRAYSIZE(native_fmt_names));
-                u_render_format_idx = 0;
-                ImGui::TextColored(ColU32ToVec4(T.accent), "%s",
-                    Tr("* 색공간: BT.709 TV Range (NV12, Composition 1:1 색상 일치)",
-                        "* Color Space: BT.709 TV Range (NV12, 1:1 Composition Color Match)"));
-            }
-            else {
-                const char* ffmpeg_fmt_names[] = {
-                    "Standard MP4 (H.264 / Opaque Background)",
-                    "Transparent MOV (Animation RLE / RGBA Alpha)",
-                    "Transparent WebM (VP9 / YUVA Alpha)"
-                };
-                ImGui::Combo("##RenderFmtFFmpeg", &u_render_format_idx, ffmpeg_fmt_names, IM_ARRAYSIZE(ffmpeg_fmt_names));
-
-                if (u_render_format_idx > 0) {
-                    ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s",
-                        Tr("* 팁: 배경을 100%% 투명하게 내보내려면 Inspector에서 'Bg Color' Alpha(A)를 0으로 설정하세요.",
-                            "* Tip: Set 'Bg Color' Alpha (A) to 0 in Inspector for 100%% transparent background!"));
-                }
-                else {
-                    ImGui::Spacing();
-                    ImGui::Text("%s", Tr("MP4 색공간 / 크로마 (FFmpeg)", "MP4 Chroma / Color Profile (FFmpeg)"));
-                    const char* chroma_names[] = {
-                        "BT.709 TV · YUV 4:2:0 (yuv420p, Standard Compatibility)",
-                        "BT.709 TV · YUV 4:4:4 (yuv444p, High Color Fidelity)"
-                    };
-                    ImGui::SetNextItemWidth(390.0f);
-                    if (ImGui::Combo("##RenderChroma", &u_render_chroma_idx, chroma_names, IM_ARRAYSIZE(chroma_names))) {
-                        SaveAppSettings();
-                    }
-                    SetHoverHint(Tr("yuv420p는 호환성이 높고, yuv444p는 얇은 파티클과 고채도 색 경계를 선명하게 보존합니다.",
-                        "yuv420p is universally playable; yuv444p preserves razor-sharp color edges and thin glowing particles."));
-                }
-            }
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::Text("%s", Tr("렌더링 화면 비율 (Render Aspect Ratio)", "Render Aspect Ratio"));
-            const char* render_aspect_names[] = {
-                "Match Composition",
-                "16:9",
-                "4:3",
-                "1:1",
-                "Custom (Pixels)"
-            };
-            ImGui::SetNextItemWidth(390.0f);
-            ImGui::Combo("##RenderAspect", &u_render_aspect_idx, render_aspect_names, IM_ARRAYSIZE(render_aspect_names));
-            SetHoverHint(Tr("Composition 프리뷰 비율과 별개로 최종 렌더링 출력 비율을 지정할 수 있습니다.",
-                "Choose the export aspect ratio independently from the Composition preview aspect ratio."));
-
-            ImGui::Spacing();
-            if (u_render_aspect_idx == 4) {
-                ImGui::Text("%s", Tr("사용자 지정 출력 해상도 (Custom Pixels)", "Custom Output Resolution (Pixels)"));
-                ImGui::SetNextItemWidth(130.0f);
-                if (ImGui::InputInt("Width##RendCustW", &u_render_custom_w, 16, 128)) {
-                    u_render_custom_w = std::clamp(u_render_custom_w, MIN_CUSTOM_RES, MAX_CUSTOM_RES);
-                }
-                ImGui::SameLine(0, 14.0f);
-                ImGui::SetNextItemWidth(130.0f);
-                if (ImGui::InputInt("Height##RendCustH", &u_render_custom_h, 16, 128)) {
-                    u_render_custom_h = std::clamp(u_render_custom_h, MIN_CUSTOM_RES, MAX_CUSTOM_RES);
-                }
-            }
-            else if (u_render_aspect_idx == 0 && u_aspect_ratio_idx == 4) {
-                int cw = 0, ch = 0;
-                ComputeRenderResolution(target_render_w, cw, ch);
-                ImGui::TextColored(ColU32ToVec4(T.accent), "%s: %d x %d px",
-                    Tr("Composition 사용자 지정 해상도 사용", "Using Composition Custom Pixels"), cw, ch);
-            }
-            else {
-                ImGui::Text("%s", Tr("해상도 프리셋 (Resolution Preset)", "Resolution Preset"));
-
-                int curW = 0, curH = 0;
-                ComputeRenderResolution(w_opts[width_idx], curW, curH);
-                char combo_preview[128];
-                snprintf(combo_preview, sizeof(combo_preview), "%s (%d x %d)", w_names[width_idx], curW, curH);
-
-                ImGui::SetNextItemWidth(390.0f);
-                if (ImGui::BeginCombo("##ResWidth", combo_preview)) {
-                    for (int n = 0; n < 4; n++) {
-                        int optW = 0, optH = 0;
-                        ComputeRenderResolution(w_opts[n], optW, optH);
-                        char label[128];
-                        snprintf(label, sizeof(label), "%s (%d x %d)", w_names[n], optW, optH);
-
-                        bool is_selected = (width_idx == n);
-                        if (ImGui::Selectable(label, is_selected)) {
-                            width_idx = n;
-                        }
-                        if (is_selected) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-
-                target_render_w = w_opts[width_idx];
-            }
-
-            int finalPrevW = 0, finalPrevH = 0;
-            ComputeRenderResolution(target_render_w, finalPrevW, finalPrevH);
-            ImGui::TextColored(ColU32ToVec4(T.accent), "%s: %d x %d px",
-                Tr("최종 출력 해상도 (짝수 보정)", "Final Output Resolution (Even-aligned)"), finalPrevW, finalPrevH);
-
-            ImGui::Spacing();
-            ImGui::SetNextItemWidth(260.0f);
-            ImGui::SliderInt("Frame Rate (FPS)", &target_render_fps, 24, 120);
-            DrawGlossySliderGrabInt("Frame Rate (FPS)", target_render_fps, 24, 120, "%d");
-            HandleAltClickResetInt(&target_render_fps, 60, false);
+            DrawRenderExportSettingsContents(true);
             ImGui::Spacing();
             if (DrawStudioButton(Tr("닫기##RenderSetClose", "Close##RenderSetClose"), false, ImVec2(120, 30), BTN_ACTION) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 ImGui::CloseCurrentPopup();
@@ -1026,22 +1176,25 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             int rw = 0, rh = 0;
             ComputeRenderResolution(target_render_w, rw, rh);
 
-            int est_total_frames = std::max(1, (int)std::llround((double)mediaDurationSec * (double)target_render_fps));
+            double exportDurSec = std::max(0.1, ComputeMasterTimelineDurationSec());
+            int est_total_frames = std::max(1, (int)std::llround(exportDurSec * (double)target_render_fps));
             bool effectiveNative = (u_render_backend_idx == 0);
+            bool hasAudioTracks = HasAnyAudioClipOnTimeline();
 
             ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("렌더링 출력 요약 (Render Summary)", "Render Information Summary"));
             ImGui::Separator();
             ImGui::Text("Backend: %s", effectiveNative ? "Windows Native (Built-in Media Foundation)" : "FFmpeg");
             ImGui::Text("Resolution: %d x %d px", rw, rh);
             ImGui::Text("Frame Rate: %d FPS", target_render_fps);
-            ImGui::Text("Duration: %.1f sec (%d frames)", mediaDurationSec, est_total_frames);
+            ImGui::Text("Duration: %.2f sec (%d frames) | Audio: %s", (float)exportDurSec, est_total_frames,
+                hasAudioTracks ? Tr("다중 트랙 믹스", "Multi-Track Mix") : Tr("없음 (비디오 전용)", "None (Video Only)"));
             if (u_render_format_idx == 1) ImGui::TextColored(ColU32ToVec4(T.semPlay), "Format: Transparent MOV (Animation RLE RGBA, BT.709 Full)");
             else if (u_render_format_idx == 2) ImGui::TextColored(ColU32ToVec4(T.semPlay), "Format: Transparent WebM (VP9 YUVA420p, BT.709 TV)");
             else if (effectiveNative) ImGui::TextColored(ColU32ToVec4(T.accent), "Format: Native MP4 (H.264 NV12 + AAC, BT.709 TV)");
             else ImGui::TextColored(ColU32ToVec4(T.accent), "Format: FFmpeg MP4 (H.264 %s + Audio, BT.709 TV)", (u_render_chroma_idx == 1) ? "yuv444p" : "yuv420p");
 
             float est_bitrate_kbps = (rw * rh * target_render_fps * (u_render_format_idx == 1 ? 0.6f : 0.1f)) / 1000.0f;
-            float total_mb = (mediaDurationSec * (est_bitrate_kbps + 256.0f)) / 8192.0f;
+            float total_mb = ((float)exportDurSec * (est_bitrate_kbps + (hasAudioTracks ? 256.0f : 0.0f))) / 8192.0f;
             float est_render_sec = est_total_frames / 60.0f;
 
             ImGui::Separator();
@@ -1061,10 +1214,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::EndPopup();
         }
 
-        // Crop Background 창
+        // Crop Media 창
         if (show_crop_window && useBgImage) {
             ImGui::SetNextWindowSizeConstraints(ImVec2(620, 560), ImVec2(2000, 2000));
-            ImGui::Begin("Crop Background", &show_crop_window, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
+            ImGui::Begin("Crop Media", &show_crop_window, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
             ApplyMagneticSnap(window_width, window_height);
 
             if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) show_crop_window = false;
@@ -1082,7 +1235,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ApplyLockedCropRatioImmediate(crop_aspect_idx, comp_aspect);
             }
 
-            ImGui::Combo("Background Fit Mode", &u_bg_fit_mode,
+            ImGui::Combo("Media Fit Mode", &u_bg_fit_mode,
                 "Fill / Cover (Crop to fill screen)\0"
                 "Keep Ratio / Contain (Show full cropped image with bars)\0"
                 "Stretch (Distort to fill screen)\0\0");
@@ -1279,7 +1432,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                         u_inspector_tab = ti;
                     }
                 }
-                };
+            };
 
             if (availTabW >= totalSingleW) {
                 drawTabRow(0, 6);
@@ -1299,6 +1452,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             DrawInspectorFormLayersBar();
             EnsureActiveFormLayerValid();
             DrawInspectorMaskAndTrackMatteSections();
+            DrawInspectorEffectControlsSection();
             if (g_FormLayers[active_form_layer_idx].layerType == LAYER_FORM) {
                 DrawInspectorBaseFormSection();
                 DrawInspectorParticleSection();
@@ -1309,12 +1463,12 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ImGui::Spacing();
                 ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
                     Tr("* Base Form · Particle · Layer Maps 섹션은 Form 레이어 선택 시 표시됩니다.",
-                        "* Base Form, Particle, and Layer Maps sections appear when a Form Layer is selected."));
+                       "* Base Form, Particle, and Layer Maps sections appear when a Form Layer is selected."));
                 ImGui::Spacing();
             }
 
             auto secXform = BeginInspectorDepthSection(Tr("씬 트랜스폼 & 투영 (Scene Transform & Projection)###TransformSpaceHeader",
-                "Scene Transform & Projection###TransformSpaceHeader"));
+                                                          "Scene Transform & Projection###TransformSpaceHeader"));
             if (secXform.open) {
                 SliderFloatAuto("Persp <-> Ortho", &u_ortho_blend, 0.0f, 1.0f, 0.0f, "%.2f", "Blend between 3D Perspective (0.0) and Orthographic flat projection (1.0).");
                 ShowHelpMarker("Right-click any slider or knob to Create Automation Clip or Link Modulator!");
@@ -1331,7 +1485,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         else if (u_inspector_tab == 1) {
             // [Tab 1] Fields & Physics (Fractal Field, Disperse & Twist, Kaleidospace, Spherical Fields, Fluid & Wind)
             auto secFrac = BeginInspectorDepthSection(Tr("프랙탈 필드 & 지터 (Fractal Field & Noise)###FractalFieldHeader",
-                "Fractal Field (Dynamics & Noise)###FractalFieldHeader"));
+                                                         "Fractal Field (Dynamics & Noise)###FractalFieldHeader"));
             if (secFrac.open) {
                 const char* fractal_types[] = {
                     "0: Dual-Octave 4D Evolution (Smooth Ribbon Wave)",
@@ -1370,13 +1524,13 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     Tr("정적 프랙탈 변위 강도 (무음 시에도 기본 적용).", "Base static fractal displacement intensity."));
                 SliderFloatAuto("React: Fractal", &u_react_frac, 0.0f, 200.0f, 100.0f, "%.1f",
                     Tr("오디오 신호 강도에 비례해 추가되는 프랙탈 변위 감도 (감지 모드: Audio & Mod 탭에서 Peak/RMS 전환).",
-                        "Audio-reactive fractal displacement sensitivity (Peak/RMS Detection Mode is configured in Audio & Mod)."));
+                       "Audio-reactive fractal displacement sensitivity (Peak/RMS Detection Mode is configured in Audio & Mod)."));
                 SliderFloatAuto("Fractal Affect Size", &u_fractal_affect_size, 0.0f, 2.0f, 0.0f, "%.2f",
                     Tr("프랙탈 노이즈 값으로 파티클 크기를 공간적으로 변조합니다 (0.0 ~ 2.0).",
-                        "Modulates particle size spatially by the fractal noise field (0.0 to 2.0)."));
+                       "Modulates particle size spatially by the fractal noise field (0.0 to 2.0)."));
                 SliderFloatAuto("Fractal Affect Opacity", &u_fractal_affect_opacity, 0.0f, 1.0f, 0.0f, "%.2f",
                     Tr("프랙탈 노이즈 값으로 파티클 투명도를 공간적으로 변조합니다 (0.0 ~ 1.0).",
-                        "Modulates particle opacity spatially by the fractal noise field (0.0 to 1.0)."));
+                       "Modulates particle opacity spatially by the fractal noise field (0.0 to 1.0)."));
 
                 ImGui::Separator();
                 ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("격자 지터 (Grid Generation & Audio Jitter)", "Grid Generation & Audio-Reactive Jitter"));
@@ -1397,7 +1551,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         else if (u_inspector_tab == 2) {
             // [Tab 2] Post FX & Glow (Optical Glow 5-Mode Engine, Post Color/Gamma, Timeline Media Compositing)
             auto secGlow = BeginInspectorDepthSection(Tr("광학 글로우 엔진 (Optical Glow · Modes 1~5)###OpticalGlowHeader",
-                "Optical Glow Engine (Modes 1~5)###OpticalGlowHeader"));
+                                                         "Optical Glow Engine (Modes 1~5)###OpticalGlowHeader"));
             if (secGlow.open) {
                 const char* glow_modes[] = {
                     "1: Additive (Pure Linear Glow)",
@@ -1440,29 +1594,29 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             DrawInspectorMotionBlurSection();
 
             auto secTone = BeginInspectorDepthSection(Tr("후처리 색상 & 대비 (Post Gamma & Canvas)###PostToneHeader",
-                "Post Color, Gamma & Canvas###PostToneHeader"));
+                                                         "Post Color, Gamma & Canvas###PostToneHeader"));
             if (secTone.open) {
-                SliderFloatAuto("Visualizer Gamma", &u_gamma, 0.1f, 3.0f, 1.0f, "%.2f",
-                    Tr("비주얼라이저 전체 감마/대비 곡선 (오디오 모듈레이터 드래그 연결 가능).",
-                        "Master visualizer gamma/contrast curve (drag Audio Modulator pill to link)."));
+                SliderFloatAuto("Master Gamma", &u_gamma, 0.1f, 3.0f, 1.0f, "%.2f",
+                    Tr("마스터 합성 출력 감마/대비 곡선 (오디오 모듈레이터 드래그 연결 가능).",
+                       "Master composition gamma/contrast curve (drag Audio Modulator pill to link)."));
                 ImGui::Separator();
                 if (ImGui::ColorEdit4("Canvas Bg Color", u_bg_color, ImGuiColorEditFlags_DisplayHSV | ImGuiColorEditFlags_AlphaBar)) {}
                 if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
                 ImGui::SameLine();
                 if (DrawStudioButton("Pick##Bg", false, ImVec2(48, 22), BTN_ACTION,
                     Tr("글로벌 화면 스포이드: 바탕화면·브라우저·외부 창 어디서나 배경 색상을 추출합니다.",
-                        "Global Screen Eyedropper: Pick background color from anywhere on screen."))) {
+                       "Global Screen Eyedropper: Pick background color from anywhere on screen."))) {
                     StartGlobalEyedropper(u_bg_color);
                 }
                 SliderFloatAuto("Bg Gamma", &u_bg_gamma, 0.1f, 3.0f, 1.0f, "%.2f");
                 ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
                     Tr("* 배경 Alpha=0 설정 시 투명 MOV/WebM 출력에 알파 채널이 보존됩니다.",
-                        "* Set Canvas Bg Alpha = 0 for transparent Alpha MOV / WebM export."));
+                       "* Set Canvas Bg Alpha = 0 for transparent Alpha MOV / WebM export."));
                 EndInspectorDepthSection(secTone);
             }
 
             auto secMedia = BeginInspectorDepthSection(Tr("타임라인 미디어 합성 (Timeline Media Compositing)###MediaCompHeader",
-                "Timeline Media Compositing###MediaCompHeader"));
+                                                          "Timeline Media Compositing###MediaCompHeader"));
             if (secMedia.open) {
                 if (useBgImage) {
                     ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s %dx%d (%s)",
@@ -1481,7 +1635,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 else {
                     ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
                         Tr("타임라인에 이미지/비디오 클립을 배치하면 여기에서 합성·크롭을 제어합니다.",
-                            "Place an Image or Video clip on the Timeline to control blending and cropping here."));
+                           "Place an Image or Video clip on the Timeline to control blending and cropping here."));
                     if (DrawStudioButton(Tr("+ 타임라인에 미디어 추가...##AddMediaPostTab", "+ Import Media to Timeline...##AddMediaPostTab"), false, ImVec2(220, 26), BTN_ACTION,
                         Tr("이미지·비디오·오디오 파일을 타임라인 클립으로 가져옵니다.", "Import an Image, Video, or Audio file as a Timeline Media Clip."), !isDialogOpen)) {
                         g_TargetTrackForNewMedia = -1;
@@ -1500,7 +1654,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         else if (u_inspector_tab == 4) {
             // [Tab 4] Audio & Mod (DSP Signal Chain & Detection Mode, Modulation Matrix, 1D FFT Spectrum)
             auto secDsp = BeginInspectorDepthSection(Tr("오디오 DSP 시그널 체인 & 감지 모드 (DSP Chain & Detection)###AudioDspChainHeader",
-                "Audio DSP Chain & Detection Mode###AudioDspChainHeader"));
+                                                        "Audio DSP Chain & Detection Mode###AudioDspChainHeader"));
             if (secDsp.open) {
                 int activeVstCount = 0;
                 for (int s = 0; s < MAX_VST_SLOTS; ++s) {
@@ -1522,7 +1676,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     ImU32 chevCol = T.textSecondary;
                     draw->AddLine(ImVec2(cx - 2.2f, cy - 3.5f), ImVec2(cx + 1.8f, cy), chevCol, 1.3f);
                     draw->AddLine(ImVec2(cx + 1.8f, cy), ImVec2(cx - 2.2f, cy + 3.5f), chevCol, 1.3f);
-                    };
+                };
 
                 float cy = stripPos.y + stripH * 0.5f;
                 float btnY = stripPos.y + (stripH - 24.0f) * 0.5f;
@@ -1554,23 +1708,23 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
                 ImGui::SetCursorScreenPos(ImVec2(curX, btnY));
                 if (DrawSignalChainModuleButton("##ChainLimiter", "3. Limiter", show_limiter_window, limActive, ImVec2(96.0f, 24.0f),
-                    Tr("3단계: 비주얼라이저용 Dynamics Limiter & Compressor (클릭하여 창 열기/닫기)", "Stage 3: Dynamics Limiter & Compressor feeding the Visualizer (Click to open/close window)."))) {
+                    Tr("3단계: 오디오 리액티브용 Dynamics Limiter & Compressor (클릭하여 창 열기/닫기)", "Stage 3: Dynamics Limiter & Compressor feeding Audio Modulator (Click to open/close window)."))) {
                     show_limiter_window = !show_limiter_window;
                 }
                 curX += 96.0f;
                 drawChevron(curX + 5.0f, cy);
                 curX += 12.0f;
 
-                bool vizLit = (current_bass.load(std::memory_order_relaxed) > 0.01f);
-                ImVec2 vizSz = ImGui::CalcTextSize("VIZ");
-                draw->AddText(ImVec2(curX, cy - vizSz.y * 0.5f),
-                    vizLit ? T.accent : T.textSecondary, "VIZ");
+                bool modLit = (current_bass.load(std::memory_order_relaxed) > 0.01f);
+                ImVec2 modSz = ImGui::CalcTextSize("MOD");
+                draw->AddText(ImVec2(curX, cy - modSz.y * 0.5f),
+                    modLit ? T.accent : T.textSecondary, "MOD");
 
                 ImGui::SetCursorScreenPos(ImVec2(stripPos.x, stripPos.y + stripH + 6.0f));
 
                 ImGui::Checkbox("Monitor DSP Chain Audio", &u_monitor_dsp_audio);
-                SetHoverHint(Tr("기본(해제): 스피커는 원본(Dry) 출력, Core Filter는 비주얼라이저에만 적용. 체크 시: DSP 체인(VST3 + Core Filter) 오디오를 스피커로 청취.",
-                    "Default (OFF): Original Dry audio on speakers (Core Filter feeds Visualizer only). Checked (ON): Audition DSP Chain (VST3 + Core Filter)."));
+                SetHoverHint(Tr("기본(해제): 스피커는 원본(Dry) 출력, Core Filter는 오디오 모듈레이터에만 적용. 체크 시: DSP 체인(VST3 + Core Filter) 오디오를 스피커로 청취.",
+                    "Default (OFF): Original Dry audio on speakers (Core Filter feeds Audio Modulator only). Checked (ON): Audition DSP Chain (VST3 + Core Filter)."));
                 ImGui::SameLine(0, 8.0f);
                 if (u_monitor_dsp_audio) {
                     DrawGlassStatusBadge(Tr("DSP ON · 체인 청취", "DSP ON · Chain Audio"), T.accent, T.tintAccentBg, ((T.accent & 0x00FFFFFF) | 0x90000000));
@@ -1586,27 +1740,27 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     SaveAppSettings();
                     RecordUndoHistoryIfChanged();
                 }
-                SetHoverHint(Tr("체크 시 Core Filter가 비주얼라이저 전용일 때도 활성화된 VST3 슬롯 결과를 스테레오 L/R로 청취합니다.",
-                    "When checked, enabled VST3 Rack slots are audible in stereo L/R on speaker output even while Core Filter remains visualizer-only."));
+                SetHoverHint(Tr("체크 시 Core Filter가 오디오 모듈레이터 전용일 때도 활성화된 VST3 슬롯 결과를 스테레오 L/R로 청취합니다.",
+                    "When checked, enabled VST3 Rack slots are audible in stereo L/R on speaker output even while Core Filter feeds Audio Modulator only."));
 
                 ImGui::Spacing();
                 SliderFloatAuto("Audio Sense", &u_audio_sense, 0.1f, 5.0f, 2.0f, "%.2f",
                     Tr("전체 오디오 반응성 마스터 감도 배율 (Modulation & 1D FFT & Fractal/Sphere 공통 입력).",
-                        "Master audio reactivity gain multiplier feeding Modulation, 1D FFT, and Audio React engines."));
+                       "Master audio reactivity gain multiplier feeding Modulation, 1D FFT, and Audio React engines."));
 
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", Tr("오디오 감지 모드:", "Detection Mode:"));
                 ImGui::SameLine(0, 8.0f);
                 if (DrawStudioButton("Peak##AudioDetPeak", u_audio_detect_mode == 0, ImVec2(64.0f, 23.0f), BTN_TOOL,
                     Tr("Peak 모드: 오디오 순간 최대 진폭(트랜지언트/어택) 기준으로 Displace·Radius 등이 강하고 빠르게 반응합니다.",
-                        "Peak Mode: Audio React (Displace, Radius, Jitter) tracks instantaneous peak transients with punchy attack."))) {
+                       "Peak Mode: Audio React (Displace, Radius, Jitter) tracks instantaneous peak transients with punchy attack."))) {
                     u_audio_detect_mode = 0;
                     RecordUndoHistoryIfChanged();
                 }
                 ImGui::SameLine(0, 4.0f);
                 if (DrawStudioButton("RMS##AudioDetRms", u_audio_detect_mode == 1, ImVec2(64.0f, 23.0f), BTN_TOOL,
                     Tr("RMS 모드: 오디오 실효 평균 에너지(Root-Mean-Square) 기준으로 부드럽고 안정적으로 반응합니다.",
-                        "RMS Mode: Audio React (Displace, Radius, Jitter) tracks smooth root-mean-square average energy."))) {
+                       "RMS Mode: Audio React (Displace, Radius, Jitter) tracks smooth root-mean-square average energy."))) {
                     u_audio_detect_mode = 1;
                     RecordUndoHistoryIfChanged();
                 }
@@ -1619,97 +1773,26 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             }
 
             auto secMod = BeginInspectorDepthSection(Tr("모듈레이션 매트릭스 (Audio Modulation Matrix)###ModMatTabSec",
-                "Modulation Matrix (Audio Routing)###ModMatTabSec"));
+                                                        "Modulation Matrix (Audio Routing)###ModMatTabSec"));
             if (secMod.open) {
                 DrawModulationMatrixContents();
                 EndInspectorDepthSection(secMod);
             }
 
             DrawInspectorAudioSpectrumSection();
+            DrawInspectorExpressionsSection();
         }
         else {
             // [Tab 5] Export & Perf (해상도/FPS/코덱/렌더 내보내기 + 프리뷰 품질·성능 스로틀링/HUD)
             auto secExport = BeginInspectorDepthSection(Tr("비디오 렌더링 & 내보내기 (Video Export · Native / FFmpeg)###ExportTabSec",
-                "Video Render & Export (Native / FFmpeg)###ExportTabSec"));
+                                                           "Video Render & Export (Native / FFmpeg)###ExportTabSec"));
             if (secExport.open) {
-                static int tabResPresetIdx = 1;
-                const int w_opts[] = { 1280, 1920, 2560, 3840 };
-                const char* w_names[] = { "HD", "FHD", "QHD", "4K UHD" };
-                for (int k = 0; k < 4; ++k) { if (target_render_w == w_opts[k]) tabResPresetIdx = k; }
-
-                const char* backend_names[] = { "Windows Native (Built-in, MP4)", "FFmpeg (MP4, Alpha MOV, Alpha WebM)" };
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::Combo(Tr("인코더 백엔드##TabRendBack", "Encoder Backend##TabRendBack"), &u_render_backend_idx, backend_names, 2)) {
-                    if (u_render_backend_idx == 0) u_render_format_idx = 0;
-                    SaveAppSettings();
-                }
-                if (u_render_backend_idx == 0) {
-                    u_render_format_idx = 0;
-                    const char* nativeFmt[] = { "Standard MP4 (H.264 + AAC, BT.709)" };
-                    int fixedIdx = 0;
-                    ImGui::SetNextItemWidth(-1.0f);
-                    ImGui::Combo(Tr("출력 포맷##TabRendFmtNat", "Export Format##TabRendFmtNat"), &fixedIdx, nativeFmt, 1);
-                }
-                else {
-                    const char* ffmpegFmt[] = { "Standard MP4 (H.264, BT.709)", "Transparent MOV (Alpha RLE)", "Transparent WebM (VP9 Alpha)" };
-                    ImGui::SetNextItemWidth(-1.0f);
-                    ImGui::Combo(Tr("출력 포맷##TabRendFmtFf", "Export Format##TabRendFmtFf"), &u_render_format_idx, ffmpegFmt, 3);
-                    if (u_render_format_idx == 0) {
-                        const char* chroma_names[] = { "BT.709 TV · YUV 4:2:0 (yuv420p)", "BT.709 TV · YUV 4:4:4 (yuv444p)" };
-                        ImGui::SetNextItemWidth(-1.0f);
-                        if (ImGui::Combo(Tr("MP4 크로마##TabRendChr", "MP4 Chroma##TabRendChr"), &u_render_chroma_idx, chroma_names, 2)) {
-                            SaveAppSettings();
-                        }
-                    }
-                }
-
-                const char* render_aspect_names[] = { "Match Composition", "16:9", "4:3", "1:1", "Custom (Pixels)" };
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::Combo(Tr("렌더링 비율##TabRendAsp", "Render Aspect##TabRendAsp"), &u_render_aspect_idx, render_aspect_names, 5);
-
-                if (u_render_aspect_idx == 4) {
-                    ImGui::SetNextItemWidth(110.0f);
-                    if (ImGui::InputInt("W##TabRendCW", &u_render_custom_w, 16, 128)) u_render_custom_w = std::clamp(u_render_custom_w, MIN_CUSTOM_RES, MAX_CUSTOM_RES);
-                    ImGui::SameLine(0, 10.0f);
-                    ImGui::SetNextItemWidth(110.0f);
-                    if (ImGui::InputInt("H##TabRendCH", &u_render_custom_h, 16, 128)) u_render_custom_h = std::clamp(u_render_custom_h, MIN_CUSTOM_RES, MAX_CUSTOM_RES);
-                }
-                else if (!(u_render_aspect_idx == 0 && u_aspect_ratio_idx == 4)) {
-                    int cw = 0, ch = 0;
-                    ComputeRenderResolution(w_opts[tabResPresetIdx], cw, ch);
-                    char prevBuf[96];
-                    snprintf(prevBuf, sizeof(prevBuf), "%s (%d x %d)", w_names[tabResPresetIdx], cw, ch);
-                    ImGui::SetNextItemWidth(-1.0f);
-                    if (ImGui::BeginCombo(Tr("해상도 프리셋##TabRendRes", "Resolution##TabRendRes"), prevBuf)) {
-                        for (int n = 0; n < 4; ++n) {
-                            int ow = 0, oh = 0; ComputeRenderResolution(w_opts[n], ow, oh);
-                            char lb[96]; snprintf(lb, sizeof(lb), "%s (%d x %d)", w_names[n], ow, oh);
-                            if (ImGui::Selectable(lb, tabResPresetIdx == n)) { tabResPresetIdx = n; target_render_w = w_opts[n]; }
-                        }
-                        ImGui::EndCombo();
-                    }
-                }
-
-                int outW = 0, outH = 0;
-                ComputeRenderResolution(target_render_w, outW, outH);
-                ImGui::TextColored(ColU32ToVec4(T.accent), "%s: %d x %d px",
-                    Tr("최종 출력 해상도", "Final Output Resolution"), outW, outH);
-
-                ImGui::SliderInt("Frame Rate (FPS)##TabRendFps", &target_render_fps, 24, 120);
-                DrawGlossySliderGrabInt("Frame Rate (FPS)##TabRendFps", target_render_fps, 24, 120, "%d");
-                HandleAltClickResetInt(&target_render_fps, 60, false);
-
-                ImGui::Spacing();
-                if (DrawStudioButton(Tr("비디오 렌더링 시작...##TabStartRenderBtn", "Start Video Render...##TabStartRenderBtn"), false, ImVec2(190.0f, 28.0f), BTN_TRANSPORT,
-                    Tr("현재 출력 설정으로 최종 영상 렌더링을 시작합니다 (오디오 클립 로드 필요).",
-                        "Start final video export with these settings (requires loaded audio)."), !loadedAudioPath.empty())) {
-                    show_render_confirm = true;
-                }
+                DrawRenderExportSettingsContents(false);
                 EndInspectorDepthSection(secExport);
             }
 
             auto secPerf = BeginInspectorDepthSection(Tr("프리뷰 품질 & CPU/GPU 성능 설정 (Preview & Performance)###PerfTabSec",
-                "Preview Quality, Throttling & HUD###PerfTabSec"));
+                                                         "Preview Quality, Throttling & HUD###PerfTabSec"));
             if (secPerf.open) {
                 DrawPerformanceSettingsContents(false);
                 EndInspectorDepthSection(secPerf);
@@ -1721,6 +1804,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
         // WINDOW 0: Modulation Matrix (Floating)
         DrawModulationMatrixWindow(window_width, window_height);
+        DrawExpressionEditorWindow(window_width, window_height);
 
         // WINDOW 1: Core Filter
         if (show_filter_window) {
@@ -1864,7 +1948,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::TextColored(ColU32ToVec4(T.accent), "Real-time Audio Stream: [Input] -> [VST3 Slots 1..4] -> [Core Filter] -> [Dynamics Limiter]");
             DrawGlassStatusBadge(
                 u_monitor_vst_audio ? Tr("VST3 청취: ON (Inspector -> Audio & Mod)", "VST3 Monitor: ON (Inspector -> Audio & Mod)")
-                : Tr("VST3 청취: OFF (Inspector -> Audio & Mod)", "VST3 Monitor: OFF (Inspector -> Audio & Mod)"),
+                                    : Tr("VST3 청취: OFF (Inspector -> Audio & Mod)", "VST3 Monitor: OFF (Inspector -> Audio & Mod)"),
                 u_monitor_vst_audio ? T.semPlay : T.textSecondary,
                 u_monitor_vst_audio ? T.tintPlayBg : T.controlBg, T.border);
             ImGui::SameLine(0, 10.0f);
@@ -1880,12 +1964,12 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 }
                 s += "ch)";
                 return s;
-                };
+            };
 
             auto formatPeakDb = [](float peak, char* buf, size_t bufSz) {
                 if (peak <= 1e-6f) snprintf(buf, bufSz, "-inf dB");
                 else snprintf(buf, bufSz, "%+.1f dB", 20.0f * std::log10(peak));
-                };
+            };
 
             for (int s = 0; s < MAX_VST_SLOTS; ++s) {
                 ImGui::PushID(5000 + s);
@@ -2178,8 +2262,14 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     float local_bass_render = current_bass.load(std::memory_order_relaxed);
     float mod_gamma = std::clamp(u_gamma + local_bass_render * (u_react_gamma / 100.0f) * 1.5f, 0.1f, 4.0f);
 
-    // 비파괴(Non-destructive) 실시간 모듈레이션 적용 (렌더 종료 시 원본 baseValue 자동 복원)
-    BeginNonDestructiveModulationFrame();
+    // 비파괴(Non-destructive) 실시간 모듈레이션 + 수식 표현식(Expressions) 적용 (렌더 종료 시 원본 baseValue 자동 복원)
+    static double s_ExprFallbackSec = 0.0;
+    if (currentMode != MODE_RENDER && !HasRenderableTimelineContent() && !isMediaPlaying.load(std::memory_order_relaxed)) {
+        s_ExprFallbackSec += std::clamp((double)io.DeltaTime, 0.0, 0.1);
+    }
+    float exprEvalTimeSec = (currentMode == MODE_RENDER || HasRenderableTimelineContent() || isMediaPlaying.load(std::memory_order_relaxed))
+        ? cur_playhead_sec : (float)s_ExprFallbackSec;
+    BeginNonDestructiveModulationFrame(exprEvalTimeSec);
     mod_gamma = std::clamp(u_gamma + local_bass_render * (u_react_gamma / 100.0f) * 1.5f, 0.1f, 4.0f);
 
     // 활성 Form Layer & Composition 최신화 (UI/오토메이션/모듈레이션 편집 즉시 반영)
@@ -2216,11 +2306,11 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     }
 
     static double s_RealtimeQuadSpinSec = 0.0;
-    const bool hasAudioLoaded = !fullAudioPCM.empty();
-    if (currentMode != MODE_RENDER && (currentMode == MODE_REALTIME || !hasAudioLoaded)) {
+    const bool hasTimelinePlaybackContent = HasRenderableTimelineContent() || isMediaPlaying.load(std::memory_order_relaxed);
+    if (currentMode != MODE_RENDER && (currentMode == MODE_REALTIME || !hasTimelinePlaybackContent)) {
         s_RealtimeQuadSpinSec += std::clamp((double)io.DeltaTime, 0.0, 0.1);
     }
-    float quadAnimTimeSec = (currentMode == MODE_RENDER || hasAudioLoaded) ? cur_playhead_sec : (float)s_RealtimeQuadSpinSec;
+    float quadAnimTimeSec = (currentMode == MODE_RENDER || hasTimelinePlaybackContent) ? cur_playhead_sec : (float)s_RealtimeQuadSpinSec;
 
     // 공유 3D 조명(최대 4슬롯) & Shadow Map 주 광원 인덱스 탐색
     bool anyLightActive = false;
@@ -2269,48 +2359,80 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             if (u_glow_mode == 4) glBlendFuncSeparatei(1, GL_ONE, GL_ONE, GL_ONE, GL_ONE);
             else glBlendFuncSeparatei(1, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
-        };
+    };
 
     // ------------------------------------------------------------------------------------
-    // 10단계: 재귀적 Pre-Comp + Parent-Child 3D World Matrix + Mask + Track Matte 씬 렌더러
+    // 10~12단계: 재귀적 Pre-Comp + Parent-Child 3D World Matrix + Mask + Track Matte + Per-Layer FX + Multi-View
     // ------------------------------------------------------------------------------------
-    std::function<bool(int, GLuint, int, int, int, bool*)> renderCompStack;
-    renderCompStack = [&](int compIdx, GLuint destFbo, int destW, int destH, int depth, bool renderedFlags[MAX_COMPOSITIONS]) -> bool {
+    std::function<bool(int, GLuint, int, int, int, bool*, const CameraRenderOverride*)> renderCompStack;
+    renderCompStack = [&](int compIdx, GLuint destFbo, int destW, int destH, int depth, bool renderedFlags[MAX_COMPOSITIONS], const CameraRenderOverride* camOverride) -> bool {
         if (compIdx < 0 || compIdx >= (int)g_Compositions.size() || depth > 4) return false;
         renderedFlags[compIdx] = true;
+        const bool isAuxCamPass = (camOverride != nullptr && camOverride->enabled);
+        const bool skipComputeUpdate = isAuxCamPass;
 
         const std::vector<FormLayer>& compLayers = (compIdx == g_ActiveCompIdx) ? g_FormLayers : g_Compositions[compIdx].layers;
         int numLayers = std::min((int)compLayers.size(), MAX_FORM_LAYERS);
 
-        // 0) Pre-Pass: 이 컴프가 참조하는 하위 Pre-Comp(LAYER_PRECOMP & LMAP_PRECOMP)를 오프스크린 FBO로 먼저 렌더링
-        if (depth < 4) {
+        // 0) Pre-Pass: 이 컴프가 참조하는 하위 Pre-Comp(LAYER_PRECOMP, LMAP_PRECOMP, FX_DISPLACEMENT_MAP)를 오프스크린 FBO로 먼저 렌더링
+        if (depth < 4 && !isAuxCamPass) {
             int myCompId = g_Compositions[compIdx].compId;
+            auto renderPrecompDep = [&](int refId) {
+                if (refId <= 0 || WouldCreateCompCycle(myCompId, refId)) return;
+                int childIdx = FindCompositionIndexById(refId);
+                if (childIdx >= 0 && childIdx != compIdx && !renderedFlags[childIdx]) {
+                    EnsureCompositionFBO(g_Compositions[childIdx], destW, destH);
+                    renderCompStack(childIdx, g_Compositions[childIdx].fbo, destW, destH, depth + 1, renderedFlags, nullptr);
+                }
+            };
             for (int li = 0; li < numLayers; ++li) {
                 const FormLayer& L = compLayers[li];
-                int refIds[2] = {
-                    (L.layerType == LAYER_PRECOMP && L.precompSourceCompId > 0) ? L.precompSourceCompId : -1,
-                    (L.layerType == LAYER_FORM && L.lmapSourceMode == LMAP_PRECOMP && L.lmapPrecompId > 0) ? L.lmapPrecompId : -1
-                };
-                for (int k = 0; k < 2; ++k) {
-                    if (refIds[k] <= 0 || WouldCreateCompCycle(myCompId, refIds[k])) continue;
-                    int childIdx = FindCompositionIndexById(refIds[k]);
-                    if (childIdx >= 0 && childIdx != compIdx && !renderedFlags[childIdx]) {
-                        EnsureCompositionFBO(g_Compositions[childIdx], destW, destH);
-                        renderCompStack(childIdx, g_Compositions[childIdx].fbo, destW, destH, depth + 1, renderedFlags);
+                if (L.layerType == LAYER_PRECOMP && L.precompSourceCompId > 0) {
+                    renderPrecompDep(L.precompSourceCompId);
+                }
+                if (L.layerType == LAYER_FORM && L.lmapSourceMode == LMAP_PRECOMP && L.lmapPrecompId > 0) {
+                    renderPrecompDep(L.lmapPrecompId);
+                }
+                for (const auto& fx : L.effects) {
+                    if (fx.enabled && fx.type == FX_DISPLACEMENT_MAP && fx.dmapSourceMode == 1 && fx.dmapPrecompId > 0) {
+                        renderPrecompDep(fx.dmapPrecompId);
                     }
                 }
             }
         }
 
-        // 1) 이 컴프의 3D 카메라 행렬 & 모든 레이어의 계층 3D World Matrix (parentWorld * local) 계산
+        // 1) 이 컴프의 3D 카메라 행렬(또는 멀티뷰 보조 카메라 오버라이드) & 모든 레이어의 계층 3D World Matrix 계산
         Vec3f camEyeVec, camTgtVec, camBaseUpVec;
-        ComputeEffectiveCameraVectorsForList(compLayers, camEyeVec, camTgtVec, camBaseUpVec);
         Vec3f camRightVec, camUpVec, camFwdVec;
-        Mat4f camViewMat = MakeCameraViewMatrixFromVectors(camEyeVec, camTgtVec, camBaseUpVec, u_cam_roll, camRightVec, camUpVec, camFwdVec);
-        float camDistVal = std::max(10.0f, Vec3Length(camEyeVec - camTgtVec));
-        Mat4f camProjMat = MakePerspectiveMatrix(safeCamFov, current_aspect, safeCamNear, safeCamFar);
-        float orthoHalfH = camDistVal * camTanHalfFov;
-        Mat4f camOrthoMat = MakeOrthoMatrix(orthoHalfH * current_aspect, orthoHalfH, safeCamNear, safeCamFar);
+        Mat4f camViewMat, camProjMat, camOrthoMat;
+        float camDistVal = 600.0f;
+        float effOrthoBlend = u_ortho_blend;
+        float effTanHalfFov = camTanHalfFov;
+        float effCamNear = safeCamNear;
+        bool  effDofEnabled = u_cam_dof_enabled;
+
+        if (isAuxCamPass) {
+            camEyeVec = camOverride->eyePos;
+            camRightVec = camOverride->camRight;
+            camUpVec = camOverride->camUp;
+            camFwdVec = camOverride->camFwd;
+            camViewMat = camOverride->viewMat;
+            camProjMat = camOverride->projMat;
+            camOrthoMat = camOverride->orthoMat;
+            camDistVal = camOverride->camDist;
+            effOrthoBlend = camOverride->isOrtho ? 1.0f : 0.0f;
+            effTanHalfFov = camOverride->tanHalfFov;
+            effCamNear = camOverride->camNear;
+            effDofEnabled = false; // 보조 3D 탐색 뷰에서는 선명한 공간 배치를 위해 DOF 비활성화
+        }
+        else {
+            ComputeEffectiveCameraVectorsForList(compLayers, camEyeVec, camTgtVec, camBaseUpVec);
+            camViewMat = MakeCameraViewMatrixFromVectors(camEyeVec, camTgtVec, camBaseUpVec, u_cam_roll, camRightVec, camUpVec, camFwdVec);
+            camDistVal = std::max(10.0f, Vec3Length(camEyeVec - camTgtVec));
+            camProjMat = MakePerspectiveMatrix(safeCamFov, current_aspect, safeCamNear, safeCamFar);
+            float orthoHalfH = camDistVal * camTanHalfFov;
+            camOrthoMat = MakeOrthoMatrix(orthoHalfH * current_aspect, orthoHalfH, safeCamNear, safeCamFar);
+        }
 
         Mat4f layerModelMats[MAX_FORM_LAYERS];
         float layerEffScales[MAX_FORM_LAYERS];
@@ -2548,8 +2670,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniformMatrix4fv(g_CompLoc.u_layer_world_matrix, 1, GL_FALSE, layerModelMats[li].m);
             }
 
-            glDispatchCompute((layerActiveCount + 255) / 256, 1, 1);
-            lCache.velocityInitialized = true;
+            if (!skipComputeUpdate) {
+                glDispatchCompute((layerActiveCount + 255) / 256, 1, 1);
+                lCache.velocityInitialized = true;
+            }
 
             float lModH = std::fmod(L.ptHue + local_bass_render * (L.reactHue / 100.0f) * 180.0f, 360.0f);
             if (lModH < 0.0f) lModH += 360.0f;
@@ -2595,7 +2719,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             Vec3f lEye = { pLight.posX, pLight.posY, pLight.posZ };
             Vec3f lTgt = (pLight.type == LIGHT_SPOT)
                 ? Vec3f{ pLight.targetX, pLight.targetY, pLight.targetZ }
-            : Vec3f{ u_pos_x, u_pos_y, 0.0f };
+                : Vec3f{ u_pos_x, u_pos_y, 0.0f };
             float distToTgt = Vec3Length(lEye - lTgt);
             if (distToTgt < 5.0f) { lTgt = { lEye.x, lEye.y, lEye.z - 500.0f }; distToTgt = 500.0f; }
             float lFov = (pLight.type == LIGHT_SPOT) ? std::clamp(pLight.spotConeAngle + 16.0f, 35.0f, 125.0f) : 95.0f;
@@ -2670,7 +2794,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniformMatrix4fv(g_SolidLoc.u_view, 1, GL_FALSE, camViewMat.m);
                 glUniformMatrix4fv(g_SolidLoc.u_proj, 1, GL_FALSE, camProjMat.m);
                 glUniformMatrix4fv(g_SolidLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform1f(g_SolidLoc.u_ortho_blend, u_ortho_blend);
+                glUniform1f(g_SolidLoc.u_ortho_blend, effOrthoBlend);
                 glUniform2f(g_SolidLoc.u_solid_size, L.solidWidth, L.solidHeight);
                 glUniform4fv(g_SolidLoc.u_solid_color, 1, L.solidColor);
                 glUniform4fv(g_SolidLoc.u_solid_color2, 1, L.solidColor2);
@@ -2733,7 +2857,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_QuadLoc.u_frame_dt_sec, frameDtSec);
                 glUniform1f(g_QuadLoc.u_particle_size_random, L.particleSizeRandom);
                 glUniform1f(g_QuadLoc.u_particle_opacity_random, L.particleOpacityRandom);
-                glUniform1f(g_QuadLoc.u_ortho_blend, u_ortho_blend);
+                glUniform1f(g_QuadLoc.u_ortho_blend, effOrthoBlend);
                 glUniform1f(g_QuadLoc.u_pt_size, L.ptSize);
                 glUniform4f(g_QuadLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
                 glUniform1f(g_QuadLoc.u_lmap_color_mix, pl.effColorMix);
@@ -2759,10 +2883,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform3f(g_QuadLoc.u_cam_right, camRightVec.x, camRightVec.y, camRightVec.z);
                 glUniform3f(g_QuadLoc.u_cam_up, camUpVec.x, camUpVec.y, camUpVec.z);
                 glUniform3f(g_QuadLoc.u_cam_forward, camFwdVec.x, camFwdVec.y, camFwdVec.z);
-                glUniform1f(g_QuadLoc.u_cam_tan_half_fov, camTanHalfFov);
+                glUniform1f(g_QuadLoc.u_cam_tan_half_fov, effTanHalfFov);
                 glUniform1f(g_QuadLoc.u_cam_dist, camDistVal);
-                glUniform1f(g_QuadLoc.u_cam_near, safeCamNear);
-                glUniform1i(g_QuadLoc.u_cam_dof_enabled, u_cam_dof_enabled ? 1 : 0);
+                glUniform1f(g_QuadLoc.u_cam_near, effCamNear);
+                glUniform1i(g_QuadLoc.u_cam_dof_enabled, effDofEnabled ? 1 : 0);
                 glUniform1f(g_QuadLoc.u_cam_focus_dist, u_cam_focus_dist);
                 glUniform1f(g_QuadLoc.u_cam_aperture, u_cam_aperture);
                 glUniform1f(g_QuadLoc.u_cam_dof_blur_scale, u_cam_dof_blur_scale);
@@ -2809,7 +2933,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_MbLoc.u_particle_rotation, L.particleRotation);
                 glUniform1f(g_MbLoc.u_particle_rot_random, L.particleRotRandom);
                 glUniform1f(g_MbLoc.u_layer_glow_weight, L.glowWeight);
-                glUniform1f(g_MbLoc.u_ortho_blend, u_ortho_blend);
+                glUniform1f(g_MbLoc.u_ortho_blend, effOrthoBlend);
                 glUniform1f(g_MbLoc.u_pt_size, L.ptSize);
                 glUniform1f(g_MbLoc.u_core_ratio, L.coreRatio);
                 glUniform4f(g_MbLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
@@ -2834,10 +2958,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniformMatrix4fv(g_MbLoc.u_view, 1, GL_FALSE, camViewMat.m);
                 glUniformMatrix4fv(g_MbLoc.u_proj, 1, GL_FALSE, camProjMat.m);
                 glUniformMatrix4fv(g_MbLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform1f(g_MbLoc.u_cam_tan_half_fov, camTanHalfFov);
+                glUniform1f(g_MbLoc.u_cam_tan_half_fov, effTanHalfFov);
                 glUniform1f(g_MbLoc.u_cam_dist, camDistVal);
-                glUniform1f(g_MbLoc.u_cam_near, safeCamNear);
-                glUniform1i(g_MbLoc.u_cam_dof_enabled, u_cam_dof_enabled ? 1 : 0);
+                glUniform1f(g_MbLoc.u_cam_near, effCamNear);
+                glUniform1i(g_MbLoc.u_cam_dof_enabled, effDofEnabled ? 1 : 0);
                 glUniform1f(g_MbLoc.u_cam_focus_dist, u_cam_focus_dist);
                 glUniform1f(g_MbLoc.u_cam_aperture, u_cam_aperture);
                 glUniform1f(g_MbLoc.u_cam_dof_blur_scale, u_cam_dof_blur_scale);
@@ -2884,7 +3008,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_PartLoc.u_particle_rotation, L.particleRotation);
                 glUniform1f(g_PartLoc.u_particle_rot_random, L.particleRotRandom);
                 glUniform1f(g_PartLoc.u_layer_glow_weight, L.glowWeight);
-                glUniform1f(g_PartLoc.u_ortho_blend, u_ortho_blend);
+                glUniform1f(g_PartLoc.u_ortho_blend, effOrthoBlend);
                 glUniform1f(g_PartLoc.u_pt_size, L.ptSize);
                 glUniform1f(g_PartLoc.u_core_ratio, L.coreRatio);
                 glUniform4f(g_PartLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
@@ -2908,10 +3032,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniformMatrix4fv(g_PartLoc.u_view, 1, GL_FALSE, camViewMat.m);
                 glUniformMatrix4fv(g_PartLoc.u_proj, 1, GL_FALSE, camProjMat.m);
                 glUniformMatrix4fv(g_PartLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform1f(g_PartLoc.u_cam_tan_half_fov, camTanHalfFov);
+                glUniform1f(g_PartLoc.u_cam_tan_half_fov, effTanHalfFov);
                 glUniform1f(g_PartLoc.u_cam_dist, camDistVal);
-                glUniform1f(g_PartLoc.u_cam_near, safeCamNear);
-                glUniform1i(g_PartLoc.u_cam_dof_enabled, u_cam_dof_enabled ? 1 : 0);
+                glUniform1f(g_PartLoc.u_cam_near, effCamNear);
+                glUniform1i(g_PartLoc.u_cam_dof_enabled, effDofEnabled ? 1 : 0);
                 glUniform1f(g_PartLoc.u_cam_focus_dist, u_cam_focus_dist);
                 glUniform1f(g_PartLoc.u_cam_aperture, u_cam_aperture);
                 glUniform1f(g_PartLoc.u_cam_dof_blur_scale, u_cam_dof_blur_scale);
@@ -2946,11 +3070,13 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glDrawArrays(GL_POINTS, 0, pl.activeCount);
             }
             return true;
-            };
+        };
 
-        // 5) Phase 3: 대상 FBO(destFbo) 초기화 및 스택 순서대로 레이어 합성 (Mask/Track Matte 비활성 시 제로 오버헤드 직행)
+        // 5) Phase 3: 대상 FBO(destFbo) 초기화 및 스택 순서대로 레이어 합성
+        //    (Mask / Track Matte / Per-Layer Effect 모두 비활성 시 제로 오버헤드 직행)
         glBindFramebuffer(GL_FRAMEBUFFER, destFbo);
         GLenum dstAtt[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+        GLenum singleAtt[1] = { GL_COLOR_ATTACHMENT0 };
         glDrawBuffers(2, dstAtt);
         glViewport(0, 0, destW, destH);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2960,14 +3086,201 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         glActiveTexture(GL_TEXTURE5);
         glBindTexture(GL_TEXTURE_2D, shadowMapReadyNow ? shadowMapDepthTex : dummyWhiteTex);
 
+        auto hasEnabledEffectsFn = [](const FormLayer& L) -> bool {
+            for (const auto& fx : L.effects) {
+                if (fx.enabled) return true;
+            }
+            return false;
+        };
+
+        auto runLayerEffectStack = [&](const FormLayer& L, int& ioReadIdx) {
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+            glViewport(0, 0, destW, destH);
+            glBindVertexArray(quadVAO);
+
+            for (const auto& fx : L.effects) {
+                if (!fx.enabled) continue;
+                int writeIdx = 1 - ioReadIdx;
+
+                if (fx.type == FX_COLOR_CORRECTION) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glUseProgram(fxColorCorrectionProgram);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxCcLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][1]); glUniform1i(g_FxCcLoc.u_src_bright, 1);
+                    glUniform1f(g_FxCcLoc.u_cc_exposure, fx.ccExposure);
+                    glUniform1f(g_FxCcLoc.u_cc_brightness, fx.ccBrightness);
+                    glUniform1f(g_FxCcLoc.u_cc_contrast, fx.ccContrast);
+                    glUniform1f(g_FxCcLoc.u_cc_saturation, fx.ccSaturation);
+                    glUniform1f(g_FxCcLoc.u_cc_hue, fx.ccHueShift);
+                    glUniform1f(g_FxCcLoc.u_cc_temp, fx.ccTemperature);
+                    glUniform1f(g_FxCcLoc.u_cc_tint, fx.ccTint);
+                    glUniform1f(g_FxCcLoc.u_cc_black, fx.ccBlackPoint);
+                    glUniform1f(g_FxCcLoc.u_cc_white, fx.ccWhitePoint);
+                    glUniform1f(g_FxCcLoc.u_cc_gamma, fx.ccGamma);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                    ioReadIdx = writeIdx;
+                }
+                else if (fx.type == FX_GAUSSIAN_BLUR) {
+                    float radScaled = fx.blurRadius * (isRendering ? 1.0f : activePreviewScale);
+                    glUseProgram(fxGaussianBlurProgram);
+                    glUniform2f(g_FxGaussLoc.u_resolution, (float)destW, (float)destH);
+                    glUniform1f(g_FxGaussLoc.u_radius, radScaled);
+                    glUniform1i(g_FxGaussLoc.u_edge_repeat, (fx.blurEdgeMode != 0) ? 1 : 0);
+                    glUniform1i(g_FxGaussLoc.u_single_tex_mode, 0);
+
+                    // Pass 1: Horizontal (ioReadIdx -> writeIdx)
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxGaussLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][1]); glUniform1i(g_FxGaussLoc.u_src_bright, 1);
+                    glUniform1i(g_FxGaussLoc.u_horizontal, 1);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+                    // Pass 2: Vertical (writeIdx -> ioReadIdx)
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[ioReadIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[writeIdx][0]); glUniform1i(g_FxGaussLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[writeIdx][1]); glUniform1i(g_FxGaussLoc.u_src_bright, 1);
+                    glUniform1i(g_FxGaussLoc.u_horizontal, 0);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                }
+                else if (fx.type == FX_DIR_RADIAL_BLUR) {
+                    float amtScaled = fx.dirBlurAmount * (isRendering ? 1.0f : activePreviewScale);
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glUseProgram(fxDirRadialBlurProgram);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxDirBlurLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][1]); glUniform1i(g_FxDirBlurLoc.u_src_bright, 1);
+                    glUniform2f(g_FxDirBlurLoc.u_resolution, (float)destW, (float)destH);
+                    glUniform1i(g_FxDirBlurLoc.u_mode, fx.dirBlurMode);
+                    glUniform1f(g_FxDirBlurLoc.u_amount, amtScaled);
+                    glUniform1f(g_FxDirBlurLoc.u_angle_rad, fx.dirBlurAngle * (PI_F / 180.0f));
+                    glUniform2f(g_FxDirBlurLoc.u_center, fx.dirBlurCenterX, fx.dirBlurCenterY);
+                    glUniform1i(g_FxDirBlurLoc.u_samples, std::clamp(fx.dirBlurSamples, 4, 32));
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                    ioReadIdx = writeIdx;
+                }
+                else if (fx.type == FX_GLOW) {
+                    float glowRadScaled = fx.glowRadius * (isRendering ? 1.0f : activePreviewScale);
+                    // Pass 1: Threshold Extract -> fxGlowTempFBO[0]
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxGlowTempFBO[0]);
+                    glDrawBuffers(1, singleAtt);
+                    glUseProgram(fxGlowExtractProgram);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxGlowExtLoc.u_src_scene, 0);
+                    glUniform1f(g_FxGlowExtLoc.u_threshold, fx.glowThreshold);
+                    glUniform3f(g_FxGlowExtLoc.u_tint, fx.glowTint[0], fx.glowTint[1], fx.glowTint[2]);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+                    // Pass 2 & 3: Separable Gaussian Blur on fxGlowTempFBO[0 <-> 1]
+                    glUseProgram(fxGaussianBlurProgram);
+                    glUniform2f(g_FxGaussLoc.u_resolution, (float)destW, (float)destH);
+                    glUniform1f(g_FxGaussLoc.u_radius, glowRadScaled);
+                    glUniform1i(g_FxGaussLoc.u_edge_repeat, 0);
+                    glUniform1i(g_FxGaussLoc.u_single_tex_mode, 1);
+
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxGlowTempFBO[1]);
+                    glDrawBuffers(1, singleAtt);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxGlowTempTex[0]); glUniform1i(g_FxGaussLoc.u_src_scene, 0);
+                    glUniform1i(g_FxGaussLoc.u_horizontal, 1);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxGlowTempFBO[0]);
+                    glDrawBuffers(1, singleAtt);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxGlowTempTex[1]); glUniform1i(g_FxGaussLoc.u_src_scene, 0);
+                    glUniform1i(g_FxGaussLoc.u_horizontal, 0);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+                    // Pass 4: Glow Composite -> fxPingFBO[writeIdx]
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glUseProgram(fxGlowCompositeProgram);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxGlowCompLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][1]); glUniform1i(g_FxGlowCompLoc.u_src_bright, 1);
+                    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, fxGlowTempTex[0]); glUniform1i(g_FxGlowCompLoc.u_glow_tex, 2);
+                    glUniform1f(g_FxGlowCompLoc.u_intensity, fx.glowIntensity);
+                    glUniform1i(g_FxGlowCompLoc.u_blend_mode, fx.glowBlendMode);
+                    glUniform3f(g_FxGlowCompLoc.u_tint, fx.glowTint[0], fx.glowTint[1], fx.glowTint[2]);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                    ioReadIdx = writeIdx;
+                }
+                else if (fx.type == FX_CHROMATIC_ABERRATION) {
+                    float caAmtScaled = fx.chromaAmount * (isRendering ? 1.0f : activePreviewScale);
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glUseProgram(fxChromaticAberrationProgram);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxChromaLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][1]); glUniform1i(g_FxChromaLoc.u_src_bright, 1);
+                    glUniform2f(g_FxChromaLoc.u_resolution, (float)destW, (float)destH);
+                    glUniform1f(g_FxChromaLoc.u_amount, caAmtScaled);
+                    glUniform1i(g_FxChromaLoc.u_mode, fx.chromaMode);
+                    glUniform1f(g_FxChromaLoc.u_angle_rad, fx.chromaAngle * (PI_F / 180.0f));
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                    ioReadIdx = writeIdx;
+                }
+                else if (fx.type == FX_TURBULENT_DISPLACE) {
+                    float turbAmtScaled = fx.turbAmount * (isRendering ? 1.0f : activePreviewScale);
+                    float turbSzScaled  = std::max(4.0f, fx.turbSize * (isRendering ? 1.0f : activePreviewScale));
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glUseProgram(fxTurbulentDisplaceProgram);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxTurbLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][1]); glUniform1i(g_FxTurbLoc.u_src_bright, 1);
+                    glUniform2f(g_FxTurbLoc.u_resolution, (float)destW, (float)destH);
+                    glUniform1f(g_FxTurbLoc.u_amount, turbAmtScaled);
+                    glUniform1f(g_FxTurbLoc.u_size, turbSzScaled);
+                    glUniform1f(g_FxTurbLoc.u_evolution, fx.turbEvolution);
+                    glUniform1f(g_FxTurbLoc.u_glitch_amount, fx.glitchAmount);
+                    glUniform1f(g_FxTurbLoc.u_scanlines, fx.glitchScanlines);
+                    glUniform1f(g_FxTurbLoc.u_time_sec, quadAnimTimeSec);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                    ioReadIdx = writeIdx;
+                }
+                else if (fx.type == FX_DISPLACEMENT_MAP) {
+                    GLuint dispTex = dummyWhiteTex;
+                    bool hasDispTex = false;
+                    if (fx.dmapSourceMode == 1 && fx.dmapPrecompId > 0) {
+                        int pcIdx = FindCompositionIndexById(fx.dmapPrecompId);
+                        if (pcIdx >= 0 && pcIdx != compIdx && g_Compositions[pcIdx].colorTex[0] != 0) {
+                            dispTex = g_Compositions[pcIdx].colorTex[0];
+                            hasDispTex = true;
+                        }
+                    }
+                    else if (showBgAtCurrentTime && bgTexture != 0) {
+                        dispTex = bgTexture;
+                        hasDispTex = true;
+                    }
+                    float maxHScaled = fx.dmapMaxH * (isRendering ? 1.0f : activePreviewScale);
+                    float maxVScaled = fx.dmapMaxV * (isRendering ? 1.0f : activePreviewScale);
+                    glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
+                    glDrawBuffers(2, dstAtt);
+                    glUseProgram(fxDisplacementMapProgram);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][0]); glUniform1i(g_FxDmapLoc.u_src_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, fxPingColorTex[ioReadIdx][1]); glUniform1i(g_FxDmapLoc.u_src_bright, 1);
+                    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, dispTex); glUniform1i(g_FxDmapLoc.u_disp_map, 2);
+                    glUniform1i(g_FxDmapLoc.u_has_disp_map, hasDispTex ? 1 : 0);
+                    glUniform2f(g_FxDmapLoc.u_resolution, (float)destW, (float)destH);
+                    glUniform1i(g_FxDmapLoc.u_channel_mode, fx.dmapChannelMode);
+                    glUniform1f(g_FxDmapLoc.u_max_h, maxHScaled);
+                    glUniform1f(g_FxDmapLoc.u_max_v, maxVScaled);
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                    ioReadIdx = writeIdx;
+                }
+            }
+        };
+
         bool anyDrawn = false;
+        int curCompIdForTl = g_Compositions[compIdx].compId;
         for (int li = 0; li < numLayers; ++li) {
             const FormLayer& L = compLayers[li];
             if (!L.visible || L.layerType == LAYER_NULL || isHiddenMatteSource[li]) continue;
+            if (!IsSceneLayerActiveAtTime(curCompIdForTl, L, cur_playhead_sec)) continue;
 
             int matteSrcIdx = resolvedMatteSrcIdx[li];
             bool hasTrackMatte = (L.trackMatteMode != MATTE_NONE && matteSrcIdx >= 0);
             bool needsMaskOrMatte = L.maskEnabled || hasTrackMatte;
+            bool hasFx = hasEnabledEffectsFn(L);
 
             if (L.layerType == LAYER_ADJUSTMENT) {
                 float op = std::clamp(L.layerOpacity / 100.0f, 0.0f, 1.0f);
@@ -2982,6 +3295,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glBlitFramebuffer(0, 0, destW, destH, 0, 0, destW, destH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
                 GLuint adjTargetFbo = destFbo;
+                if (hasFx) {
+                    EnsureEffectPingPongFBOs(destW, destH);
+                    adjTargetFbo = fxPingFBO[0];
+                }
                 if (needsMaskOrMatte) {
                     EnsureLayerTempFBOs(destW, destH);
                     if (hasTrackMatte) {
@@ -2995,7 +3312,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                         glBindTexture(GL_TEXTURE_2D, shadowMapReadyNow ? shadowMapDepthTex : dummyWhiteTex);
                         drawSingleVisualLayer(matteSrcIdx, false);
                     }
-                    adjTargetFbo = layerTempFBO;
+                    if (!hasFx) adjTargetFbo = layerTempFBO;
                 }
 
                 glBindFramebuffer(GL_FRAMEBUFFER, adjTargetFbo);
@@ -3017,13 +3334,26 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glBindVertexArray(quadVAO);
                 glDrawArrays(GL_TRIANGLES, 0, 6);
 
-                if (needsMaskOrMatte) {
+                int fxReadIdx = 0;
+                if (hasFx) {
+                    runLayerEffectStack(L, fxReadIdx);
+                }
+
+                if (needsMaskOrMatte || hasFx) {
+                    GLuint srcScTex = hasFx ? fxPingColorTex[fxReadIdx][0] : layerTempColorTex[0];
+                    GLuint srcBrTex = hasFx ? fxPingColorTex[fxReadIdx][1] : layerTempColorTex[1];
+
                     glBindFramebuffer(GL_FRAMEBUFFER, destFbo);
                     glDrawBuffers(2, dstAtt);
                     glViewport(0, 0, destW, destH);
                     glDisable(GL_DEPTH_TEST);
-                    glEnable(GL_BLEND);
-                    applyLayerBlendMode(LAYER_BLEND_ALPHA);
+                    if (needsMaskOrMatte) {
+                        glEnable(GL_BLEND);
+                        applyLayerBlendMode(LAYER_BLEND_ALPHA);
+                    }
+                    else {
+                        glDisable(GL_BLEND);
+                    }
 
                     float maskPtsGpu[MAX_MASK_GPU_VERTS * 2];
                     int maskPtCnt = 0;
@@ -3032,8 +3362,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     }
 
                     glUseProgram(maskMatteCompositeProgram);
-                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, layerTempColorTex[0]); glUniform1i(g_MaskMatteLoc.u_layer_scene, 0);
-                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, layerTempColorTex[1]); glUniform1i(g_MaskMatteLoc.u_layer_bright, 1);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, srcScTex); glUniform1i(g_MaskMatteLoc.u_layer_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, srcBrTex); glUniform1i(g_MaskMatteLoc.u_layer_bright, 1);
                     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, hasTrackMatte ? matteTempColorTex[0] : dummyWhiteTex); glUniform1i(g_MaskMatteLoc.u_matte_tex, 2);
                     glUniform2f(g_MaskMatteLoc.u_resolution, (float)destW, (float)destH);
                     glUniform1i(g_MaskMatteLoc.u_mask_enabled, L.maskEnabled ? 1 : 0);
@@ -3058,12 +3388,13 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 continue;
             }
 
-            if (!needsMaskOrMatte) {
-                // 고속 직행 경로: Mask/Track Matte 미사용 시 오프스크린 버퍼 없이 destFbo에 직접 렌더
+            if (!needsMaskOrMatte && !hasFx) {
+                // 고속 직행 경로: Mask/Track Matte/Per-Layer FX 미사용 시 오프스크린 버퍼 없이 destFbo에 직접 렌더
                 if (drawSingleVisualLayer(li, false)) anyDrawn = true;
             }
             else {
-                EnsureLayerTempFBOs(destW, destH);
+                if (needsMaskOrMatte) EnsureLayerTempFBOs(destW, destH);
+                if (hasFx) EnsureEffectPingPongFBOs(destW, destH);
 
                 // (1) Track Matte 소스가 있으면 matteTempFBO에 매트 소스 레이어 렌더링
                 if (hasTrackMatte) {
@@ -3078,8 +3409,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     drawSingleVisualLayer(matteSrcIdx, false);
                 }
 
-                // (2) 대상 레이어를 layerTempFBO에 독립 렌더링
-                glBindFramebuffer(GL_FRAMEBUFFER, layerTempFBO);
+                // (2) 대상 레이어를 오프스크린 버퍼(fxPingFBO[0] 또는 layerTempFBO)에 독립 렌더링
+                GLuint offTargetFbo = hasFx ? fxPingFBO[0] : layerTempFBO;
+                glBindFramebuffer(GL_FRAMEBUFFER, offTargetFbo);
                 glDrawBuffers(2, dstAtt);
                 glViewport(0, 0, destW, destH);
                 glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3089,11 +3421,20 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glBindTexture(GL_TEXTURE_2D, shadowMapReadyNow ? shadowMapDepthTex : dummyWhiteTex);
                 bool drewLayer = drawSingleVisualLayer(li, false);
 
+                // (2.5) 11단계: 활성 Per-Layer Effect Stack Ping-Pong GPU 순차 실행
+                int fxReadIdx = 0;
+                if (drewLayer && hasFx) {
+                    runLayerEffectStack(L, fxReadIdx);
+                }
+
                 // (3) Mask SDF + Track Matte를 적용해 destFbo로 대상 레이어 블렌드 모드로 최종 합성
                 glBindFramebuffer(GL_FRAMEBUFFER, destFbo);
                 glDrawBuffers(2, dstAtt);
                 glViewport(0, 0, destW, destH);
                 if (drewLayer) {
+                    GLuint srcScTex = hasFx ? fxPingColorTex[fxReadIdx][0] : layerTempColorTex[0];
+                    GLuint srcBrTex = hasFx ? fxPingColorTex[fxReadIdx][1] : layerTempColorTex[1];
+
                     glDisable(GL_DEPTH_TEST);
                     glEnable(GL_BLEND);
                     applyLayerBlendMode(L.blendMode);
@@ -3105,8 +3446,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     }
 
                     glUseProgram(maskMatteCompositeProgram);
-                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, layerTempColorTex[0]); glUniform1i(g_MaskMatteLoc.u_layer_scene, 0);
-                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, layerTempColorTex[1]); glUniform1i(g_MaskMatteLoc.u_layer_bright, 1);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, srcScTex); glUniform1i(g_MaskMatteLoc.u_layer_scene, 0);
+                    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, srcBrTex); glUniform1i(g_MaskMatteLoc.u_layer_bright, 1);
                     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, hasTrackMatte ? matteTempColorTex[0] : dummyWhiteTex); glUniform1i(g_MaskMatteLoc.u_matte_tex, 2);
                     glUniform2f(g_MaskMatteLoc.u_resolution, (float)destW, (float)destH);
                     glUniform1i(g_MaskMatteLoc.u_mask_enabled, L.maskEnabled ? 1 : 0);
@@ -3133,11 +3474,11 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
         glDepthMask(GL_TRUE); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND);
         return anyDrawn;
-        };
+    };
 
     bool renderedCompFlags[MAX_COMPOSITIONS] = { false };
     int rootCompIdx = isRendering ? 0 : g_ActiveCompIdx;
-    bool anyLayerDrawn = renderCompStack(rootCompIdx, hdrFBO, target_w, target_h, 0, renderedCompFlags);
+    bool anyLayerDrawn = renderCompStack(rootCompIdx, hdrFBO, target_w, target_h, 0, renderedCompFlags, nullptr);
 
     float totalBlurScale = isRendering ? 1.0f : (activePreviewScale * activeGlowScale);
     int effectiveGlowRad = (u_glow_rad > 0) ? std::max(1, (int)std::round((float)u_glow_rad * totalBlurScale)) : 0;
@@ -3199,8 +3540,53 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
     glBindVertexArray(quadVAO); glDrawArrays(GL_TRIANGLES, 0, 6);
 
-    // GPU 렌더 패스 완료 즉시 비파괴 모듈레이션 원본 값 복원 (UI/저장/Undo 오염 방지)
+    // 12단계-B2: 멀티 카메라 분할 뷰포트 보조 뷰 렌더링 (Export 시 또는 기본 1-View Active Camera 시 완전 스킵 -> 비용 0)
+    if (!isRendering) {
+        int activePaneCount = (u_viewport_layout == VIEW_LAYOUT_4) ? 4 : ((u_viewport_layout == VIEW_LAYOUT_2) ? 2 : 1);
+        for (int pi = 0; pi < activePaneCount; ++pi) {
+            ViewportPaneState& pane = g_ViewportPanes[pi];
+            if (pane.camType == VCAM_ACTIVE) continue;
+
+            int auxW = std::max(160, (u_viewport_layout == VIEW_LAYOUT_1) ? target_w : (target_w / 2));
+            int auxH = std::max(90,  (u_viewport_layout == VIEW_LAYOUT_1) ? target_h : (target_h / 2));
+            EnsureViewportPaneFBO(pane, auxW, auxH);
+            CameraRenderOverride auxOv = ComputeAuxiliaryCameraOverride(pane, (float)auxW / (float)auxH);
+            pane.lastViewMat = auxOv.viewMat;
+            pane.lastProjMat = auxOv.isOrtho ? auxOv.orthoMat : auxOv.projMat;
+            pane.hasLastMats = true;
+
+            bool auxCompFlags[MAX_COMPOSITIONS] = { false };
+            renderCompStack(rootCompIdx, pane.hdrFbo, auxW, auxH, 0, auxCompFlags, &auxOv);
+
+            glBindFramebuffer(GL_FRAMEBUFFER, pane.outFbo);
+            glViewport(0, 0, auxW, auxH);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(compositeProgram);
+            glUniform1i(g_PostLoc.u_glow_mode, u_glow_mode);
+            glUniform1f(g_PostLoc.u_glow_int, u_glow_int * 0.75f);
+            glUniform1f(g_PostLoc.u_gamma, mod_gamma);
+            glUniform1f(g_PostLoc.u_bg_gamma, u_bg_gamma);
+            glUniform1i(g_PostLoc.u_use_bg, 0); // 보조 3D 뷰는 깔끔한 공간 배경으로 렌더링
+            glUniform4f(g_PostLoc.u_bg_color, u_bg_color[0], u_bg_color[1], u_bg_color[2], 1.0f);
+            glUniform1f(g_PostLoc.u_shadow_opacity, u_shadow_opacity);
+            glUniform1f(g_PostLoc.u_white_hot_mix, u_white_hot_mix);
+            glUniform1f(g_PostLoc.u_chroma_shift, u_chroma_shift);
+            glUniform1f(g_PostLoc.u_comp_aspect, (float)auxW / (float)auxH);
+            glUniform1i(g_PostLoc.u_is_rendering_alpha, 0);
+
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, pane.hdrColorTex[0]); glUniform1i(g_PostLoc.scene, 0);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, pane.hdrColorTex[1]); glUniform1i(g_PostLoc.bloomBlur, 1);
+            glBindVertexArray(quadVAO);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+    }
+
+    // GPU 렌더 패스 완료 즉시 비파괴 모듈레이션 & 표현식 원본 값 복원 (UI/저장/Undo 오염 방지)
     EndNonDestructiveModulationFrame();
+    EnsureActiveFormLayerValid();
+    SyncGlobalsToFormLayer(g_FormLayers[active_form_layer_idx]);
+    SyncActiveCompFromGlobals();
 
     if (isRendering && target_w == render_w_fixed && target_h == render_h_fixed) {
         glBindFramebuffer(GL_FRAMEBUFFER, exportFBO);
@@ -3246,7 +3632,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     g_TargetTrackForNewMedia = -1;
                     RequestOpenFileAsync(13, "Media Files\0*.mp3;*.wav;*.flac;*.m4a;*.ogg;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
                 }
-                if (ImGui::MenuItem(Tr("오디오 클립 해제", "Unload Audio Media"), NULL, false, !loadedAudioPath.empty())) UnloadMediaFile();
+                if (ImGui::MenuItem(Tr("오디오 클립 해제", "Unload Audio Media"), NULL, false, HasAnyAudioClipOnTimeline() || !loadedAudioPath.empty())) UnloadMediaFile();
                 if (ImGui::MenuItem(Tr("비주얼 미디어 클립 해제", "Clear Visual Media"), NULL, false, useBgImage)) UnloadBackgroundImage();
                 ImGui::EndMenu();
             }
@@ -3254,11 +3640,20 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 if (ImGui::MenuItem("Undo", "Ctrl+Z", false, g_UndoStack.size() > 1)) PerformUndo();
                 if (ImGui::MenuItem("Redo", "Ctrl+Y", false, !g_RedoStack.empty())) PerformRedo();
                 ImGui::Separator();
-                if (ImGui::MenuItem(Tr("선택 클립 복제", "Duplicate Selected Clip"), "Ctrl+D", false, g_SelectedTimelineClipId >= 0)) {
-                    DuplicateTimelineClipById(g_SelectedTimelineClipId);
+                bool hasSelClips = (!g_SelectedTimelineClipIds.empty() || g_SelectedTimelineClipId >= 0);
+                if (ImGui::MenuItem(Tr("선택 클립 복제", "Duplicate Selected Clip(s)"), "Ctrl+D", false, hasSelClips)) {
+                    DuplicateSelectedTimelineClips();
                 }
-                if (ImGui::MenuItem(Tr("선택 클립 삭제", "Delete Selected Clip"), "Del", false, g_SelectedTimelineClipId >= 0)) {
-                    DeleteTimelineClipById(g_SelectedTimelineClipId);
+                if (ImGui::MenuItem(Tr("재생 헤드에서 분할 (Split)", "Split Selected at Playhead"), "Ctrl+Shift+D", false, hasSelClips)) {
+                    float curSplitSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
+                    SplitSelectedClipsAtTime(curSplitSec);
+                }
+                if (ImGui::MenuItem(Tr("선택 클립 삭제", "Delete Selected Clip(s)"), "Del", false, hasSelClips)) {
+                    DeleteSelectedTimelineClips();
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem(Tr("수식 표현식 편집기 (Expression Editor · fx)...", "Expression Editor (fx)..."), NULL, show_expression_editor)) {
+                    show_expression_editor = !show_expression_editor;
                 }
                 ImGui::EndMenu();
             }
@@ -3277,8 +3672,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Composition")) {
-                if (ImGui::MenuItem(Tr("렌더 설정 (Render Settings)...", "Render Settings..."), NULL, false, !loadedAudioPath.empty())) show_render_settings = true;
-                if (ImGui::MenuItem(Tr("비디오 렌더링 시작 (Start Render)...", "Start Render..."), NULL, false, !loadedAudioPath.empty())) show_render_confirm = true;
+                bool canRenderTl = HasRenderableTimelineContent();
+                if (ImGui::MenuItem(Tr("렌더 설정 (Render Settings)...", "Render Settings..."), NULL, false, canRenderTl)) show_render_settings = true;
+                if (ImGui::MenuItem(Tr("비디오 렌더링 시작 (Start Render)...", "Start Render..."), NULL, false, canRenderTl)) show_render_confirm = true;
                 ImGui::Separator();
                 if (ImGui::MenuItem(Tr("활성 미디어 크롭 편집...", "Crop Active Media..."), NULL, show_crop_window, useBgImage)) {
                     show_crop_window = !show_crop_window;
@@ -3354,11 +3750,12 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ImGui::EndMenu();
             }
 
-            // Part 3: 상단 메뉴바 Undo / Redo 버튼 정밀 수직 중앙 정렬 (barTopY + (barHeight - btnHeight) * 0.5f)
+            // Part 1-5: 상단 메뉴바 Undo/Redo 버튼 & [HINT] 텍스트 픽셀 단위 완벽 수직 중앙 정렬 (ImDrawList 직접 렌더링)
+            ImVec2 barPos = ImGui::GetWindowPos();
+            float barWidth = ImGui::GetWindowWidth();
             float barHeight = ImGui::GetWindowHeight();
-            float barTopY = 0.0f;
             float btnHeight = 20.0f;
-            float centeredBtnY = std::floor(barTopY + (barHeight - btnHeight) * 0.5f);
+            float centeredBtnY = std::floor((barHeight - btnHeight) * 0.5f);
 
             ImGui::SameLine(0, 14.0f);
             ImGui::SetCursorPosY(centeredBtnY);
@@ -3371,21 +3768,26 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 PerformRedo();
             }
 
-            float statusStartX = std::max(ImGui::GetCursorPosX() + 18.0f, 560.0f);
-            float textCenterY = std::floor(barTopY + (barHeight - ImGui::GetFontSize()) * 0.5f);
-            if (g_SaveStatusTimer > 0.0f) {
-                g_SaveStatusTimer -= io.DeltaTime;
-                ImGui::SameLine(statusStartX);
-                ImGui::SetCursorPosY(textCenterY);
-                ImGui::TextColored(ColU32ToVec4(T.semPlay), "[%s]", g_SaveStatusText.c_str());
-            }
-            else {
-                ImGui::SameLine(statusStartX);
-                ImGui::SetCursorPosY(textCenterY);
-                ImGui::TextColored(ColU32ToVec4(T.accent), "[HINT]");
-                ImGui::SameLine(0, 6.0f);
-                ImGui::SetCursorPosY(textCenterY);
-                ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", g_HoverHintText.c_str());
+            ImDrawList* barDl = ImGui::GetWindowDrawList();
+            float statusLocalX = std::max(ImGui::GetCursorPosX() + 18.0f, 560.0f);
+            float statusScreenX = barPos.x + statusLocalX;
+            float statusMaxX = barPos.x + barWidth - 8.0f;
+            if (statusScreenX < statusMaxX) {
+                float textH = ImGui::CalcTextSize("Ag").y;
+                float textScreenY = std::floor(barPos.y + (barHeight - textH) * 0.5f);
+                barDl->PushClipRect(ImVec2(statusScreenX, barPos.y), ImVec2(statusMaxX, barPos.y + barHeight), true);
+                if (g_SaveStatusTimer > 0.0f) {
+                    g_SaveStatusTimer -= io.DeltaTime;
+                    std::string statusMsg = "[" + g_SaveStatusText + "]";
+                    barDl->AddText(ImVec2(statusScreenX, textScreenY), T.semPlay, statusMsg.c_str());
+                }
+                else {
+                    const char* hintTag = "[HINT]";
+                    float tagW = ImGui::CalcTextSize(hintTag).x;
+                    barDl->AddText(ImVec2(statusScreenX, textScreenY), T.accent, hintTag);
+                    barDl->AddText(ImVec2(statusScreenX + tagW + 7.0f, textScreenY), T.textSecondary, g_HoverHintText.c_str());
+                }
+                barDl->PopClipRect();
             }
             ImGui::EndMainMenuBar();
         }

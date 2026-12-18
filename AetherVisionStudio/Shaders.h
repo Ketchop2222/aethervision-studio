@@ -2575,6 +2575,410 @@ void main() {
 }
 )";
 
+// ====================================================================================
+// --- 11단계: 레이어별 모듈형 이펙트 파이프라인 (4대 카테고리 / 8종 GLSL 패스) ---
+// ====================================================================================
+inline const char* fxColorCorrectionFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform sampler2D u_src_bright;
+uniform float u_cc_exposure;
+uniform float u_cc_brightness;
+uniform float u_cc_contrast;
+uniform float u_cc_saturation;
+uniform float u_cc_hue;
+uniform float u_cc_temp;
+uniform float u_cc_tint;
+uniform float u_cc_black;
+uniform float u_cc_white;
+uniform float u_cc_gamma;
+
+vec3 hueShiftRGB(vec3 col, float deg) {
+    float rad = radians(deg);
+    float c = cos(rad);
+    float s = sin(rad);
+    vec3 k = vec3(0.57735027);
+    return col * c + cross(k, col) * s + k * dot(k, col) * (1.0 - c);
+}
+
+vec4 applyColorCorrectionPremul(vec4 src) {
+    float a = src.a;
+    if (a <= 0.00005) return vec4(0.0);
+    vec3 rgb = src.rgb / a;
+
+    // Exposure (EV stops)
+    rgb *= exp2(u_cc_exposure);
+
+    // Temperature & Tint
+    rgb.r *= max(1.0 + u_cc_temp * 0.35 + u_cc_tint * 0.12, 0.05);
+    rgb.g *= max(1.0 - u_cc_tint * 0.25, 0.05);
+    rgb.b *= max(1.0 - u_cc_temp * 0.35 + u_cc_tint * 0.12, 0.05);
+
+    // Brightness & Contrast
+    rgb += vec3(u_cc_brightness);
+    rgb = (rgb - vec3(0.5)) * max(u_cc_contrast, 0.0) + vec3(0.5);
+
+    // Levels (Black Point / White Point / Gamma)
+    float span = max(u_cc_white - u_cc_black, 0.002);
+    rgb = max((rgb - vec3(u_cc_black)) / span, vec3(0.0));
+    float invGamma = 1.0 / max(u_cc_gamma, 0.05);
+    rgb = pow(max(rgb, vec3(0.0)), vec3(invGamma));
+
+    // Hue Shift & Saturation
+    if (abs(u_cc_hue) > 0.001) {
+        rgb = max(hueShiftRGB(rgb, u_cc_hue), vec3(0.0));
+    }
+    float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    rgb = max(mix(vec3(lum), rgb, max(u_cc_saturation, 0.0)), vec3(0.0));
+
+    return vec4(rgb * a, a);
+}
+
+void main() {
+    FragColor = applyColorCorrectionPremul(texture(u_src_scene, TexCoords));
+    BrightColor = applyColorCorrectionPremul(texture(u_src_bright, TexCoords));
+}
+)";
+
+inline const char* fxGaussianBlurFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform sampler2D u_src_bright;
+uniform vec2  u_resolution;
+uniform bool  u_horizontal;
+uniform float u_radius;
+uniform bool  u_edge_repeat;
+uniform bool  u_single_tex_mode;
+
+vec2 mapSampleUV(vec2 uv) {
+    return u_edge_repeat ? fract(uv) : clamp(uv, vec2(0.0), vec2(1.0));
+}
+
+void main() {
+    vec4 scCenter = texture(u_src_scene, TexCoords);
+    vec4 brCenter = u_single_tex_mode ? vec4(0.0) : texture(u_src_bright, TexCoords);
+
+    if (u_radius <= 0.05) {
+        FragColor = scCenter;
+        BrightColor = brCenter;
+        return;
+    }
+
+    vec2 res = max(u_resolution, vec2(1.0));
+    vec2 dir = u_horizontal ? vec2(1.0 / res.x, 0.0) : vec2(0.0, 1.0 / res.y);
+    int taps = clamp(int(ceil(u_radius)), 1, 36);
+    float stepPx = max(1.0, u_radius / float(taps));
+    float sigma = max(u_radius * 0.42, 0.65);
+    float invTwoSigma2 = 0.5 / (sigma * sigma);
+
+    vec4 scSum = scCenter;
+    vec4 brSum = brCenter;
+    float wSum = 1.0;
+
+    for (int i = 1; i <= 36; ++i) {
+        if (i > taps) break;
+        float distPx = float(i) * stepPx;
+        float w = exp(-distPx * distPx * invTwoSigma2);
+        vec2 off = dir * distPx;
+        vec2 uvP = mapSampleUV(TexCoords + off);
+        vec2 uvN = mapSampleUV(TexCoords - off);
+        scSum += (texture(u_src_scene, uvP) + texture(u_src_scene, uvN)) * w;
+        if (!u_single_tex_mode) {
+            brSum += (texture(u_src_bright, uvP) + texture(u_src_bright, uvN)) * w;
+        }
+        wSum += 2.0 * w;
+    }
+
+    FragColor = scSum / wSum;
+    BrightColor = u_single_tex_mode ? vec4(0.0) : (brSum / wSum);
+}
+)";
+
+inline const char* fxDirRadialBlurFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform sampler2D u_src_bright;
+uniform vec2  u_resolution;
+uniform int   u_mode;       // 0: Directional Motion Blur, 1: Radial Zoom Blur
+uniform float u_amount;
+uniform float u_angle_rad;
+uniform vec2  u_center;
+uniform int   u_samples;
+
+void main() {
+    if (u_amount <= 0.05) {
+        FragColor = texture(u_src_scene, TexCoords);
+        BrightColor = texture(u_src_bright, TexCoords);
+        return;
+    }
+
+    vec2 res = max(u_resolution, vec2(1.0));
+    int n = clamp(u_samples, 4, 32);
+    vec2 totalDelta = vec2(0.0);
+    if (u_mode == 0) {
+        totalDelta = vec2(cos(u_angle_rad), sin(u_angle_rad)) * (u_amount / res);
+    } else {
+        vec2 fromCenter = TexCoords - u_center;
+        totalDelta = fromCenter * clamp(u_amount * 0.0045, 0.0, 0.85);
+    }
+
+    vec4 scSum = vec4(0.0);
+    vec4 brSum = vec4(0.0);
+    float wSum = 0.0;
+    float denom = max(float(n - 1), 1.0);
+
+    for (int i = 0; i < 32; ++i) {
+        if (i >= n) break;
+        float t = float(i) / denom;
+        float centeredT = (u_mode == 0) ? (t - 0.5) : (-t);
+        float w = (u_mode == 0) ? (1.0 - abs(centeredT) * 0.45) : (1.0 - t * 0.55);
+        vec2 uv = clamp(TexCoords + totalDelta * centeredT, vec2(0.0), vec2(1.0));
+        scSum += texture(u_src_scene, uv) * w;
+        brSum += texture(u_src_bright, uv) * w;
+        wSum += w;
+    }
+
+    FragColor = scSum / max(wSum, 1e-4);
+    BrightColor = brSum / max(wSum, 1e-4);
+}
+)";
+
+inline const char* fxGlowExtractFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform float u_threshold;
+uniform vec3  u_tint;
+
+void main() {
+    vec4 sc = texture(u_src_scene, TexCoords);
+    if (sc.a <= 0.0001) {
+        FragColor = vec4(0.0);
+        return;
+    }
+    vec3 straight = sc.rgb / sc.a;
+    float lum = max(max(straight.r, straight.g), straight.b) * 0.65
+              + dot(straight, vec3(0.2126, 0.7152, 0.0722)) * 0.35;
+    float softKnee = 0.18;
+    float thresh = max(u_threshold, 0.0);
+    float contrib = smoothstep(max(thresh - softKnee, 0.0), thresh + softKnee + 0.001, lum);
+    float boost = max(lum - thresh * 0.5, 0.0) / max(lum, 0.0001);
+    vec3 extracted = straight * (contrib * max(boost, 0.35)) * u_tint;
+    FragColor = vec4(extracted * sc.a, sc.a * contrib);
+}
+)";
+
+inline const char* fxGlowCompositeFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform sampler2D u_src_bright;
+uniform sampler2D u_glow_tex;
+uniform float u_intensity;
+uniform int   u_blend_mode; // 0: Additive, 1: Screen
+uniform vec3  u_tint;
+
+void main() {
+    vec4 sc = texture(u_src_scene, TexCoords);
+    vec4 br = texture(u_src_bright, TexCoords);
+    vec4 gl = texture(u_glow_tex, TexCoords);
+
+    vec3 glowRgb = max(gl.rgb * max(u_intensity, 0.0) * u_tint, vec3(0.0));
+    float glowVisA = clamp(max(max(glowRgb.r, glowRgb.g), glowRgb.b), 0.0, 1.0);
+
+    vec3 outRgb = sc.rgb;
+    if (u_blend_mode == 1) {
+        vec3 clampedGlow = clamp(glowRgb, vec3(0.0), vec3(1.0));
+        outRgb = sc.rgb + glowRgb - sc.rgb * clampedGlow;
+    } else {
+        outRgb = sc.rgb + glowRgb;
+    }
+    float outA = clamp(sc.a + glowVisA * (1.0 - sc.a), 0.0, 1.0);
+
+    FragColor = vec4(outRgb, outA);
+    BrightColor = vec4(br.rgb + glowRgb * 0.55, clamp(br.a + glowVisA * (1.0 - br.a) * 0.65, 0.0, 1.0));
+}
+)";
+
+inline const char* fxChromaticAberrationFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform sampler2D u_src_bright;
+uniform vec2  u_resolution;
+uniform float u_amount;
+uniform int   u_mode;       // 0: Directional, 1: Radial
+uniform float u_angle_rad;
+
+vec4 sampleSplit(sampler2D tex, vec2 uv, vec2 shift) {
+    vec4 rS = texture(tex, clamp(uv + shift, vec2(0.0), vec2(1.0)));
+    vec4 gS = texture(tex, clamp(uv,         vec2(0.0), vec2(1.0)));
+    vec4 bS = texture(tex, clamp(uv - shift, vec2(0.0), vec2(1.0)));
+    float maxA = max(rS.a, max(gS.a, bS.a));
+    float avgA = (rS.a + gS.a + bS.a) * 0.3333333;
+    float outA = mix(avgA, maxA, 0.65);
+    return vec4(rS.r, gS.g, bS.b, outA);
+}
+
+void main() {
+    if (abs(u_amount) <= 0.02) {
+        FragColor = texture(u_src_scene, TexCoords);
+        BrightColor = texture(u_src_bright, TexCoords);
+        return;
+    }
+    vec2 res = max(u_resolution, vec2(1.0));
+    vec2 shift = vec2(0.0);
+    if (u_mode == 0) {
+        shift = vec2(cos(u_angle_rad), sin(u_angle_rad)) * (u_amount / res);
+    } else {
+        vec2 rel = TexCoords - vec2(0.5);
+        shift = rel * (u_amount * 2.5 / max(min(res.x, res.y), 1.0)) * 2.0;
+    }
+    FragColor = sampleSplit(u_src_scene, TexCoords, shift);
+    BrightColor = sampleSplit(u_src_bright, TexCoords, shift);
+}
+)";
+
+inline const char* fxTurbulentDisplaceFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform sampler2D u_src_bright;
+uniform vec2  u_resolution;
+uniform float u_amount;
+uniform float u_size;
+uniform float u_evolution;
+uniform float u_glitch_amount;
+uniform float u_scanlines;
+uniform float u_time_sec;
+
+float hash21fx(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float noise2Dfx(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21fx(i + vec2(0.0, 0.0));
+    float b = hash21fx(i + vec2(1.0, 0.0));
+    float c = hash21fx(i + vec2(0.0, 1.0));
+    float d = hash21fx(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm2fx(vec2 p) {
+    return noise2Dfx(p) * 0.65 + noise2Dfx(p * 2.07 + vec2(17.3, 9.2)) * 0.35;
+}
+
+void main() {
+    vec2 res = max(u_resolution, vec2(1.0));
+    vec2 uv = TexCoords;
+
+    // 2-Octave Turbulent Displace
+    if (abs(u_amount) > 0.02) {
+        float cellSize = max(u_size, 4.0);
+        vec2 nCoord = (TexCoords * res) / cellSize;
+        vec2 evoOff = vec2(cos(u_evolution), sin(u_evolution)) * 2.2 + vec2(u_evolution * 0.45, -u_evolution * 0.31);
+        float nx = fbm2fx(nCoord + evoOff) * 2.0 - 1.0;
+        float ny = fbm2fx(nCoord + vec2(31.7, 57.1) - evoOff * 0.8) * 2.0 - 1.0;
+        uv += vec2(nx, ny) * (u_amount / res);
+    }
+
+    // Glitch / Scanline Horizontal Block Displacement
+    float glitchSplit = 0.0;
+    if (u_glitch_amount > 0.001) {
+        float bands = max(u_scanlines, 4.0);
+        float bandIdx = floor(uv.y * bands);
+        float timeStep = floor((u_time_sec + u_evolution * 0.5) * 14.0);
+        float bandRnd = hash21fx(vec2(bandIdx, timeStep));
+        float burst = step(1.0 - clamp(u_glitch_amount * 0.65, 0.02, 0.92), bandRnd);
+        float dir = (hash21fx(vec2(bandIdx + 19.0, timeStep + 3.0)) * 2.0 - 1.0);
+        float shiftPx = burst * dir * u_glitch_amount * 68.0;
+        uv.x += shiftPx / res.x;
+        glitchSplit = burst * u_glitch_amount * 10.0 / res.x;
+    }
+
+    vec2 baseUV = clamp(uv, vec2(0.0), vec2(1.0));
+    if (glitchSplit > 0.0001) {
+        vec4 rSc = texture(u_src_scene, clamp(baseUV + vec2(glitchSplit, 0.0), vec2(0.0), vec2(1.0)));
+        vec4 gSc = texture(u_src_scene, baseUV);
+        vec4 bSc = texture(u_src_scene, clamp(baseUV - vec2(glitchSplit, 0.0), vec2(0.0), vec2(1.0)));
+        FragColor = vec4(rSc.r, gSc.g, bSc.b, max(rSc.a, max(gSc.a, bSc.a)));
+
+        vec4 rBr = texture(u_src_bright, clamp(baseUV + vec2(glitchSplit, 0.0), vec2(0.0), vec2(1.0)));
+        vec4 gBr = texture(u_src_bright, baseUV);
+        vec4 bBr = texture(u_src_bright, clamp(baseUV - vec2(glitchSplit, 0.0), vec2(0.0), vec2(1.0)));
+        BrightColor = vec4(rBr.r, gBr.g, bBr.b, max(rBr.a, max(gBr.a, bBr.a)));
+    } else {
+        FragColor = texture(u_src_scene, baseUV);
+        BrightColor = texture(u_src_bright, baseUV);
+    }
+}
+)";
+
+inline const char* fxDisplacementMapFragSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+in vec2 TexCoords;
+
+uniform sampler2D u_src_scene;
+uniform sampler2D u_src_bright;
+uniform sampler2D u_disp_map;
+uniform bool  u_has_disp_map;
+uniform vec2  u_resolution;
+uniform int   u_channel_mode; // 0: Luminance, 1: R / G Channels
+uniform float u_max_h;
+uniform float u_max_v;
+
+void main() {
+    if (!u_has_disp_map || (abs(u_max_h) <= 0.01 && abs(u_max_v) <= 0.01)) {
+        FragColor = texture(u_src_scene, TexCoords);
+        BrightColor = texture(u_src_bright, TexCoords);
+        return;
+    }
+
+    vec2 res = max(u_resolution, vec2(1.0));
+    vec4 m = texture(u_disp_map, TexCoords);
+    vec2 dispNorm = vec2(0.0);
+    if (u_channel_mode == 1) {
+        dispNorm = (m.rg - vec2(0.5)) * 2.0;
+    } else {
+        float lum = dot(m.rgb, vec3(0.2126, 0.7152, 0.0722));
+        dispNorm = vec2((lum - 0.5) * 2.0);
+    }
+    vec2 sampleUV = clamp(TexCoords + vec2(dispNorm.x * u_max_h, dispNorm.y * u_max_v) / res, vec2(0.0), vec2(1.0));
+    FragColor = texture(u_src_scene, sampleUV);
+    BrightColor = texture(u_src_bright, sampleUV);
+}
+)";
+
 inline GLuint compileShader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type); glShaderSource(s, 1, &src, NULL); glCompileShader(s); return s;
 }
@@ -2944,4 +3348,102 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
     g_PostLoc.u_chroma_shift = gpo("u_chroma_shift"); g_PostLoc.u_bg_fit_mode = gpo("u_bg_fit_mode");
     g_PostLoc.u_bg_blend_mode = gpo("u_bg_blend_mode"); g_PostLoc.u_comp_aspect = gpo("u_comp_aspect");
     g_PostLoc.u_img_aspect = gpo("u_img_aspect"); g_PostLoc.u_is_rendering_alpha = gpo("u_is_rendering_alpha");
+}
+
+// ====================================================================================
+// --- 11단계: Per-Layer Effect Pipeline Uniform Location 캐시 ---
+// ====================================================================================
+struct FxColorCorrLocs {
+    GLint u_src_scene = -1, u_src_bright = -1;
+    GLint u_cc_exposure = -1, u_cc_brightness = -1, u_cc_contrast = -1, u_cc_saturation = -1;
+    GLint u_cc_hue = -1, u_cc_temp = -1, u_cc_tint = -1;
+    GLint u_cc_black = -1, u_cc_white = -1, u_cc_gamma = -1;
+};
+struct FxGaussBlurLocs {
+    GLint u_src_scene = -1, u_src_bright = -1, u_resolution = -1;
+    GLint u_horizontal = -1, u_radius = -1, u_edge_repeat = -1, u_single_tex_mode = -1;
+};
+struct FxDirBlurLocs {
+    GLint u_src_scene = -1, u_src_bright = -1, u_resolution = -1;
+    GLint u_mode = -1, u_amount = -1, u_angle_rad = -1, u_center = -1, u_samples = -1;
+};
+struct FxGlowExtLocs {
+    GLint u_src_scene = -1, u_threshold = -1, u_tint = -1;
+};
+struct FxGlowCompLocs {
+    GLint u_src_scene = -1, u_src_bright = -1, u_glow_tex = -1;
+    GLint u_intensity = -1, u_blend_mode = -1, u_tint = -1;
+};
+struct FxChromaLocs {
+    GLint u_src_scene = -1, u_src_bright = -1, u_resolution = -1;
+    GLint u_amount = -1, u_mode = -1, u_angle_rad = -1;
+};
+struct FxTurbLocs {
+    GLint u_src_scene = -1, u_src_bright = -1, u_resolution = -1;
+    GLint u_amount = -1, u_size = -1, u_evolution = -1, u_glitch_amount = -1, u_scanlines = -1, u_time_sec = -1;
+};
+struct FxDmapLocs {
+    GLint u_src_scene = -1, u_src_bright = -1, u_disp_map = -1, u_has_disp_map = -1;
+    GLint u_resolution = -1, u_channel_mode = -1, u_max_h = -1, u_max_v = -1;
+};
+
+inline FxColorCorrLocs g_FxCcLoc;
+inline FxGaussBlurLocs g_FxGaussLoc;
+inline FxDirBlurLocs   g_FxDirBlurLoc;
+inline FxGlowExtLocs   g_FxGlowExtLoc;
+inline FxGlowCompLocs  g_FxGlowCompLoc;
+inline FxChromaLocs    g_FxChromaLoc;
+inline FxTurbLocs      g_FxTurbLoc;
+inline FxDmapLocs      g_FxDmapLoc;
+
+inline void CacheStage11FxUniformLocations(
+    GLuint ccProg, GLuint gaussProg, GLuint dirProg,
+    GLuint glowExtProg, GLuint glowCompProg,
+    GLuint chromaProg, GLuint turbProg, GLuint dmapProg)
+{
+    auto gcc = [&](const char* n) { return glGetUniformLocation(ccProg, n); };
+    g_FxCcLoc.u_src_scene = gcc("u_src_scene"); g_FxCcLoc.u_src_bright = gcc("u_src_bright");
+    g_FxCcLoc.u_cc_exposure = gcc("u_cc_exposure"); g_FxCcLoc.u_cc_brightness = gcc("u_cc_brightness");
+    g_FxCcLoc.u_cc_contrast = gcc("u_cc_contrast"); g_FxCcLoc.u_cc_saturation = gcc("u_cc_saturation");
+    g_FxCcLoc.u_cc_hue = gcc("u_cc_hue"); g_FxCcLoc.u_cc_temp = gcc("u_cc_temp"); g_FxCcLoc.u_cc_tint = gcc("u_cc_tint");
+    g_FxCcLoc.u_cc_black = gcc("u_cc_black"); g_FxCcLoc.u_cc_white = gcc("u_cc_white"); g_FxCcLoc.u_cc_gamma = gcc("u_cc_gamma");
+
+    auto gg = [&](const char* n) { return glGetUniformLocation(gaussProg, n); };
+    g_FxGaussLoc.u_src_scene = gg("u_src_scene"); g_FxGaussLoc.u_src_bright = gg("u_src_bright");
+    g_FxGaussLoc.u_resolution = gg("u_resolution"); g_FxGaussLoc.u_horizontal = gg("u_horizontal");
+    g_FxGaussLoc.u_radius = gg("u_radius"); g_FxGaussLoc.u_edge_repeat = gg("u_edge_repeat");
+    g_FxGaussLoc.u_single_tex_mode = gg("u_single_tex_mode");
+
+    auto gd = [&](const char* n) { return glGetUniformLocation(dirProg, n); };
+    g_FxDirBlurLoc.u_src_scene = gd("u_src_scene"); g_FxDirBlurLoc.u_src_bright = gd("u_src_bright");
+    g_FxDirBlurLoc.u_resolution = gd("u_resolution"); g_FxDirBlurLoc.u_mode = gd("u_mode");
+    g_FxDirBlurLoc.u_amount = gd("u_amount"); g_FxDirBlurLoc.u_angle_rad = gd("u_angle_rad");
+    g_FxDirBlurLoc.u_center = gd("u_center"); g_FxDirBlurLoc.u_samples = gd("u_samples");
+
+    auto gge = [&](const char* n) { return glGetUniformLocation(glowExtProg, n); };
+    g_FxGlowExtLoc.u_src_scene = gge("u_src_scene"); g_FxGlowExtLoc.u_threshold = gge("u_threshold");
+    g_FxGlowExtLoc.u_tint = gge("u_tint");
+
+    auto ggc = [&](const char* n) { return glGetUniformLocation(glowCompProg, n); };
+    g_FxGlowCompLoc.u_src_scene = ggc("u_src_scene"); g_FxGlowCompLoc.u_src_bright = ggc("u_src_bright");
+    g_FxGlowCompLoc.u_glow_tex = ggc("u_glow_tex"); g_FxGlowCompLoc.u_intensity = ggc("u_intensity");
+    g_FxGlowCompLoc.u_blend_mode = ggc("u_blend_mode"); g_FxGlowCompLoc.u_tint = ggc("u_tint");
+
+    auto gch = [&](const char* n) { return glGetUniformLocation(chromaProg, n); };
+    g_FxChromaLoc.u_src_scene = gch("u_src_scene"); g_FxChromaLoc.u_src_bright = gch("u_src_bright");
+    g_FxChromaLoc.u_resolution = gch("u_resolution"); g_FxChromaLoc.u_amount = gch("u_amount");
+    g_FxChromaLoc.u_mode = gch("u_mode"); g_FxChromaLoc.u_angle_rad = gch("u_angle_rad");
+
+    auto gt = [&](const char* n) { return glGetUniformLocation(turbProg, n); };
+    g_FxTurbLoc.u_src_scene = gt("u_src_scene"); g_FxTurbLoc.u_src_bright = gt("u_src_bright");
+    g_FxTurbLoc.u_resolution = gt("u_resolution"); g_FxTurbLoc.u_amount = gt("u_amount");
+    g_FxTurbLoc.u_size = gt("u_size"); g_FxTurbLoc.u_evolution = gt("u_evolution");
+    g_FxTurbLoc.u_glitch_amount = gt("u_glitch_amount"); g_FxTurbLoc.u_scanlines = gt("u_scanlines");
+    g_FxTurbLoc.u_time_sec = gt("u_time_sec");
+
+    auto gdm = [&](const char* n) { return glGetUniformLocation(dmapProg, n); };
+    g_FxDmapLoc.u_src_scene = gdm("u_src_scene"); g_FxDmapLoc.u_src_bright = gdm("u_src_bright");
+    g_FxDmapLoc.u_disp_map = gdm("u_disp_map"); g_FxDmapLoc.u_has_disp_map = gdm("u_has_disp_map");
+    g_FxDmapLoc.u_resolution = gdm("u_resolution"); g_FxDmapLoc.u_channel_mode = gdm("u_channel_mode");
+    g_FxDmapLoc.u_max_h = gdm("u_max_h"); g_FxDmapLoc.u_max_v = gdm("u_max_v");
 }
