@@ -331,7 +331,9 @@ inline void DrawRenderExportSettingsContents(bool inModal) {
 
     ImGui::Spacing();
     if (inModal) ImGui::SetNextItemWidth(260.0f);
-    ImGui::SliderInt("Frame Rate (FPS)##RendFps", &target_render_fps, 24, 120);
+    if (ImGui::SliderInt("Frame Rate (FPS)##RendFps", &target_render_fps, 24, 120, "%d", GetParamSliderFlags())) {
+        target_render_fps = u_advanced_mode ? std::clamp(target_render_fps, 1, 240) : std::clamp(target_render_fps, 24, 120);
+    }
     DrawGlossySliderGrabInt("Frame Rate (FPS)##RendFps", target_render_fps, 24, 120, "%d");
     HandleAltClickResetInt(&target_render_fps, 60, false);
 
@@ -1143,6 +1145,34 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         ImGui::EndPopup();
     }
 
+    if (g_ShowAdvancedModeConfirmModal) {
+        ImGui::OpenPopup("Advanced Mode Warning");
+        g_ShowAdvancedModeConfirmModal = false;
+    }
+    if (ImGui::BeginPopupModal("Advanced Mode Warning", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ColU32ToVec4(T.semStopMute), "%s",
+            Tr("고급 모드 (파라미터 입력 제한 해제) 경고", "Advanced Mode (Unlock Parameter Limits) Warning"));
+        ImGui::Separator();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 460.0f);
+        ImGui::TextUnformatted(Tr(
+            "고급 모드를 활성화하면 슬라이더 및 수치 입력의 최솟값·최댓값 제한이 해제됩니다. 극단적인 수치를 입력할 경우 과도한 GPU/메모리 부하, 렌더링 왜곡, 또는 프로그램 불안정이 발생할 수 있습니다. 계속하시겠습니까?",
+            "Enabling Advanced Mode unlocks minimum and maximum limits on sliders and numeric inputs. Entering extreme values may cause excessive GPU/memory load, visual distortion, or application instability. Do you want to continue?"));
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        if (DrawStudioButton(Tr("확인 (Enable)##AdvEnableBtn", "Enable##AdvEnableBtn"), false, ImVec2(150, 32), BTN_DANGER)) {
+            u_advanced_mode = true;
+            SaveAppSettings();
+            g_SaveStatusText = Tr("고급 모드 활성화됨 [ADV]", "Advanced Mode Enabled [ADV]");
+            g_SaveStatusTimer = 3.0f;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0, 10.0f);
+        if (DrawStudioButton(Tr("취소 (Cancel)##AdvCancelBtn", "Cancel##AdvCancelBtn"), false, ImVec2(120, 32), BTN_ACTION) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     lim_accum_time += io.DeltaTime;
     if (lim_accum_time >= lim_graph_speed) {
         lim_hist_in[lim_hist_idx] = meter_in;
@@ -1599,21 +1629,6 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                        "* Base Form, Particle, and Layer Maps sections appear when a Form Layer is selected."));
                 ImGui::Spacing();
             }
-
-            auto secXform = BeginInspectorDepthSection(Tr("씬 트랜스폼 & 투영 (Scene Transform & Projection)###TransformSpaceHeader",
-                                                          "Scene Transform & Projection###TransformSpaceHeader"));
-            if (secXform.open) {
-                SliderFloatAuto("Persp <-> Ortho", &u_ortho_blend, 0.0f, 1.0f, 0.0f, "%.2f", "Blend between 3D Perspective (0.0) and Orthographic flat projection (1.0).");
-                ShowHelpMarker("Right-click any slider or knob to Create Automation Clip or Link Modulator!");
-                SliderFloatAuto("Position X", &u_pos_x, -1000.0f, 1000.0f, 0.0f, "%.1f px");
-                SliderFloatAuto("Position Y", &u_pos_y, -1000.0f, 1000.0f, 0.0f, "%.1f px");
-                SliderFloatAuto("Scale Zoom", &u_zoom, 0.1f, 5.0f, 1.0f, "%.2f x");
-                ImGui::Separator();
-                SliderFloatAuto("Rotation X", &u_rot_x, -180.0f, 180.0f, 0.0f, "%.1f deg");
-                SliderFloatAuto("Rotation Y", &u_rot_y, -180.0f, 180.0f, 0.0f, "%.1f deg");
-                SliderFloatAuto("Rotation Z", &u_rot_z, -180.0f, 180.0f, 0.0f, "%.1f deg");
-                EndInspectorDepthSection(secXform);
-            }
         }
         else if (u_inspector_tab == 1) {
             // [Tab 1] Fields & Physics (Fractal Field, Disperse & Twist, Kaleidospace, Spherical Fields, Fluid & Wind)
@@ -1710,7 +1725,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ImGui::TextWrapped("%s", glow_mode_descriptions[combo_glow_idx]);
                 ImGui::PopStyleColor();
 
-                ImGui::SliderInt("Glow Radius (px)", &u_glow_rad, 0, 100);
+                if (ImGui::SliderInt("Glow Radius (px)", &u_glow_rad, 0, 100, "%d", GetParamSliderFlags())) {
+                    u_glow_rad = u_advanced_mode ? std::max(0, u_glow_rad) : std::clamp(u_glow_rad, 0, 100);
+                }
                 DrawGlossySliderGrabInt("Glow Radius (px)", u_glow_rad, 0, 100, "%d");
                 HandleAltClickResetInt(&u_glow_rad, 35);
                 if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
@@ -1779,7 +1796,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                         }
                     }
                     else {
-                        if (ImGui::SliderFloat("Opacity##MedPostOp", &mL.layerOpacity, 0.0f, 100.0f, "%.1f%%")) { SyncActiveCompFromGlobals(); }
+                        if (ImGui::SliderFloat("Opacity##MedPostOp", &mL.layerOpacity, 0.0f, 100.0f, "%.1f%%", GetParamSliderFlags())) {
+                            if (!u_advanced_mode) mL.layerOpacity = std::clamp(mL.layerOpacity, 0.0f, 100.0f);
+                            SyncActiveCompFromGlobals();
+                        }
                         if (ImGui::Combo("Media Fit Mode##MedPostFit", &mL.mediaFitMode, "Cover / Fill\0Contain (Keep Ratio)\0Stretch\0Native Size (1:1 px)\0\0")) {
                             SyncActiveCompFromGlobals(); RecordUndoHistoryIfChanged();
                         }
@@ -2108,17 +2128,17 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::SetCursorScreenPos(ImVec2(start_x + std::max(2.0f, (third_w - (64.0f + 8.0f + cutInW)) * 0.5f), start_y));
             DrawStudioKnob("CUTOFF", &u_eq_fc, 20.0f, 20000.0f, 180.0f, T.accent, "%.1f Hz", "Cutoff Frequency", 20.0f, 64.0f, true);
             ImGui::SameLine(0, 8.0f); ImGui::SetNextItemWidth(cutInW); ImGui::InputFloat("##CutIn", &u_eq_fc, 0.0f, 0.0f, "%.1f Hz");
-            u_eq_fc = std::clamp(u_eq_fc, 20.0f, 20000.0f);
+            u_eq_fc = u_advanced_mode ? std::clamp(u_eq_fc, 5.0f, 22000.0f) : std::clamp(u_eq_fc, 20.0f, 20000.0f);
 
             ImGui::SetCursorScreenPos(ImVec2(start_x + third_w + std::max(2.0f, (third_w - (80.0f + 8.0f + qInW)) * 0.5f), start_y));
             DrawStudioKnob("RESONANCE (Q)", &u_eq_q, 0.1f, 12.0f, 0.707f, T.clipMediaBorder, "Q: %.2f", "Filter Q", 20.0f, 80.0f, true);
             ImGui::SameLine(0, 8.0f); ImGui::SetNextItemWidth(qInW); ImGui::InputFloat("##QIn", &u_eq_q, 0.0f, 0.0f, "%.2f");
-            u_eq_q = std::clamp(u_eq_q, 0.1f, 12.0f);
+            u_eq_q = u_advanced_mode ? std::max(0.05f, u_eq_q) : std::clamp(u_eq_q, 0.1f, 12.0f);
 
             ImGui::SetCursorScreenPos(ImVec2(start_x + third_w * 2.0f + std::max(2.0f, (third_w - (64.0f + 8.0f + drvInW)) * 0.5f), start_y));
             DrawStudioKnob("DRIVE", &u_flt_drive_db, -12.0f, 18.0f, 0.0f, T.playheadColor, "%+.1f dB", "Input Drive", 20.0f, 64.0f, false);
             ImGui::SameLine(0, 8.0f); ImGui::SetNextItemWidth(drvInW); ImGui::InputFloat("##DrvIn", &u_flt_drive_db, 0.0f, 0.0f, "%+.1f dB");
-            u_flt_drive_db = std::clamp(u_flt_drive_db, -12.0f, 18.0f);
+            if (!u_advanced_mode) u_flt_drive_db = std::clamp(u_flt_drive_db, -12.0f, 18.0f);
 
             ImGui::End(); ImGui::PopStyleColor();
         }
@@ -2206,7 +2226,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
                 ImGui::SetNextItemWidth(94.0f);
                 float mix_pct = slot.mix * 100.0f;
-                if (ImGui::SliderFloat("Mix", &mix_pct, 0.0f, 100.0f, "%.0f%%")) {
+                if (ImGui::SliderFloat("Mix", &mix_pct, 0.0f, 100.0f, "%.0f%%", GetParamSliderFlags())) {
                     slot.mix = std::clamp(mix_pct / 100.0f, 0.0f, 1.0f);
                 }
                 DrawGlossySliderGrabFloat("Mix", mix_pct, 0.0f, 100.0f, "%.0f%%");
@@ -2744,7 +2764,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             if (lModA <= 0.0005f) continue;
 
             int layerGx = 1, layerGy = 1, layerGz = 1, layerTotalPts = 1;
-            EnsureFormLayerGpuReadyForComp(compIdx, li, L, layerGx, layerGy, layerGz, layerTotalPts);
+            EnsureFormLayerGpuReadyForComp(compIdx, li, L, layerGx, layerGy, layerGz, layerTotalPts, quadAnimTimeSec);
             FormLayerGpuCache& lCache = g_CompLayerGpu[compIdx][li];
 
             if (compIdx == g_ActiveCompIdx && li == active_form_layer_idx) {
@@ -3035,42 +3055,37 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             pl.effColorMix = effColorMix;
             pl.effSizeEn = effSizeEn;
             pl.effAlphaEn = effAlphaEn;
-            pl.spriteTex = (lCache.spriteTex != 0) ? lCache.spriteTex : dummyWhiteTex;
-            pl.hasSprite = (lCache.spriteTex != 0);
+            GLuint effSpriteTex = lCache.spriteTex;
+            if ((L.particleType == PARTICLE_CUSTOM_SPRITE || L.particleType == PARTICLE_TEXTURED_POLYGON_3D) && L.spriteIsVideo && !L.spriteFilePath.empty()) {
+                int sw = 0, sh = 0;
+                GLuint vidSprTex = UpdateAndGetSpriteVideoTexture(L, quadAnimTimeSec, isRendering, sw, sh);
+                if (vidSprTex != 0) effSpriteTex = vidSprTex;
+            }
+            pl.spriteTex = (effSpriteTex != 0) ? effSpriteTex : dummyWhiteTex;
+            pl.hasSprite = (effSpriteTex != 0);
         }
         if (preparedCount > 0) {
             glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
         }
 
-        // 4) Phase 2: 주 3D 조명 Shadow Map 패스
-        Mat4f lightViewProjMat;
+        // 4) Phase 2: 3단계 다중 광원 2x2 Shadow Map Atlas 패스 (최대 4개 3D 조명 동시 Shadowlets · 비활성 사분면 완전 스킵)
+        Mat4f lightViewProjMats[4];
+        float lightViewProjFloats[64];
+        for (int li = 0; li < 4; ++li) {
+            std::memcpy(lightViewProjFloats + li * 16, lightViewProjMats[li].m, sizeof(float) * 16);
+        }
+        int shadowLightMask = 0;
         bool shadowMapReadyNow = false;
-        if (u_shadowlets_enabled && u_shadowlets_opacity > 0.001f && primaryLightIdx >= 0 && preparedCount > 0) {
+        if (u_shadowlets_enabled && u_shadowlets_opacity > 0.001f && anyLightActive && preparedCount > 0) {
             EnsureShadowMapFBO();
-            const auto& pLight = g_SceneLights[primaryLightIdx];
-            Vec3f lEye = { pLight.posX, pLight.posY, pLight.posZ };
-            Vec3f lTgt = (pLight.type == LIGHT_SPOT)
-                ? Vec3f{ pLight.targetX, pLight.targetY, pLight.targetZ }
-                : Vec3f{ u_pos_x, u_pos_y, 0.0f };
-            float distToTgt = Vec3Length(lEye - lTgt);
-            if (distToTgt < 5.0f) { lTgt = { lEye.x, lEye.y, lEye.z - 500.0f }; distToTgt = 500.0f; }
-            float lFov = (pLight.type == LIGHT_SPOT) ? std::clamp(pLight.spotConeAngle + 16.0f, 35.0f, 125.0f) : 95.0f;
-            float lNear = 10.0f;
-            float lFar = std::max(pLight.falloffDist * 1.6f, distToTgt + 1600.0f);
-            Mat4f lView = MakeLookAtMatrix(lEye, lTgt);
-            Mat4f lProj = MakePerspectiveMatrix(lFov, 1.0f, lNear, lFar);
-            lightViewProjMat = Mat4Mul(lProj, lView);
-
             glBindFramebuffer(GL_FRAMEBUFFER, shadowMapFBO);
-            glViewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
             glEnable(GL_DEPTH_TEST);
             glDepthFunc(GL_LESS);
             glDepthMask(GL_TRUE);
             glDisable(GL_BLEND);
-            glClear(GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_SCISSOR_TEST);
 
             glUseProgram(shadowMapProgram);
-            glUniformMatrix4fv(g_ShadowLoc.u_light_view_proj, 1, GL_FALSE, lightViewProjMat.m);
             glUniform1f(g_ShadowLoc.u_shadowlets_radius, u_shadowlets_radius);
             glUniform1f(g_ShadowLoc.u_pos_x, u_pos_x);
             glUniform1f(g_ShadowLoc.u_pos_y, u_pos_y);
@@ -3079,28 +3094,57 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             glUniform1f(g_ShadowLoc.u_rot_y, u_rot_y);
             glUniform1f(g_ShadowLoc.u_rot_z, u_rot_z);
             glUniform1i(g_ShadowLoc.u_particle_stride, activeParticleStride);
-
             glBindVertexArray(particleVAO);
-            for (int pi = 0; pi < preparedCount; ++pi) {
-                const PreparedLayerPass& pl = preparedLayers[pi];
-                if (isHiddenMatteSource[pl.layerIdx]) continue;
-                const FormLayer& L = compLayers[pl.layerIdx];
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, g_CompLayerGpu[compIdx][pl.layerIdx].particleSSBO);
-                glUniform1f(g_ShadowLoc.u_pt_size, L.ptSize);
-                glUniform1f(g_ShadowLoc.u_particle_size_random, L.particleSizeRandom);
-                glUniform1f(g_ShadowLoc.u_particle_opacity_random, L.particleOpacityRandom);
-                glUniform1f(g_ShadowLoc.u_lmap_color_mix, pl.effColorMix);
-                glUniform1i(g_ShadowLoc.u_lmap_size_en, pl.effSizeEn ? 1 : 0);
-                glUniform1i(g_ShadowLoc.u_audio_opacity_en, pl.effAlphaEn ? 1 : 0);
-                glUniform4f(g_ShadowLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
-                glUniform3f(g_ShadowLoc.u_layer_pos, L.layerPosX, L.layerPosY, L.layerPosZ);
-                glUniform3f(g_ShadowLoc.u_layer_rot, L.layerRotX, L.layerRotY, L.layerRotZ);
-                glUniform1f(g_ShadowLoc.u_layer_scale, layerEffScales[pl.layerIdx]);
-                glUniformMatrix4fv(g_ShadowLoc.u_layer_world_matrix, 1, GL_FALSE, layerModelMats[pl.layerIdx].m);
-                glUniform1i(g_ShadowLoc.u_total_particles, pl.totalPts);
-                glDrawArrays(GL_POINTS, 0, pl.activeCount);
+
+            for (int lightIdx = 0; lightIdx < MAX_SCENE_LIGHTS; ++lightIdx) {
+                const auto& pLight = g_SceneLights[lightIdx];
+                if (!pLight.enabled) continue; // 비활성 광원 사분면 완전 스킵
+
+                Vec3f lEye = { pLight.posX, pLight.posY, pLight.posZ };
+                Vec3f lTgt = (pLight.type == LIGHT_SPOT)
+                    ? Vec3f{ pLight.targetX, pLight.targetY, pLight.targetZ }
+                    : Vec3f{ 0.0f, 0.0f, 0.0f };
+                float distToTgt = Vec3Length(lEye - lTgt);
+                if (distToTgt < 5.0f) { lTgt = { lEye.x, lEye.y, lEye.z - 500.0f }; distToTgt = 500.0f; }
+                float lFov = (pLight.type == LIGHT_SPOT) ? std::clamp(pLight.spotConeAngle + 16.0f, 35.0f, 125.0f) : 95.0f;
+                float lNear = 10.0f;
+                float lFar = std::max(pLight.falloffDist * 1.6f, distToTgt + 1600.0f);
+                Mat4f lView = MakeLookAtMatrix(lEye, lTgt);
+                Mat4f lProj = MakePerspectiveMatrix(lFov, 1.0f, lNear, lFar);
+                lightViewProjMats[lightIdx] = Mat4Mul(lProj, lView);
+                std::memcpy(lightViewProjFloats + lightIdx * 16, lightViewProjMats[lightIdx].m, sizeof(float) * 16);
+
+                int qx = (lightIdx & 1) * SHADOW_QUAD_SIZE;
+                int qy = (lightIdx >> 1) * SHADOW_QUAD_SIZE;
+                glViewport(qx, qy, SHADOW_QUAD_SIZE, SHADOW_QUAD_SIZE);
+                glScissor(qx, qy, SHADOW_QUAD_SIZE, SHADOW_QUAD_SIZE);
+                glClear(GL_DEPTH_BUFFER_BIT);
+
+                glUniformMatrix4fv(g_ShadowLoc.u_light_view_proj, 1, GL_FALSE, lightViewProjMats[lightIdx].m);
+
+                for (int pi = 0; pi < preparedCount; ++pi) {
+                    const PreparedLayerPass& pl = preparedLayers[pi];
+                    if (isHiddenMatteSource[pl.layerIdx]) continue;
+                    const FormLayer& L = compLayers[pl.layerIdx];
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, g_CompLayerGpu[compIdx][pl.layerIdx].particleSSBO);
+                    glUniform1f(g_ShadowLoc.u_pt_size, L.ptSize);
+                    glUniform1f(g_ShadowLoc.u_particle_size_random, L.particleSizeRandom);
+                    glUniform1f(g_ShadowLoc.u_particle_opacity_random, L.particleOpacityRandom);
+                    glUniform1f(g_ShadowLoc.u_lmap_color_mix, pl.effColorMix);
+                    glUniform1i(g_ShadowLoc.u_lmap_size_en, pl.effSizeEn ? 1 : 0);
+                    glUniform1i(g_ShadowLoc.u_audio_opacity_en, pl.effAlphaEn ? 1 : 0);
+                    glUniform4f(g_ShadowLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
+                    glUniform3f(g_ShadowLoc.u_layer_pos, L.layerPosX, L.layerPosY, L.layerPosZ);
+                    glUniform3f(g_ShadowLoc.u_layer_rot, L.layerRotX, L.layerRotY, L.layerRotZ);
+                    glUniform1f(g_ShadowLoc.u_layer_scale, layerEffScales[pl.layerIdx]);
+                    glUniformMatrix4fv(g_ShadowLoc.u_layer_world_matrix, 1, GL_FALSE, layerModelMats[pl.layerIdx].m);
+                    glUniform1i(g_ShadowLoc.u_total_particles, pl.totalPts);
+                    glDrawArrays(GL_POINTS, 0, pl.activeCount);
+                }
+                shadowLightMask |= (1 << lightIdx);
             }
-            shadowMapReadyNow = true;
+            glDisable(GL_SCISSOR_TEST);
+            shadowMapReadyNow = (shadowLightMask != 0);
         }
 
         // 단일 시각 레이어(Form / Solid / Pre-Comp / Media)를 현재 바인딩된 FBO로 그리는 공통 헬퍼
@@ -3235,6 +3279,11 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glBindTexture(GL_TEXTURE_2D, pl.spriteTex);
                 glUniform1i(g_QuadLoc.u_sprite_tex, 3);
                 glUniform1i(g_QuadLoc.u_has_sprite_tex, pl.hasSprite ? 1 : 0);
+                glUniform1i(g_QuadLoc.u_sprite_grid_cols, L.spriteIsVideo ? 1 : std::clamp(L.spriteGridCols, 1, 16));
+                glUniform1i(g_QuadLoc.u_sprite_grid_rows, L.spriteIsVideo ? 1 : std::clamp(L.spriteGridRows, 1, 16));
+                glUniform1f(g_QuadLoc.u_sprite_anim_fps, std::max(0.1f, L.spriteAnimFps));
+                glUniform1i(g_QuadLoc.u_sprite_time_mode, std::clamp(L.spriteTimeMode, 0, 3));
+                glUniform1f(g_QuadLoc.u_sprite_time_sec, quadAnimTimeSec);
                 glUniform1f(g_QuadLoc.u_particle_feather, L.particleFeather);
                 glUniform1f(g_QuadLoc.u_layer_glow_weight, L.glowWeight);
                 glUniform1i(g_QuadLoc.u_polygon_orient_to_camera, L.polygonOrientToCamera ? 1 : 0);
@@ -3306,8 +3355,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_QuadLoc.u_shadowlets_radius, u_shadowlets_radius);
                 glUniform3fv(g_QuadLoc.u_shadowlets_color, 1, u_shadowlets_color);
                 glUniform1i(g_QuadLoc.u_shadow_map_tex, 5);
-                glUniformMatrix4fv(g_QuadLoc.u_light_view_proj, 1, GL_FALSE, lightViewProjMat.m);
-                glUniform1i(g_QuadLoc.u_shadow_light_idx, primaryLightIdx);
+                glUniformMatrix4fv(g_QuadLoc.u_light_view_proj, 4, GL_FALSE, lightViewProjFloats);
+                glUniform1i(g_QuadLoc.u_shadow_light_mask, shadowLightMask);
                 glUniform1i(g_QuadLoc.u_shadow_map_ready, shadowMapReadyNow ? 1 : 0);
                 glBindVertexArray(unitQuadVAO);
                 glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, pl.activeCount * mbSamp);
@@ -3318,6 +3367,11 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glBindTexture(GL_TEXTURE_2D, pl.spriteTex);
                 glUniform1i(g_MbLoc.u_sprite_tex, 3);
                 glUniform1i(g_MbLoc.u_has_sprite_tex, pl.hasSprite ? 1 : 0);
+                glUniform1i(g_MbLoc.u_sprite_grid_cols, L.spriteIsVideo ? 1 : std::clamp(L.spriteGridCols, 1, 16));
+                glUniform1i(g_MbLoc.u_sprite_grid_rows, L.spriteIsVideo ? 1 : std::clamp(L.spriteGridRows, 1, 16));
+                glUniform1f(g_MbLoc.u_sprite_anim_fps, std::max(0.1f, L.spriteAnimFps));
+                glUniform1i(g_MbLoc.u_sprite_time_mode, std::clamp(L.spriteTimeMode, 0, 3));
+                glUniform1f(g_MbLoc.u_sprite_time_sec, quadAnimTimeSec);
                 glUniform1i(g_MbLoc.u_particle_type, L.particleType);
                 glUniform1f(g_MbLoc.u_particle_feather, L.particleFeather);
                 glUniform1f(g_MbLoc.u_particle_size_random, L.particleSizeRandom);
@@ -3381,8 +3435,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_MbLoc.u_shadowlets_radius, u_shadowlets_radius);
                 glUniform3fv(g_MbLoc.u_shadowlets_color, 1, u_shadowlets_color);
                 glUniform1i(g_MbLoc.u_shadow_map_tex, 5);
-                glUniformMatrix4fv(g_MbLoc.u_light_view_proj, 1, GL_FALSE, lightViewProjMat.m);
-                glUniform1i(g_MbLoc.u_shadow_light_idx, primaryLightIdx);
+                glUniformMatrix4fv(g_MbLoc.u_light_view_proj, 4, GL_FALSE, lightViewProjFloats);
+                glUniform1i(g_MbLoc.u_shadow_light_mask, shadowLightMask);
                 glUniform1i(g_MbLoc.u_shadow_map_ready, shadowMapReadyNow ? 1 : 0);
                 glBindVertexArray(unitQuadVAO);
                 glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, pl.activeCount);
@@ -3393,6 +3447,11 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glBindTexture(GL_TEXTURE_2D, pl.spriteTex);
                 glUniform1i(g_PartLoc.u_sprite_tex, 3);
                 glUniform1i(g_PartLoc.u_has_sprite_tex, pl.hasSprite ? 1 : 0);
+                glUniform1i(g_PartLoc.u_sprite_grid_cols, L.spriteIsVideo ? 1 : std::clamp(L.spriteGridCols, 1, 16));
+                glUniform1i(g_PartLoc.u_sprite_grid_rows, L.spriteIsVideo ? 1 : std::clamp(L.spriteGridRows, 1, 16));
+                glUniform1f(g_PartLoc.u_sprite_anim_fps, std::max(0.1f, L.spriteAnimFps));
+                glUniform1i(g_PartLoc.u_sprite_time_mode, std::clamp(L.spriteTimeMode, 0, 3));
+                glUniform1f(g_PartLoc.u_sprite_time_sec, quadAnimTimeSec);
                 glUniform1i(g_PartLoc.u_particle_type, L.particleType);
                 glUniform1f(g_PartLoc.u_particle_feather, L.particleFeather);
                 glUniform1f(g_PartLoc.u_particle_size_random, L.particleSizeRandom);
@@ -3455,8 +3514,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_PartLoc.u_shadowlets_radius, u_shadowlets_radius);
                 glUniform3fv(g_PartLoc.u_shadowlets_color, 1, u_shadowlets_color);
                 glUniform1i(g_PartLoc.u_shadow_map_tex, 5);
-                glUniformMatrix4fv(g_PartLoc.u_light_view_proj, 1, GL_FALSE, lightViewProjMat.m);
-                glUniform1i(g_PartLoc.u_shadow_light_idx, primaryLightIdx);
+                glUniformMatrix4fv(g_PartLoc.u_light_view_proj, 4, GL_FALSE, lightViewProjFloats);
+                glUniform1i(g_PartLoc.u_shadow_light_mask, shadowLightMask);
                 glUniform1i(g_PartLoc.u_shadow_map_ready, shadowMapReadyNow ? 1 : 0);
                 glBindVertexArray(particleVAO);
                 glDrawArrays(GL_POINTS, 0, pl.activeCount);
@@ -3941,6 +4000,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, needBlurPass ? pingpongColorbuffers[1] : colorBuffers[1]);
     glUniform1i(g_PostLoc.bloomBlur, 1);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, colorBuffers[1]); glUniform1i(g_PostLoc.rawBright, 3);
+    glUniform1i(g_PostLoc.u_has_raw_bright, 1);
     if (legacyUseBgNow) { glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, bgTexture); glUniform1i(g_PostLoc.bgImage, 2); }
 
     glBindVertexArray(quadVAO); glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -3982,6 +4043,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, pane.hdrColorTex[0]); glUniform1i(g_PostLoc.scene, 0);
             glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, pane.hdrColorTex[1]); glUniform1i(g_PostLoc.bloomBlur, 1);
+            glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, pane.hdrColorTex[1]); glUniform1i(g_PostLoc.rawBright, 3);
+            glUniform1i(g_PostLoc.u_has_raw_bright, 1);
             glBindVertexArray(quadVAO);
             glDrawArrays(GL_TRIANGLES, 0, 6);
         }
@@ -4155,13 +4218,23 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     ImGui::EndMenu();
                 }
                 ImGui::Separator();
+                if (ImGui::MenuItem(Tr("고급 모드 (파라미터 입력 제한 해제)", "Advanced Mode (Unlock Parameter Limits)"), NULL, u_advanced_mode)) {
+                    if (!u_advanced_mode) {
+                        g_ShowAdvancedModeConfirmModal = true;
+                    }
+                    else {
+                        u_advanced_mode = false;
+                        SaveAppSettings();
+                    }
+                }
+                ImGui::Separator();
                 if (ImGui::MenuItem(Tr("성능 및 자원 설정 (Performance & Resources)...", "Performance & Resources..."))) {
                     show_perf_settings_modal = true;
                 }
                 ImGui::EndMenu();
             }
 
-            // Part 1-5: 상단 메뉴바 Undo/Redo 버튼 & [HINT] 텍스트 픽셀 단위 완벽 수직 중앙 정렬 (ImDrawList 직접 렌더링)
+            // Part 1-5: 상단 메뉴바 Undo/Redo 버튼 & [ADV] 배지 & [HINT] 텍스트 픽셀 단위 완벽 수직 중앙 정렬 (ImDrawList 직접 렌더링)
             ImVec2 barPos = ImGui::GetWindowPos();
             float barWidth = ImGui::GetWindowWidth();
             float barHeight = ImGui::GetWindowHeight();
@@ -4177,6 +4250,16 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::SetCursorPosY(centeredBtnY);
             if (DrawStudioButton("Redo##TopBar", false, ImVec2(54, btnHeight), BTN_ACTION, Tr("작업 다시 실행 [Ctrl+Y]", "Redo action [Ctrl+Y]."), !g_RedoStack.empty())) {
                 PerformRedo();
+            }
+            if (u_advanced_mode) {
+                ImGui::SameLine(0, 8.0f);
+                ImGui::SetCursorPosY(centeredBtnY);
+                if (DrawStudioButton("[ADV]##AdvTopBadge", true, ImVec2(50, btnHeight), BTN_DANGER,
+                    Tr("고급 모드 활성화 중 (파라미터 입력 제한 해제) — 클릭하면 일반 안전 클램핑 모드로 복귀합니다.",
+                       "Advanced Mode Active (Parameter limits unlocked) — Click to return to safe clamping mode."))) {
+                    u_advanced_mode = false;
+                    SaveAppSettings();
+                }
             }
 
             ImDrawList* barDl = ImGui::GetWindowDrawList();

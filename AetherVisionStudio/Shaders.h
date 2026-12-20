@@ -693,8 +693,8 @@ uniform float u_shadowlets_opacity;
 uniform float u_shadowlets_radius;
 uniform vec3  u_shadowlets_color;
 uniform sampler2D u_shadow_map_tex;
-uniform mat4  u_light_view_proj;
-uniform int   u_shadow_light_idx;
+uniform mat4  u_light_view_proj[4];
+uniform int   u_shadow_light_mask;
 uniform bool  u_shadow_map_ready;
 
 uniform mat4 u_view;
@@ -757,17 +757,24 @@ float shadowletNoise3D(vec3 p) {
     return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
 }
 
-float sampleShadowMapPCF_V(vec3 worldPos, float shadowRadius) {
-    vec4 lsClip = u_light_view_proj * vec4(worldPos, 1.0);
+float sampleShadowMapPCF_V(vec3 worldPos, float shadowRadius, int lightIdx) {
+    vec4 lsClip = u_light_view_proj[lightIdx] * vec4(worldPos, 1.0);
     if (lsClip.w <= 0.001) return 0.0;
     vec3 proj = (lsClip.xyz / lsClip.w) * 0.5 + 0.5;
     if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 0.0;
-    vec2 texelSize = (1.0 / vec2(textureSize(u_shadow_map_tex, 0))) * clamp(shadowRadius / 180.0, 0.75, 3.0);
-    float bias = 0.0018;
+    vec2 atlasDim = max(vec2(textureSize(u_shadow_map_tex, 0)), vec2(2.0));
+    vec2 quadOff = vec2(float(lightIdx & 1) * 0.5, float(lightIdx >> 1) * 0.5);
+    vec2 halfTexel = 0.5 / atlasDim;
+    vec2 uvMin = quadOff + halfTexel;
+    vec2 uvMax = quadOff + vec2(0.5) - halfTexel;
+    vec2 baseUv = clamp(quadOff + proj.xy * 0.5, uvMin, uvMax);
+    vec2 texelSize = (1.0 / atlasDim) * clamp(shadowRadius / 180.0, 0.75, 3.0);
+    float bias = 0.0020;
     float occSum = 0.0;
     for (int ox = -1; ox <= 1; ++ox) {
         for (int oy = -1; oy <= 1; ++oy) {
-            float mapD = textureLod(u_shadow_map_tex, proj.xy + vec2(ox, oy) * texelSize, 0.0).r;
+            vec2 suv = clamp(baseUv + vec2(ox, oy) * texelSize, uvMin, uvMax);
+            float mapD = textureLod(u_shadow_map_tex, suv, 0.0).r;
             float diff = proj.z - mapD;
             if (diff > bias) {
                 occSum += smoothstep(bias, bias + 0.025, diff);
@@ -848,8 +855,8 @@ void main() {
 
             float occ = 0.0;
             if (u_shadowlets_enabled && u_shadowlets_opacity > 0.001) {
-                if (u_shadow_map_ready && li == u_shadow_light_idx) {
-                    occ = sampleShadowMapPCF_V(worldP, shRad);
+                if (u_shadow_map_ready && ((u_shadow_light_mask & (1 << li)) != 0)) {
+                    occ = sampleShadowMapPCF_V(worldP, shRad, li);
                 } else {
                     vec3 relFromCenter = worldP - layerCenterWorld;
                     float projDepth = dot(relFromCenter, lightToP);
@@ -964,11 +971,40 @@ uniform float u_particle_feather;
 uniform sampler2D u_sprite_tex;
 uniform bool  u_has_sprite_tex;
 uniform float u_layer_glow_weight;
+uniform int   u_sprite_grid_cols;
+uniform int   u_sprite_grid_rows;
+uniform float u_sprite_anim_fps;
+uniform int   u_sprite_time_mode;
+uniform float u_sprite_time_sec;
 
 in vec4 vColor;
 in float vCoc;
 in float vRotRad;
 in float vRandSeed;
+
+vec2 mapSpriteSheetUvP(vec2 localUv, float randSeed) {
+    int cols = max(u_sprite_grid_cols, 1);
+    int rows = max(u_sprite_grid_rows, 1);
+    int totalFrames = cols * rows;
+    if (totalFrames <= 1) return localUv;
+    float fps = max(u_sprite_anim_fps, 0.01);
+    float frameF = 0.0;
+    if (u_sprite_time_mode == 1) {
+        frameF = clamp(floor(max(u_sprite_time_sec, 0.0) * fps), 0.0, float(totalFrames - 1));
+    } else if (u_sprite_time_mode == 2) {
+        frameF = floor(clamp(randSeed, 0.0, 0.9999) * float(totalFrames));
+    } else if (u_sprite_time_mode == 3) {
+        float startF = floor(clamp(randSeed, 0.0, 0.9999) * float(totalFrames));
+        frameF = mod(startF + floor(max(u_sprite_time_sec, 0.0) * fps), float(totalFrames));
+    } else {
+        frameF = mod(floor(max(u_sprite_time_sec, 0.0) * fps), float(totalFrames));
+    }
+    int fi = clamp(int(frameF), 0, totalFrames - 1);
+    int col = fi % cols;
+    int row = fi / cols;
+    vec2 cellSize = vec2(1.0 / float(cols), 1.0 / float(rows));
+    return (vec2(float(col), float(row)) + clamp(localUv, 0.0, 1.0)) * cellSize;
+}
 
 float vhash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -1061,10 +1097,11 @@ void main() {
         shapeAlpha = clamp(polyMask * bokehRim, 0.0, 1.0);
     }
     else if (effType == 5) {
-        // PARTICLE_CUSTOM_SPRITE: 외부 PNG/JPG 스프라이트 텍스처 (GL_TEXTURE3)
+        // PARTICLE_CUSTOM_SPRITE: 외부 이미지/비디오/스프라이트 시트 텍스처 (GL_TEXTURE3)
         vec2 suv = rcoord + vec2(0.5);
         if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) discard;
-        vec4 tex = texture(u_sprite_tex, suv);
+        vec2 sheetUv = mapSpriteSheetUvP(suv, vRandSeed);
+        vec4 tex = texture(u_sprite_tex, sheetUv);
         outColorRgb = vColor.rgb * tex.rgb;
         float edgeBox = max(abs(rcoord.x), abs(rcoord.y)) * 2.0;
         float softBorder = 1.0 - smoothstep(mix(1.0, 0.68, bokehSoft), 1.0, edgeBox) * (0.35 * bokehSoft);
@@ -1161,6 +1198,7 @@ out vec3  vWorldNormal;
 out vec3  vLayerCenterWorld;
 out float vCoc;
 out float vFogFactor;
+out float vRandSeed;
 
 vec3 rotateX(vec3 v, float a) { float s=sin(a),c=cos(a); return vec3(v.x, v.y*c-v.z*s, v.y*s+v.z*c); }
 vec3 rotateY(vec3 v, float a) { float s=sin(a),c=cos(a); return vec3(v.x*c+v.z*s, v.y, -v.x*s+v.z*c); }
@@ -1197,6 +1235,8 @@ void main() {
     float rRotX = hash11q(upid * 3U + 53U) * 2.0 - 1.0;
     float rRotY = hash11q(upid * 3U + 71U) * 2.0 - 1.0;
     float rRotZ = hash11q(upid * 3U + 89U) * 2.0 - 1.0;
+    float rSeed = hash11q(upid * 3U + 97U);
+    vRandSeed = rSeed;
 
     float cMix = clamp(u_lmap_color_mix, 0.0, 1.0);
     vec3 finalRgb = mix(u_color.rgb, pMapCol.rgb, cMix);
@@ -1355,6 +1395,11 @@ uniform bool  u_has_sprite_tex;
 uniform float u_layer_glow_weight;
 uniform bool  u_polygon_double_sided_lighting;
 uniform vec3  u_cam_pos;
+uniform int   u_sprite_grid_cols;
+uniform int   u_sprite_grid_rows;
+uniform float u_sprite_anim_fps;
+uniform int   u_sprite_time_mode;
+uniform float u_sprite_time_sec;
 
 // 6단계: 3D 조명(Point / Spot Light) & Shadowlets
 uniform bool  u_lights_active;
@@ -1374,8 +1419,8 @@ uniform float u_shadowlets_opacity;
 uniform float u_shadowlets_radius;
 uniform vec3  u_shadowlets_color;
 uniform sampler2D u_shadow_map_tex;
-uniform mat4  u_light_view_proj;
-uniform int   u_shadow_light_idx;
+uniform mat4  u_light_view_proj[4];
+uniform int   u_shadow_light_mask;
 uniform bool  u_shadow_map_ready;
 
 // 7단계-D: Far Color Fog
@@ -1390,6 +1435,32 @@ in vec3  vWorldNormal;
 in vec3  vLayerCenterWorld;
 in float vCoc;
 in float vFogFactor;
+in float vRandSeed;
+
+vec2 mapSpriteSheetUvQ(vec2 localUv, float randSeed) {
+    vec2 topDownUv = vec2(localUv.x, 1.0 - localUv.y);
+    int cols = max(u_sprite_grid_cols, 1);
+    int rows = max(u_sprite_grid_rows, 1);
+    int totalFrames = cols * rows;
+    if (totalFrames <= 1) return topDownUv;
+    float fps = max(u_sprite_anim_fps, 0.01);
+    float frameF = 0.0;
+    if (u_sprite_time_mode == 1) {
+        frameF = clamp(floor(max(u_sprite_time_sec, 0.0) * fps), 0.0, float(totalFrames - 1));
+    } else if (u_sprite_time_mode == 2) {
+        frameF = floor(clamp(randSeed, 0.0, 0.9999) * float(totalFrames));
+    } else if (u_sprite_time_mode == 3) {
+        float startF = floor(clamp(randSeed, 0.0, 0.9999) * float(totalFrames));
+        frameF = mod(startF + floor(max(u_sprite_time_sec, 0.0) * fps), float(totalFrames));
+    } else {
+        frameF = mod(floor(max(u_sprite_time_sec, 0.0) * fps), float(totalFrames));
+    }
+    int fi = clamp(int(frameF), 0, totalFrames - 1);
+    int col = fi % cols;
+    int row = fi / cols;
+    vec2 cellSize = vec2(1.0 / float(cols), 1.0 / float(rows));
+    return (vec2(float(col), float(row)) + clamp(topDownUv, 0.0, 1.0)) * cellSize;
+}
 
 float hash31q(vec3 p) {
     p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -1416,17 +1487,24 @@ float shadowletNoise3Dq(vec3 p) {
     return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
 }
 
-float sampleShadowMapPCF_Q(vec3 worldPos, float shadowRadius) {
-    vec4 lsClip = u_light_view_proj * vec4(worldPos, 1.0);
+float sampleShadowMapPCF_Q(vec3 worldPos, float shadowRadius, int lightIdx) {
+    vec4 lsClip = u_light_view_proj[lightIdx] * vec4(worldPos, 1.0);
     if (lsClip.w <= 0.001) return 0.0;
     vec3 proj = (lsClip.xyz / lsClip.w) * 0.5 + 0.5;
     if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 0.0;
-    vec2 texelSize = (1.0 / vec2(textureSize(u_shadow_map_tex, 0))) * clamp(shadowRadius / 180.0, 0.75, 3.0);
+    vec2 atlasDim = max(vec2(textureSize(u_shadow_map_tex, 0)), vec2(2.0));
+    vec2 quadOff = vec2(float(lightIdx & 1) * 0.5, float(lightIdx >> 1) * 0.5);
+    vec2 halfTexel = 0.5 / atlasDim;
+    vec2 uvMin = quadOff + halfTexel;
+    vec2 uvMax = quadOff + vec2(0.5) - halfTexel;
+    vec2 baseUv = clamp(quadOff + proj.xy * 0.5, uvMin, uvMax);
+    vec2 texelSize = (1.0 / atlasDim) * clamp(shadowRadius / 180.0, 0.75, 3.0);
     float bias = 0.0022;
     float occSum = 0.0;
     for (int ox = -1; ox <= 1; ++ox) {
         for (int oy = -1; oy <= 1; ++oy) {
-            float mapD = texture(u_shadow_map_tex, proj.xy + vec2(ox, oy) * texelSize).r;
+            vec2 suv = clamp(baseUv + vec2(ox, oy) * texelSize, uvMin, uvMax);
+            float mapD = texture(u_shadow_map_tex, suv).r;
             float diff = proj.z - mapD;
             if (diff > bias) {
                 occSum += smoothstep(bias, bias + 0.025, diff);
@@ -1445,7 +1523,8 @@ void main() {
     float shapeAlpha = 1.0;
 
     if (u_has_sprite_tex) {
-        vec4 tex = texture(u_sprite_tex, vTexCoord);
+        vec2 sheetUv = mapSpriteSheetUvQ(vTexCoord, vRandSeed);
+        vec4 tex = texture(u_sprite_tex, sheetUv);
         outColorRgb *= tex.rgb;
         float edgeBox = max(abs(centered.x), abs(centered.y)) * 2.0;
         float softBorder = 1.0 - smoothstep(mix(1.0, 0.68, bokehSoft), 1.0, edgeBox) * (0.35 * bokehSoft);
@@ -1506,8 +1585,8 @@ void main() {
 
             float occ = 0.0;
             if (u_shadowlets_enabled && u_shadowlets_opacity > 0.001) {
-                if (u_shadow_map_ready && li == u_shadow_light_idx) {
-                    occ = sampleShadowMapPCF_Q(vWorldPos, shRad);
+                if (u_shadow_map_ready && ((u_shadow_light_mask & (1 << li)) != 0)) {
+                    occ = sampleShadowMapPCF_Q(vWorldPos, shRad, li);
                 } else {
                     vec3 relFromCenter = vWorldPos - vLayerCenterWorld;
                     float projDepth = dot(relFromCenter, lightToP);
@@ -1613,7 +1692,8 @@ void main() {
 inline const char* compositeFragSrc = R"(
 #version 430 core
 out vec4 FragColor; in vec2 TexCoords;
-uniform sampler2D scene; uniform sampler2D bloomBlur; uniform sampler2D bgImage;
+uniform sampler2D scene; uniform sampler2D bloomBlur; uniform sampler2D bgImage; uniform sampler2D rawBright;
+uniform bool u_has_raw_bright;
 uniform float u_glow_int; uniform bool u_use_bg; 
 uniform float u_gamma; uniform float u_bg_gamma; 
 uniform float u_bg_img_alpha; uniform vec4 u_bg_color;
@@ -1631,6 +1711,7 @@ uniform bool u_is_rendering_alpha;
 void main() {             
     vec4 pt = texture(scene, TexCoords);      
     vec4 blur = texture(bloomBlur, TexCoords);
+    vec4 rb = u_has_raw_bright ? texture(rawBright, TexCoords) : pt;
     
     vec3 bgRgb = pow(max(u_bg_color.rgb, 0.0), vec3(1.0 / max(u_bg_gamma, 0.1)));
     float bgAlpha = u_bg_color.a;
@@ -1675,15 +1756,31 @@ void main() {
             bgAlpha = bgAlpha + imgA * (1.0 - bgAlpha);
         }
     }
+
+    // Part A-1: 일반 3D 미디어/솔리드(colorBuffers[1] 발광 기여 0)와 발광 파티클 색공간 완전 분리
+    // 비발광 픽셀은 Chromatic Shift / White-Hot Rim / Silk 감쇠 없이 원본 RGB를 1:1 색정확도로 패스스루
+    float nonEmissiveAlpha = clamp(pt.a - rb.a, 0.0, 1.0);
+    if (nonEmissiveAlpha > 0.0005) {
+        vec3 nonEmissivePremul = max(pt.rgb - rb.rgb, vec3(0.0));
+        vec3 exactMediaRgb = clamp(nonEmissivePremul / max(nonEmissiveAlpha, 0.0001), 0.0, 1.0);
+        bgRgb = mix(bgRgb, exactMediaRgb, nonEmissiveAlpha);
+        bgAlpha = clamp(bgAlpha + nonEmissiveAlpha * (1.0 - bgAlpha), 0.0, 1.0);
+    }
     
     float invGamma = 1.0 / max(u_gamma, 0.1);
-    float overlapDensity = pt.a;
+    float overlapDensity = max(rb.a, 0.0);
+    bool hasMediaBelow = (nonEmissiveAlpha > 0.0005);
+    vec4 emSrc = hasMediaBelow ? rb : pt;
     
-    vec3 straightPt = overlapDensity > 0.0001 ? clamp(pt.rgb / overlapDensity, 0.0, 1.0) : vec3(0.0);
-    straightPt = pow(straightPt, vec3(invGamma));
+    vec3 straightPt = overlapDensity > 0.0001 ? clamp(emSrc.rgb / max(hasMediaBelow ? overlapDensity : pt.a, 0.0001), 0.0, 1.0) : vec3(0.0);
+    if (overlapDensity > 0.0001) {
+        straightPt = pow(straightPt, vec3(invGamma));
+    }
     
     vec3 straightBlur = blur.a > 0.0001 ? clamp(blur.rgb / blur.a, 0.0, 1.0) : straightPt;
-    straightBlur = pow(straightBlur, vec3(invGamma));
+    if (blur.a > 0.0001) {
+        straightBlur = pow(straightBlur, vec3(invGamma));
+    }
 
     float blurOpacity = (u_glow_mode == 4) ? (1.0 - exp(-blur.a * 0.85)) : clamp(blur.a, 0.0, 1.0);
     float glowEnergy = blurOpacity * u_glow_int;
@@ -1694,8 +1791,13 @@ void main() {
 
     vec3 finalColor = shadowedBg;
     float finalAlpha = baseAlpha;
-    
-    if (u_glow_mode == 1) {
+
+    if (overlapDensity <= 0.0001 && glowEnergy <= 0.0001) {
+        // 발광 파티클 및 블룸 기여가 전혀 없는 순수 미디어/배경 픽셀: 1:1 무왜곡 패스스루
+        finalColor = bgRgb * bgAlpha;
+        finalAlpha = bgAlpha;
+    }
+    else if (u_glow_mode == 1) {
         float coreAlpha = clamp(1.0 - exp(-overlapDensity * 0.9), 0.0, 1.0);
         vec3 baseImage = mix(shadowedBg, straightPt, coreAlpha);
         vec3 glow = straightBlur * glowEnergy;
@@ -1901,8 +2003,8 @@ uniform float u_shadowlets_opacity;
 uniform float u_shadowlets_radius;
 uniform vec3  u_shadowlets_color;
 uniform sampler2D u_shadow_map_tex;
-uniform mat4  u_light_view_proj;
-uniform int   u_shadow_light_idx;
+uniform mat4  u_light_view_proj[4];
+uniform int   u_shadow_light_mask;
 uniform bool  u_shadow_map_ready;
 
 uniform mat4  u_view;
@@ -1959,17 +2061,24 @@ float shadowletNoise3Dm(vec3 p) {
                mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
 }
 
-float sampleShadowMapPCF_M(vec3 worldPos, float shadowRadius) {
-    vec4 lsClip = u_light_view_proj * vec4(worldPos, 1.0);
+float sampleShadowMapPCF_M(vec3 worldPos, float shadowRadius, int lightIdx) {
+    vec4 lsClip = u_light_view_proj[lightIdx] * vec4(worldPos, 1.0);
     if (lsClip.w <= 0.001) return 0.0;
     vec3 proj = (lsClip.xyz / lsClip.w) * 0.5 + 0.5;
     if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 0.0;
-    vec2 texelSize = (1.0 / vec2(textureSize(u_shadow_map_tex, 0))) * clamp(shadowRadius / 180.0, 0.75, 3.0);
-    float bias = 0.0018;
+    vec2 atlasDim = max(vec2(textureSize(u_shadow_map_tex, 0)), vec2(2.0));
+    vec2 quadOff = vec2(float(lightIdx & 1) * 0.5, float(lightIdx >> 1) * 0.5);
+    vec2 halfTexel = 0.5 / atlasDim;
+    vec2 uvMin = quadOff + halfTexel;
+    vec2 uvMax = quadOff + vec2(0.5) - halfTexel;
+    vec2 baseUv = clamp(quadOff + proj.xy * 0.5, uvMin, uvMax);
+    vec2 texelSize = (1.0 / atlasDim) * clamp(shadowRadius / 180.0, 0.75, 3.0);
+    float bias = 0.0020;
     float occSum = 0.0;
     for (int ox = -1; ox <= 1; ++ox) {
         for (int oy = -1; oy <= 1; ++oy) {
-            float mapD = textureLod(u_shadow_map_tex, proj.xy + vec2(ox, oy) * texelSize, 0.0).r;
+            vec2 suv = clamp(baseUv + vec2(ox, oy) * texelSize, uvMin, uvMax);
+            float mapD = textureLod(u_shadow_map_tex, suv, 0.0).r;
             float diff = proj.z - mapD;
             if (diff > bias) occSum += smoothstep(bias, bias + 0.025, diff);
         }
@@ -2049,8 +2158,8 @@ void main() {
             }
             float occ = 0.0;
             if (u_shadowlets_enabled && u_shadowlets_opacity > 0.001) {
-                if (u_shadow_map_ready && li == u_shadow_light_idx) {
-                    occ = sampleShadowMapPCF_M(worldP, shRad);
+                if (u_shadow_map_ready && ((u_shadow_light_mask & (1 << li)) != 0)) {
+                    occ = sampleShadowMapPCF_M(worldP, shRad, li);
                 } else {
                     vec3 relFromCenter = worldP - layerCenterWorld;
                     float projDepth = dot(relFromCenter, lightToP);
@@ -2161,6 +2270,11 @@ uniform float u_particle_feather;
 uniform sampler2D u_sprite_tex;
 uniform bool  u_has_sprite_tex;
 uniform float u_layer_glow_weight;
+uniform int   u_sprite_grid_cols;
+uniform int   u_sprite_grid_rows;
+uniform float u_sprite_anim_fps;
+uniform int   u_sprite_time_mode;
+uniform float u_sprite_time_sec;
 
 in vec4  vColor;
 in float vCoc;
@@ -2170,6 +2284,30 @@ in vec2  vLocalPx;
 in float vRadiusPx;
 in float vStreakLenPx;
 flat in int vMbSamples;
+
+vec2 mapSpriteSheetUvM(vec2 localUv, float randSeed) {
+    int cols = max(u_sprite_grid_cols, 1);
+    int rows = max(u_sprite_grid_rows, 1);
+    int totalFrames = cols * rows;
+    if (totalFrames <= 1) return localUv;
+    float fps = max(u_sprite_anim_fps, 0.01);
+    float frameF = 0.0;
+    if (u_sprite_time_mode == 1) {
+        frameF = clamp(floor(max(u_sprite_time_sec, 0.0) * fps), 0.0, float(totalFrames - 1));
+    } else if (u_sprite_time_mode == 2) {
+        frameF = floor(clamp(randSeed, 0.0, 0.9999) * float(totalFrames));
+    } else if (u_sprite_time_mode == 3) {
+        float startF = floor(clamp(randSeed, 0.0, 0.9999) * float(totalFrames));
+        frameF = mod(startF + floor(max(u_sprite_time_sec, 0.0) * fps), float(totalFrames));
+    } else {
+        frameF = mod(floor(max(u_sprite_time_sec, 0.0) * fps), float(totalFrames));
+    }
+    int fi = clamp(int(frameF), 0, totalFrames - 1);
+    int col = fi % cols;
+    int row = fi / cols;
+    vec2 cellSize = vec2(1.0 / float(cols), 1.0 / float(rows));
+    return (vec2(float(col), float(row)) + clamp(localUv, 0.0, 1.0)) * cellSize;
+}
 
 float vhash21m(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -2227,7 +2365,8 @@ void evalParticleTap(vec2 centered, int effType, float feather, float bokehSoft,
     } else if (effType == 5) {
         vec2 suv = rcoord + vec2(0.5);
         if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) return;
-        vec4 tex = texture(u_sprite_tex, suv);
+        vec2 sheetUv = mapSpriteSheetUvM(suv, vRandSeed);
+        vec4 tex = texture(u_sprite_tex, sheetUv);
         outRgb = vColor.rgb * tex.rgb;
         outAlpha = tex.a;
     } else {
@@ -3081,6 +3220,7 @@ struct ComputeUniformLocs {
 
 struct ParticleUniformLocs {
     GLint u_sprite_tex = -1, u_has_sprite_tex = -1, u_particle_type = -1, u_particle_feather = -1;
+    GLint u_sprite_grid_cols = -1, u_sprite_grid_rows = -1, u_sprite_anim_fps = -1, u_sprite_time_mode = -1, u_sprite_time_sec = -1;
     GLint u_particle_size_random = -1, u_particle_opacity_random = -1, u_particle_rotation = -1, u_particle_rot_random = -1;
     GLint u_layer_glow_weight = -1, u_ortho_blend = -1, u_pt_size = -1, u_core_ratio = -1, u_color = -1;
     GLint u_lmap_color_mix = -1, u_lmap_size_en = -1, u_audio_opacity_en = -1;
@@ -3096,11 +3236,12 @@ struct ParticleUniformLocs {
     GLint u_light_enabled = -1, u_light_type = -1, u_light_pos = -1, u_light_target = -1;
     GLint u_light_color = -1, u_light_intensity = -1, u_light_falloff = -1, u_light_cone = -1, u_light_feather = -1;
     GLint u_shadowlets_enabled = -1, u_shadowlets_opacity = -1, u_shadowlets_radius = -1, u_shadowlets_color = -1;
-    GLint u_shadow_map_tex = -1, u_light_view_proj = -1, u_shadow_light_idx = -1, u_shadow_map_ready = -1;
+    GLint u_shadow_map_tex = -1, u_light_view_proj = -1, u_shadow_light_mask = -1, u_shadow_map_ready = -1;
 };
 
 struct QuadParticleUniformLocs {
     GLint u_sprite_tex = -1, u_has_sprite_tex = -1, u_particle_feather = -1, u_layer_glow_weight = -1;
+    GLint u_sprite_grid_cols = -1, u_sprite_grid_rows = -1, u_sprite_anim_fps = -1, u_sprite_time_mode = -1, u_sprite_time_sec = -1;
     GLint u_polygon_orient_to_camera = -1, u_polygon_double_sided_lighting = -1;
     GLint u_pt_rot = -1, u_pt_rot_rand = -1, u_pt_rot_speed = -1, u_time_sec = -1;
     GLint u_motion_blur_enabled = -1, u_motion_blur_shutter = -1, u_motion_blur_samples = -1, u_frame_dt_sec = -1;
@@ -3120,11 +3261,12 @@ struct QuadParticleUniformLocs {
     GLint u_light_enabled = -1, u_light_type = -1, u_light_pos = -1, u_light_target = -1;
     GLint u_light_color = -1, u_light_intensity = -1, u_light_falloff = -1, u_light_cone = -1, u_light_feather = -1;
     GLint u_shadowlets_enabled = -1, u_shadowlets_opacity = -1, u_shadowlets_radius = -1, u_shadowlets_color = -1;
-    GLint u_shadow_map_tex = -1, u_light_view_proj = -1, u_shadow_light_idx = -1, u_shadow_map_ready = -1;
+    GLint u_shadow_map_tex = -1, u_light_view_proj = -1, u_shadow_light_mask = -1, u_shadow_map_ready = -1;
 };
 
 struct MotionBlurUniformLocs {
     GLint u_sprite_tex = -1, u_has_sprite_tex = -1, u_particle_type = -1, u_particle_feather = -1;
+    GLint u_sprite_grid_cols = -1, u_sprite_grid_rows = -1, u_sprite_anim_fps = -1, u_sprite_time_mode = -1, u_sprite_time_sec = -1;
     GLint u_particle_size_random = -1, u_particle_opacity_random = -1, u_particle_rotation = -1, u_particle_rot_random = -1;
     GLint u_layer_glow_weight = -1, u_ortho_blend = -1, u_pt_size = -1, u_core_ratio = -1, u_color = -1;
     GLint u_lmap_color_mix = -1, u_lmap_size_en = -1, u_audio_opacity_en = -1;
@@ -3141,7 +3283,7 @@ struct MotionBlurUniformLocs {
     GLint u_light_enabled = -1, u_light_type = -1, u_light_pos = -1, u_light_target = -1;
     GLint u_light_color = -1, u_light_intensity = -1, u_light_falloff = -1, u_light_cone = -1, u_light_feather = -1;
     GLint u_shadowlets_enabled = -1, u_shadowlets_opacity = -1, u_shadowlets_radius = -1, u_shadowlets_color = -1;
-    GLint u_shadow_map_tex = -1, u_light_view_proj = -1, u_shadow_light_idx = -1, u_shadow_map_ready = -1;
+    GLint u_shadow_map_tex = -1, u_light_view_proj = -1, u_shadow_light_mask = -1, u_shadow_map_ready = -1;
 };
 
 struct ShadowMapUniformLocs {
@@ -3184,7 +3326,7 @@ struct BlurUniformLocs {
 };
 
 struct CompositeUniformLocs {
-    GLint scene = -1, bloomBlur = -1, bgImage = -1;
+    GLint scene = -1, bloomBlur = -1, bgImage = -1, rawBright = -1, u_has_raw_bright = -1;
     GLint u_glow_mode = -1, u_glow_int = -1, u_gamma = -1, u_bg_gamma = -1;
     GLint u_use_bg = -1, u_bg_img_alpha = -1, u_bg_color = -1, u_bg_uv_min = -1, u_bg_uv_max = -1;
     GLint u_shadow_opacity = -1, u_white_hot_mix = -1, u_chroma_shift = -1;
@@ -3258,6 +3400,8 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
 
     auto gp = [&](const char* n) { return glGetUniformLocation(partProg, n); };
     g_PartLoc.u_sprite_tex = gp("u_sprite_tex"); g_PartLoc.u_has_sprite_tex = gp("u_has_sprite_tex");
+    g_PartLoc.u_sprite_grid_cols = gp("u_sprite_grid_cols"); g_PartLoc.u_sprite_grid_rows = gp("u_sprite_grid_rows");
+    g_PartLoc.u_sprite_anim_fps = gp("u_sprite_anim_fps"); g_PartLoc.u_sprite_time_mode = gp("u_sprite_time_mode"); g_PartLoc.u_sprite_time_sec = gp("u_sprite_time_sec");
     g_PartLoc.u_particle_type = gp("u_particle_type"); g_PartLoc.u_particle_feather = gp("u_particle_feather");
     g_PartLoc.u_particle_size_random = gp("u_particle_size_random"); g_PartLoc.u_particle_opacity_random = gp("u_particle_opacity_random");
     g_PartLoc.u_particle_rotation = gp("u_particle_rotation"); g_PartLoc.u_particle_rot_random = gp("u_particle_rot_random");
@@ -3285,10 +3429,12 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
     g_PartLoc.u_shadowlets_enabled = gp("u_shadowlets_enabled"); g_PartLoc.u_shadowlets_opacity = gp("u_shadowlets_opacity");
     g_PartLoc.u_shadowlets_radius = gp("u_shadowlets_radius"); g_PartLoc.u_shadowlets_color = gp("u_shadowlets_color");
     g_PartLoc.u_shadow_map_tex = gp("u_shadow_map_tex"); g_PartLoc.u_light_view_proj = gp("u_light_view_proj");
-    g_PartLoc.u_shadow_light_idx = gp("u_shadow_light_idx"); g_PartLoc.u_shadow_map_ready = gp("u_shadow_map_ready");
+    g_PartLoc.u_shadow_light_mask = gp("u_shadow_light_mask"); g_PartLoc.u_shadow_map_ready = gp("u_shadow_map_ready");
 
     auto gq = [&](const char* n) { return glGetUniformLocation(quadProg, n); };
     g_QuadLoc.u_sprite_tex = gq("u_sprite_tex"); g_QuadLoc.u_has_sprite_tex = gq("u_has_sprite_tex");
+    g_QuadLoc.u_sprite_grid_cols = gq("u_sprite_grid_cols"); g_QuadLoc.u_sprite_grid_rows = gq("u_sprite_grid_rows");
+    g_QuadLoc.u_sprite_anim_fps = gq("u_sprite_anim_fps"); g_QuadLoc.u_sprite_time_mode = gq("u_sprite_time_mode"); g_QuadLoc.u_sprite_time_sec = gq("u_sprite_time_sec");
     g_QuadLoc.u_particle_feather = gq("u_particle_feather"); g_QuadLoc.u_layer_glow_weight = gq("u_layer_glow_weight");
     g_QuadLoc.u_polygon_orient_to_camera = gq("u_polygon_orient_to_camera");
     g_QuadLoc.u_polygon_double_sided_lighting = gq("u_polygon_double_sided_lighting");
@@ -3320,10 +3466,12 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
     g_QuadLoc.u_shadowlets_enabled = gq("u_shadowlets_enabled"); g_QuadLoc.u_shadowlets_opacity = gq("u_shadowlets_opacity");
     g_QuadLoc.u_shadowlets_radius = gq("u_shadowlets_radius"); g_QuadLoc.u_shadowlets_color = gq("u_shadowlets_color");
     g_QuadLoc.u_shadow_map_tex = gq("u_shadow_map_tex"); g_QuadLoc.u_light_view_proj = gq("u_light_view_proj");
-    g_QuadLoc.u_shadow_light_idx = gq("u_shadow_light_idx"); g_QuadLoc.u_shadow_map_ready = gq("u_shadow_map_ready");
+    g_QuadLoc.u_shadow_light_mask = gq("u_shadow_light_mask"); g_QuadLoc.u_shadow_map_ready = gq("u_shadow_map_ready");
 
     auto gm = [&](const char* n) { return glGetUniformLocation(mbProg, n); };
     g_MbLoc.u_sprite_tex = gm("u_sprite_tex"); g_MbLoc.u_has_sprite_tex = gm("u_has_sprite_tex");
+    g_MbLoc.u_sprite_grid_cols = gm("u_sprite_grid_cols"); g_MbLoc.u_sprite_grid_rows = gm("u_sprite_grid_rows");
+    g_MbLoc.u_sprite_anim_fps = gm("u_sprite_anim_fps"); g_MbLoc.u_sprite_time_mode = gm("u_sprite_time_mode"); g_MbLoc.u_sprite_time_sec = gm("u_sprite_time_sec");
     g_MbLoc.u_particle_type = gm("u_particle_type"); g_MbLoc.u_particle_feather = gm("u_particle_feather");
     g_MbLoc.u_particle_size_random = gm("u_particle_size_random"); g_MbLoc.u_particle_opacity_random = gm("u_particle_opacity_random");
     g_MbLoc.u_particle_rotation = gm("u_particle_rotation"); g_MbLoc.u_particle_rot_random = gm("u_particle_rot_random");
@@ -3351,7 +3499,7 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
     g_MbLoc.u_shadowlets_enabled = gm("u_shadowlets_enabled"); g_MbLoc.u_shadowlets_opacity = gm("u_shadowlets_opacity");
     g_MbLoc.u_shadowlets_radius = gm("u_shadowlets_radius"); g_MbLoc.u_shadowlets_color = gm("u_shadowlets_color");
     g_MbLoc.u_shadow_map_tex = gm("u_shadow_map_tex"); g_MbLoc.u_light_view_proj = gm("u_light_view_proj");
-    g_MbLoc.u_shadow_light_idx = gm("u_shadow_light_idx"); g_MbLoc.u_shadow_map_ready = gm("u_shadow_map_ready");
+    g_MbLoc.u_shadow_light_mask = gm("u_shadow_light_mask"); g_MbLoc.u_shadow_map_ready = gm("u_shadow_map_ready");
 
     auto gs = [&](const char* n) { return glGetUniformLocation(shadowProg, n); };
     g_ShadowLoc.u_light_view_proj = gs("u_light_view_proj"); g_ShadowLoc.u_pt_size = gs("u_pt_size");
@@ -3409,6 +3557,7 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
 
     auto gpo = [&](const char* n) { return glGetUniformLocation(postProg, n); };
     g_PostLoc.scene = gpo("scene"); g_PostLoc.bloomBlur = gpo("bloomBlur"); g_PostLoc.bgImage = gpo("bgImage");
+    g_PostLoc.rawBright = gpo("rawBright"); g_PostLoc.u_has_raw_bright = gpo("u_has_raw_bright");
     g_PostLoc.u_glow_mode = gpo("u_glow_mode"); g_PostLoc.u_glow_int = gpo("u_glow_int");
     g_PostLoc.u_gamma = gpo("u_gamma"); g_PostLoc.u_bg_gamma = gpo("u_bg_gamma");
     g_PostLoc.u_use_bg = gpo("u_use_bg"); g_PostLoc.u_bg_img_alpha = gpo("u_bg_img_alpha");

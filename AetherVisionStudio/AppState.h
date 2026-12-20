@@ -123,8 +123,21 @@ inline float u_form_sphere_radius = 220.0f;
 inline float u_form_sphere_hollow = 1.0f;    // 0.0 = 속이 찬 볼륨 구체 ~ 1.0 = 표면 껍질
 inline float u_form_strings_density = 4.0f;  // 1.0 ~ 16.0 (스트링 축 방향 밀집도)
 inline int u_form_strings_axis = 0;          // 0: X축 스트링, 1: Z축 스트링
+enum ObjSampleMode {
+	OBJ_SAMPLE_VERTICES = 0,
+	OBJ_SAMPLE_EDGES = 1,
+	OBJ_SAMPLE_SURFACE = 2
+};
+
 inline std::string u_obj_file_path = "";
 inline float u_obj_scale = 260.0f;           // 정규화된 .obj 모델 크기 배율
+inline int   u_obj_sample_mode = OBJ_SAMPLE_VERTICES;
+inline int   u_obj_surface_count = 30000;
+inline bool  u_obj_sequence_enabled = false;
+inline float u_obj_sequence_fps = 24.0f;
+inline bool  u_obj_sequence_loop = true;
+inline int   g_ObjSequenceCount = 0;
+inline int   g_ObjSequenceCurFrame = 0;
 
 // 기존 Transform & Space 식별자와의 1:1 호환 참조 (오토메이션·직렬화 주소 통일)
 inline int& particles_x = u_form_particles_x;
@@ -435,9 +448,21 @@ inline float u_particle_size_random = 0.0f;     // 0.0 ~ 1.0
 inline float u_particle_opacity_random = 0.0f;  // 0.0 ~ 1.0
 inline float u_particle_rotation = 0.0f;        // -360.0 ~ 360.0 deg
 inline float u_particle_rot_random = 0.0f;      // 0.0 ~ 1.0
+enum SpriteTimeMode {
+	SPRITE_TIME_LOOP = 0,
+	SPRITE_TIME_ONCE = 1,
+	SPRITE_TIME_RANDOM_STILL = 2,
+	SPRITE_TIME_RANDOM_LOOP = 3
+};
+
 inline std::string u_sprite_file_path = "";
 inline GLuint customSpriteTexture = 0;
 inline int   customSpriteTexW = 0, customSpriteTexH = 0;
+inline int   u_sprite_grid_cols = 1;            // 1 ~ 16
+inline int   u_sprite_grid_rows = 1;            // 1 ~ 16
+inline float u_sprite_anim_fps = 24.0f;         // 1.0 ~ 60.0
+inline int   u_sprite_time_mode = SPRITE_TIME_LOOP;
+inline bool  u_sprite_is_video = false;
 
 // 7단계-A: 3D 회전 Textured Polygon (Instanced Quad) 전용 3축 회전/자전/조명 파라미터
 inline float u_pt_rot_x = 0.0f;                 // -360.0 ~ 360.0 deg
@@ -907,6 +932,12 @@ inline float u_media_uv_max[2] = { 1.0f, 1.0f };
 inline float u_media_time_offset = 0.0f;
 inline bool  u_media_loop = true;
 inline float u_media_playback_speed = 1.0f;
+inline bool  u_media_reverse = false;
+inline float u_media_orig_duration_sec = 0.0f;
+
+// 고급 모드 (파라미터 입력 최솟값/최댓값 제한 해제 — 기본값 false, 첫 활성화 시 경고 모달 표시)
+inline bool  u_advanced_mode = false;
+inline bool  g_ShowAdvancedModeConfirmModal = false;
 
 // ====================================================================================
 // --- 11단계: 레이어별 모듈형 이펙트 파이프라인 (Modular Per-Layer Effect Stack) ---
@@ -1080,6 +1111,8 @@ struct FormLayer {
 	float mediaTimeOffset = 0.0f;
 	bool  mediaLoop = true;
 	float mediaPlaybackSpeed = 1.0f;
+	bool  mediaReverse = false;
+	float mediaOrigDurationSec = 0.0f;
 
 	// 11단계: 레이어별 모듈형 이펙트 스택 (Modular Per-Layer Effect Stack)
 	std::vector<LayerEffect> effects;
@@ -1098,8 +1131,13 @@ struct FormLayer {
 	float stringTaperCurve = 1.5f;
 	std::string objFilePath = "";
 	float objScale = 260.0f;
+	int   objSampleMode = OBJ_SAMPLE_VERTICES;
+	int   objSurfaceCount = 30000;
+	bool  objSequenceEnabled = false;
+	float objSequenceFps = 24.0f;
+	bool  objSequenceLoop = true;
 
-	// Particle Type & Shape (+ 7단계 3D Textured Polygon 회전/조명)
+	// Particle Type & Shape (+ 7단계 3D Textured Polygon 회전/조명 + 3단계 Animated Sprite)
 	float ptSize = 2.0f;
 	float coreRatio = 0.5f;
 	int   particleType = PARTICLE_SPHERE;
@@ -1114,6 +1152,11 @@ struct FormLayer {
 	bool  polygonOrientToCamera = false;
 	bool  polygonDoubleSidedLighting = true;
 	std::string spriteFilePath = "";
+	int   spriteGridCols = 1;
+	int   spriteGridRows = 1;
+	float spriteAnimFps = 24.0f;
+	int   spriteTimeMode = SPRITE_TIME_LOOP;
+	bool  spriteIsVideo = false;
 
 	// 7단계-B: Quick Maps (Over X / Y / Z)
 	QuickMapState quickMap;
@@ -1235,6 +1278,15 @@ struct FormLayerGpuCache {
 	GLuint objVertexSSBO = 0;
 	int    objVertexCount = 0;
 	std::string loadedObjPath = "";
+	int    loadedObjSampleMode = -1;
+	int    loadedObjSurfaceCount = -1;
+	bool   loadedObjSeqEnabled = false;
+	std::vector<std::string> objSeqPaths;
+	int    objSeqCurFrame = -1;
+	bool   objSeqHasNormBounds = false;
+	float  objSeqNormCx = 0.0f, objSeqNormCy = 0.0f, objSeqNormCz = 0.0f, objSeqNormInvE = 1.0f;
+	std::unordered_map<int, std::vector<float>> objSeqFrameCache;
+	std::vector<int> objSeqCacheOrder;
 	GLuint lmapTex = 0;
 	int    lmapW = 0, lmapH = 0;
 	std::string loadedLmapPath = "";
@@ -1617,6 +1669,11 @@ struct VideoStreamDecoderState {
 	double lastTargetSec = -999.0;
 	bool   hasUploadedFrame = false;
 
+	// 역재생(Reverse Playback) 전용 바운디드 GOP 청크 프레임 캐시 (메모리 안전 상한 내 부드러운 60fps 역재생)
+	std::vector<std::vector<uint8_t>> revChunkFrames;
+	double revChunkStartSec = -1.0;
+	double revChunkStepSec = 0.0;
+
 	void ClosePipe() {
 		if (hProc) {
 			TerminateProcess(hProc, 0);
@@ -1637,6 +1694,9 @@ struct VideoStreamDecoderState {
 			tex = 0;
 		}
 		frameBuf.clear();
+		revChunkFrames.clear();
+		revChunkStartSec = -1.0;
+		revChunkStepSec = 0.0;
 		hasUploadedFrame = false;
 		lastTargetSec = -999.0;
 	}
@@ -2265,6 +2325,7 @@ struct PlaylistClip {
 	float startTimeSec = 0.0f;
 	float durationSec = 16.0f;
 	float sourceOffsetSec = 0.0f;
+	float origMediaDurationSec = 0.0f;
 	float gain = 1.0f;
 	bool muted = false;
 	ImU32 color = IM_COL32(60, 150, 220, 255);
@@ -2430,7 +2491,9 @@ inline GLuint fxGlowTempFBO[2] = { 0, 0 }, fxGlowTempTex[2] = { 0, 0 };
 inline int current_fx_fbo_w = 0, current_fx_fbo_h = 0;
 inline GLuint exportFBO = 0, exportTex = 0, depthRBO = 0;
 inline GLuint shadowMapFBO = 0, shadowMapDepthTex = 0;
-inline constexpr int SHADOW_MAP_SIZE = 512;
+inline constexpr int SHADOW_QUAD_SIZE = 512;
+inline constexpr int SHADOW_ATLAS_SIZE = 1024; // 2x2 Atlas (4x 512x512 quadrants for Light 0..3)
+inline constexpr int SHADOW_MAP_SIZE = SHADOW_ATLAS_SIZE;
 inline int current_fbo_w = 0, current_fbo_h = 0;
 inline float global_time_val = 0.0f;
 inline bool space_pressed_last_frame = false;

@@ -425,6 +425,31 @@
    - `AutomatableParamDesc` O(1) 해시 맵 조회(`g_AutomatableParamByNameMap`/`PtrMap`), `ParamExpression::cachedGlobalPtr` 기반 무할당 슬라이더 조회(`GetParamModEval`, `FindParamExpressionByPtr`), `DrawStudioButton`/`DrawStudioKnob`의 `FindRenderedTextEnd` 무할당 렌더링, `ApplyMagneticSnap`/`renderCompStack` 정적 재사용 버퍼로 매 프레임 힙 할당 제거.
    - `DeleteActiveFormLayer()` 및 `DeletePreComp()`에 `CleanupOrphanedBindingsForLayer()`를 통합해 삭제된 레이어/컴프의 오토메이션 클립·모듈레이션 라우트·표현식·비디오 디코더·Pre-Comp 참조가 고아 상태로 남지 않도록 정리.
 
+### AA. 미디어 색정확도 복원, 3D Transform 통일, 비디오 배속/역재생, 파라미터 클램핑 & 고급 모드, 3단계 Form 엔진 완성
+1. **Part A-1 — `LAYER_MEDIA` 원본 색정확도 1:1 복원 (`Shaders.h`, `AudioEngine.h`, `main.cpp`):**
+   - `LAYER_MEDIA` 및 `LAYER_SOLID` 신규 생성 시 기본 `blendMode = LAYER_BLEND_ALPHA`, `glowWeight = 0.0f`로 설정해 일반 사진·영상이 불필요하게 `Additive` 가산되거나 글로우 버퍼(`colorBuffers[1]`)로 흘러 들어가는 문제 차단.
+   - `compositeFragSrc`에 비블러 발광 버퍼(`rawBright`, `GL_TEXTURE3`) 샘플링을 도입해 비발광 픽셀(`pt.a - rb.a`)을 `Chromatic Shift` / `White-Hot Rim` / `3D Translucent Silk` 알파 감쇠 없이 원본 RGB **1:1 무왜곡 패스스루**로 분리 합성하고, 발광 파티클과 광학 블룸은 그 위에 정상 합성.
+   - `MediaAssetCache` 이미지/비디오 텍스처 업로드 시 `GL_RGBA8`/`GL_RGB8`, `GL_LINEAR_MIPMAP_LINEAR` + `glGenerateMipmap`(이미지), `GL_LINEAR`, `GL_CLAMP_TO_EDGE`, `GL_UNPACK_ALIGNMENT = 1` 정합 유지.
+2. **Part A-2 — 전역 `Scene Transform & Projection` 제거 및 레이어·카메라 중심 표준 3D 구조 통일 (`GuiPanels.h`, `AudioEngine.h`, `main.cpp`):**
+   - Inspector Tab 0의 구형 전역 `Scene Transform & Projection` 섹션을 제거하고 `ComputeSceneBaseMatrix()`를 항등 행렬(Identity)로 통일(구버전 `.avproj`에 저장된 전역 오프셋이 있을 경우 로드 시 최상위 레이어 `Layer 3D Transform`으로 안전 이관).
+   - 투영 전환(`Persp <-> Ortho`) 슬라이더를 Tab 3 `3D Camera & Depth of Field` 섹션의 `Lens, Projection & Clipping`으로 통합.
+3. **Part A-3 — 비디오 클립 임의 길이 조절 잠금 + 배속(Playback Speed) & 역재생(Reverse Playback) (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`):**
+   - 타임라인 `findClipEdgeHit()`에서 `CLIP_VIDEO`의 좌/우 리사이즈 핸들을 비활성화해 원본 길이와 배속(`durationSec = origMediaDurationSec / speed`)으로 클립 길이가 정확히 자동 결정되도록 구현(이동·분할·뮤트는 정상 유지).
+   - `FormLayer::mediaPlaybackSpeed`(`0.1x ~ 8.0x`), `mediaReverse`, `mediaOrigDurationSec` 및 `PlaylistClip::origMediaDurationSec` 추가(`.avproj` 저장/불러오기 및 Undo/Redo 지원). Inspector `LAYER_MEDIA` 속성과 타임라인 비디오 클립 우클릭 메뉴 양쪽에서 배속 프리셋(`0.25x`/`0.5x`/`1x`/`1.5x`/`2x`/`4x`), 슬라이더, 역재생 토글 제공 및 즉시 클립 길이 동기화(`SyncVideoClipDurationsForLayer`).
+   - `UpdateAndGetMediaLayerTexture()`에 역재생 전용 바운디드 GOP 청크 프레임 캐시(최대 64MB / 36프레임)를 구현해 실시간 프리뷰와 오프라인 Export 모두에서 끊김 없고 프레임 정확한 역재생 보장.
+4. **Part A-4 — 파라미터 자동 클램핑 & 고급 모드(`Advanced Mode`) + 경고 모달 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - 기본 모드(`u_advanced_mode == false`, `aethervision_settings.ini` 저장)에서 `SliderFloatAuto` 및 모든 슬라이더/드래그/수치 입력에 `ImGuiSliderFlags_AlwaysClamp` + `std::clamp`를 적용해 `Ctrl+클릭` 직접 입력 시 최솟값/최댓값 범위로 자동 보정.
+   - 상단 `Settings` 메뉴 및 `Export & Perf` 탭에 `고급 모드 (파라미터 입력 제한 해제)` 토글을 배치하고, `OFF -> ON` 전환 시 한/영 경고 확인 모달(`Advanced Mode Warning`)을 표시하며, 활성 상태에서는 상단 메뉴바에 `[ADV]` 배지 표시(내부 하드웨어 크래시 방지 하한선은 상시 유지).
+5. **Part B-1 — 3단계: Animated Sprite (스프라이트 시트 & 비디오 스프라이트) (`AppState.h`, `Shaders.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `PARTICLE_CUSTOM_SPRITE` 및 `PARTICLE_TEXTURED_POLYGON_3D`에 `spriteGridCols`(1~16), `spriteGridRows`(1~16), `spriteAnimFps`(1~60), `spriteTimeMode`(`Loop`/`Play Once`/`Random Still Frame`/`Random Loop Offset`)를 추가하고 `particleProgram`, `particleQuadProgram`, `particleMotionBlurProgram` 3종 셰이더 전체에 파티클별 시트 셀 UV 애니메이션 구현.
+   - `Load Sprite / Video...`에서 `.mp4`/`.mov`/`.webm`/`.avi`/`.mkv` 비디오 파일을 직접 로드해 타임라인 시간 동기화 비디오 스프라이트(`UpdateAndGetSpriteVideoTexture`)로 실시간 재생 및 오프라인 Export 지원.
+6. **Part B-2 — 3단계: `.OBJ` 표면/모서리 균등 분포 및 `.OBJ` 시퀀스 애니메이션 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `ParseAndSampleObjMesh()`를 `v` + `f`(다각형 팬 삼각화, 음수 인덱스 지원) 파서로 고도화해 `0: Vertices Only`, `1: Edges (길이 가중 균등)`, `2: Surface / Faces (삼각형 면적 CDF + 무게중심 좌표 균등)` 3종 분포 모드와 `u_obj_surface_count`(`1,000 ~ MAX_TOTAL_PARTICLES`) 구현.
+   - 번호가 붙은 `.obj` 시퀀스 자동 탐색(`DiscoverObjSequencePaths`), 첫 프레임 기준 통합 정규화 경계(프레임 간 스케일 흔들림 방지), 최대 64프레임 바운디드 RAM 캐시 및 타임라인 동기화 실시간 메쉬 애니메이션(`Load as .OBJ Sequence`, FPS, Loop) 구현.
+7. **Part B-3 — 3단계: 다중 광원 Shadowlets 확장 (2x2 Shadow Map Atlas · 최대 4개 3D 조명 동시 그림자) (`AppState.h`, `Shaders.h`, `main.cpp`):**
+   - 단일 512x512 Shadow Map을 **2x2 Atlas (`1024x1024`, 사분면당 `512x512` = Light 0..3)**로 확장해 추가 텍스처 유닛 소비 없이(`GL_TEXTURE5` 단일 유지) 활성화된 모든 3D 조명(최대 4개)의 그림자를 `GL_SCISSOR_TEST`로 독립 렌더링(비활성 광원 사분면 완전 스킵).
+   - `particleProgram`, `particleQuadProgram`, `particleMotionBlurProgram` 모두에서 `u_light_view_proj[4]`와 `u_shadow_light_mask`를 받아 각 광원 사분면 내부로 엄격히 클램핑된 3x3 PCF Volumetric Shadowlets 감쇠를 동시 평가.
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)

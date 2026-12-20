@@ -1224,10 +1224,17 @@ inline void DrawGlossySliderGrabInt(const char* label, int val, int v_min, int v
     DrawGlossySliderGrabOverlay(label, t, valBuf, std::max(0, v_max - v_min), 0.0f);
 }
 
+inline ImGuiSliderFlags GetParamSliderFlags() {
+    return u_advanced_mode ? ImGuiSliderFlags_None : ImGuiSliderFlags_AlwaysClamp;
+}
+
 inline bool SliderFloatAuto(const char* label, float* v, float v_min, float v_max, float default_val, const char* format = "%.2f", const char* hint = nullptr) {
     const ParamExpression* pExpr = FindParamExpressionByPtr(v);
     float fxReserve = (pExpr && pExpr->enabled) ? 24.0f : 0.0f;
-    bool changed = ImGui::SliderFloat(label, v, v_min, v_max, format);
+    bool changed = ImGui::SliderFloat(label, v, v_min, v_max, format, GetParamSliderFlags());
+    if (changed && !u_advanced_mode) {
+        *v = std::clamp(*v, v_min, v_max);
+    }
     DrawGlossySliderGrabFloat(label, *v, v_min, v_max, format, fxReserve);
     bool ctx_changed = AttachControlContextMenu(label, v, v_min, v_max, default_val, format);
     if (hint) SetHoverHint(hint);
@@ -1525,8 +1532,8 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
 
     ImGui::SameLine(0, 6.0f);
     ImGui::SetNextItemWidth(64.0f);
-    if (ImGui::DragFloat("BPM", &u_bpm, 0.5f, 30.0f, 300.0f, "%.1f")) {
-        u_bpm = std::clamp(u_bpm, 30.0f, 300.0f);
+    if (ImGui::DragFloat("BPM", &u_bpm, 0.5f, 30.0f, 300.0f, "%.1f", GetParamSliderFlags())) {
+        u_bpm = u_advanced_mode ? std::max(1.0f, u_bpm) : std::clamp(u_bpm, 30.0f, 300.0f);
     }
     AttachControlContextMenu("Tempo BPM", &u_bpm, 30.0f, 300.0f, 128.0f, "%.1f BPM");
 
@@ -2426,6 +2433,8 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         for (int cIdx = (int)g_PlaylistClips.size() - 1; cIdx >= 0; --cIdx) {
             const auto& c = g_PlaylistClips[cIdx];
             if (c.trackIdx != trackIdx) continue;
+            // Part A-3: 비디오 클립은 임의 길이 조절(Stretch/Resize) 차단 — 원본 길이 / 배속으로 자동 결정
+            if (c.clipType == CLIP_VIDEO) continue;
             float cx1 = timeToScreenX(c.startTimeSec);
             float cx2 = timeToScreenX(c.startTimeSec + c.durationSec);
             float clipW = std::max(0.0f, cx2 - cx1);
@@ -3723,8 +3732,8 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 ImGui::Separator();
                 float gainPct = c.gain * 100.0f;
                 ImGui::SetNextItemWidth(135.0f);
-                if (ImGui::SliderFloat(Tr("클립 게인##ClipGainCtx", "Clip Gain##ClipGainCtx"), &gainPct, 0.0f, 200.0f, "%.0f%%")) {
-                    c.gain = std::clamp(gainPct * 0.01f, 0.0f, 2.0f);
+                if (ImGui::SliderFloat(Tr("클립 게인##ClipGainCtx", "Clip Gain##ClipGainCtx"), &gainPct, 0.0f, 200.0f, "%.0f%%", GetParamSliderFlags())) {
+                    c.gain = u_advanced_mode ? std::max(0.0f, gainPct * 0.01f) : std::clamp(gainPct * 0.01f, 0.0f, 2.0f);
                     SyncAudioPlaybackSpans();
                 }
                 if (ImGui::IsItemHovered() && io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -3739,6 +3748,53 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             }
             if (c.clipType == CLIP_IMAGE || c.clipType == CLIP_VIDEO) {
                 ImGui::Separator();
+                if (c.clipType == CLIP_VIDEO && c.linkedLayerId > 0) {
+                    FormLayer* linkedL = nullptr;
+                    for (auto& L : g_FormLayers) {
+                        if (L.layerId == c.linkedLayerId) { linkedL = &L; break; }
+                    }
+                    if (linkedL) {
+                        ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("비디오 배속 & 역재생 (Speed / Reverse)", "Video Speed & Reverse"));
+                        auto applyVidSpeed = [&](float newSpd) {
+                            float safeSpd = u_advanced_mode ? std::max(0.05f, newSpd) : std::clamp(newSpd, 0.1f, 8.0f);
+                            linkedL->mediaPlaybackSpeed = safeSpd;
+                            if (active_form_layer_idx >= 0 && active_form_layer_idx < (int)g_FormLayers.size() &&
+                                g_FormLayers[active_form_layer_idx].layerId == linkedL->layerId) {
+                                u_media_playback_speed = safeSpd;
+                            }
+                            SyncVideoClipDurationsForLayer(linkedL->layerId, safeSpd);
+                            SyncActiveCompFromGlobals();
+                        };
+                        const float presets[6] = { 0.25f, 0.5f, 1.0f, 1.5f, 2.0f, 4.0f };
+                        const char* presetLbls[6] = { "0.25x", "0.5x", "1x", "1.5x", "2x", "4x" };
+                        for (int pi = 0; pi < 6; ++pi) {
+                            if (pi > 0) ImGui::SameLine(0, 3.0f);
+                            bool isCur = (std::abs(linkedL->mediaPlaybackSpeed - presets[pi]) < 0.01f);
+                            char pId[32]; snprintf(pId, sizeof(pId), "%s##CtxSpd%d", presetLbls[pi], pi);
+                            if (DrawStudioButton(pId, isCur, ImVec2(38.0f, 20.0f), isCur ? BTN_TRANSPORT : BTN_TOOL)) {
+                                applyVidSpeed(presets[pi]);
+                                RecordUndoHistoryIfChanged();
+                            }
+                        }
+                        ImGui::SetNextItemWidth(175.0f);
+                        float spdVal = linkedL->mediaPlaybackSpeed;
+                        if (ImGui::SliderFloat(Tr("배속##CtxVidSpd", "Speed##CtxVidSpd"), &spdVal, 0.1f, 8.0f, "%.2fx", GetParamSliderFlags())) {
+                            applyVidSpeed(spdVal);
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
+                        bool revVal = linkedL->mediaReverse;
+                        if (ImGui::Checkbox(Tr("역재생 (Reverse Playback)##CtxVidRev", "Reverse Playback##CtxVidRev"), &revVal)) {
+                            linkedL->mediaReverse = revVal;
+                            if (active_form_layer_idx >= 0 && active_form_layer_idx < (int)g_FormLayers.size() &&
+                                g_FormLayers[active_form_layer_idx].layerId == linkedL->layerId) {
+                                u_media_reverse = revVal;
+                            }
+                            SyncActiveCompFromGlobals();
+                            RecordUndoHistoryIfChanged();
+                        }
+                        ImGui::Separator();
+                    }
+                }
                 if (ImGui::MenuItem(Tr("미디어 크롭 / 비율 편집...", "Crop & Fit Media..."))) {
                     SelectSceneLayerForClip(c);
                     show_crop_window = true;
@@ -4645,6 +4701,23 @@ inline void DrawPerformanceSettingsContents(bool inModalPopup) {
         "Sets Windows process scheduling priority class (SetPriorityClass)."));
 
     ImGui::Spacing();
+    ImGui::TextColored(ColU32ToVec4(T.accent), "%s",
+        Tr("고급 파라미터 입력 (Advanced Mode)", "Advanced Parameter Limits"));
+    ImGui::Separator();
+    bool advChk = u_advanced_mode;
+    if (ImGui::Checkbox(Tr("고급 모드 (파라미터 입력 제한 해제)##PerfAdvMode", "Advanced Mode (Unlock Parameter Limits)##PerfAdvMode"), &advChk)) {
+        if (advChk && !u_advanced_mode) {
+            g_ShowAdvancedModeConfirmModal = true;
+        }
+        else if (!advChk && u_advanced_mode) {
+            u_advanced_mode = false;
+            SaveAppSettings();
+        }
+    }
+    SetHoverHint(Tr("기본값 OFF: Ctrl+클릭 직접 입력 시 모든 파라미터가 안전 최솟값/최댓값 범위로 자동 보정됩니다. ON 시 범위 제한이 해제됩니다(첫 활성화 시 경고창 표시).",
+        "Default OFF: Ctrl+Click direct inputs auto-clamp safely to [min, max]. Enabling unlocks out-of-range numeric entry (shows a confirmation warning first)."));
+
+    ImGui::Spacing();
     if (DrawStudioButton(Tr("Balanced 기본값 복원##PerfReset", "Reset Balanced##PerfReset"), false, ImVec2(155, 28), BTN_STATE)) {
         ApplyGpuPerfProfile(1);
         u_vsync_enabled = true;
@@ -4721,17 +4794,26 @@ inline void DrawInspectorBaseFormSection() {
 
         ImGui::Separator();
         bool gridDimChanged = false;
-        if (ImGui::SliderInt(Tr("분할 X (Particles X)##FormPx", "Particles X##FormPx"), &u_form_particles_x, 1, 500)) gridDimChanged = true;
+        if (ImGui::SliderInt(Tr("분할 X (Particles X)##FormPx", "Particles X##FormPx"), &u_form_particles_x, 1, 500, "%d", GetParamSliderFlags())) {
+            u_form_particles_x = u_advanced_mode ? std::max(1, u_form_particles_x) : std::clamp(u_form_particles_x, 1, 500);
+            gridDimChanged = true;
+        }
         DrawGlossySliderGrabInt(Tr("분할 X (Particles X)##FormPx", "Particles X##FormPx"), u_form_particles_x, 1, 500, "%d");
         if (HandleAltClickResetInt(&u_form_particles_x, 100)) gridDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
 
-        if (ImGui::SliderInt(Tr("분할 Y (Particles Y)##FormPy", "Particles Y##FormPy"), &u_form_particles_y, 1, 500)) gridDimChanged = true;
+        if (ImGui::SliderInt(Tr("분할 Y (Particles Y)##FormPy", "Particles Y##FormPy"), &u_form_particles_y, 1, 500, "%d", GetParamSliderFlags())) {
+            u_form_particles_y = u_advanced_mode ? std::max(1, u_form_particles_y) : std::clamp(u_form_particles_y, 1, 500);
+            gridDimChanged = true;
+        }
         DrawGlossySliderGrabInt(Tr("분할 Y (Particles Y)##FormPy", "Particles Y##FormPy"), u_form_particles_y, 1, 500, "%d");
         if (HandleAltClickResetInt(&u_form_particles_y, 100)) gridDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
 
-        if (ImGui::SliderInt(Tr("분할 Z (Particles Z)##FormPz", "Particles Z##FormPz"), &u_form_particles_z, 1, 120)) gridDimChanged = true;
+        if (ImGui::SliderInt(Tr("분할 Z (Particles Z)##FormPz", "Particles Z##FormPz"), &u_form_particles_z, 1, 120, "%d", GetParamSliderFlags())) {
+            u_form_particles_z = u_advanced_mode ? std::max(1, u_form_particles_z) : std::clamp(u_form_particles_z, 1, 120);
+            gridDimChanged = true;
+        }
         DrawGlossySliderGrabInt(Tr("분할 Z (Particles Z)##FormPz", "Particles Z##FormPz"), u_form_particles_z, 1, 120, "%d");
         if (HandleAltClickResetInt(&u_form_particles_z, 3)) gridDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
@@ -4777,12 +4859,18 @@ inline void DrawInspectorBaseFormSection() {
 
         ImGui::Separator();
         bool spDimChanged = false;
-        if (ImGui::SliderInt(Tr("구체 분할 X##SphPx", "Sphere Count X##SphPx"), &u_form_particles_x, 10, 500)) spDimChanged = true;
+        if (ImGui::SliderInt(Tr("구체 분할 X##SphPx", "Sphere Count X##SphPx"), &u_form_particles_x, 10, 500, "%d", GetParamSliderFlags())) {
+            u_form_particles_x = u_advanced_mode ? std::max(1, u_form_particles_x) : std::clamp(u_form_particles_x, 10, 500);
+            spDimChanged = true;
+        }
         DrawGlossySliderGrabInt(Tr("구체 분할 X##SphPx", "Sphere Count X##SphPx"), u_form_particles_x, 10, 500, "%d");
         if (HandleAltClickResetInt(&u_form_particles_x, 300)) spDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
 
-        if (ImGui::SliderInt(Tr("구체 분할 Y##SphPy", "Sphere Count Y##SphPy"), &u_form_particles_y, 10, 500)) spDimChanged = true;
+        if (ImGui::SliderInt(Tr("구체 분할 Y##SphPy", "Sphere Count Y##SphPy"), &u_form_particles_y, 10, 500, "%d", GetParamSliderFlags())) {
+            u_form_particles_y = u_advanced_mode ? std::max(1, u_form_particles_y) : std::clamp(u_form_particles_y, 10, 500);
+            spDimChanged = true;
+        }
         DrawGlossySliderGrabInt(Tr("구체 분할 Y##SphPy", "Sphere Count Y##SphPy"), u_form_particles_y, 10, 500, "%d");
         if (HandleAltClickResetInt(&u_form_particles_y, 300)) spDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
@@ -4793,8 +4881,8 @@ inline void DrawInspectorBaseFormSection() {
     }
     else if (u_base_form_type == FORM_OBJ_MODEL) {
         if (DrawStudioButton(Tr(".OBJ 모델 불러오기...##LoadObjBtn", "Load .OBJ Model...##LoadObjBtn"), false, ImVec2(175.0f, 26.0f), BTN_ACTION,
-            Tr("Wavefront .obj 3D 모델 파일을 불러와 정점 좌표를 파티클 초기 위치로 사용합니다 (드래그 앤 드롭도 지원).",
-               "Load a Wavefront .obj 3D model and use its vertices as particle base positions (drag-and-drop also supported)."), !isDialogOpen)) {
+            Tr("Wavefront .obj 3D 모델 파일을 불러와 정점·모서리·표면 좌표를 파티클 초기 위치로 사용합니다 (번호 시퀀스 및 드래그 앤 드롭 지원).",
+               "Load a Wavefront .obj 3D model and distribute particles over its vertices, edges, or faces (supports numbered sequences & drag-and-drop)."), !isDialogOpen)) {
             RequestOpenFileAsync(10, "Wavefront OBJ Model (*.obj)\0*.obj\0All Files (*.*)\0*.*\0");
         }
         ImGui::Spacing();
@@ -4807,6 +4895,64 @@ inline void DrawInspectorBaseFormSection() {
                 Tr("* .obj 파일을 불러오거나 창에 드래그 앤 드롭하세요 (미로드 시 격자 폴백).",
                    "* Load an .obj file or drag-and-drop it onto the window (falls back to Box Grid until loaded)."));
         }
+
+        const char* objDistKo[] = {
+            "0: 정점만 (Vertices Only)",
+            "1: 모서리 균등 (Edges Uniform)",
+            "2: 표면 면적 균등 (Surface / Faces)"
+        };
+        const char* objDistEn[] = {
+            "0: Vertices Only",
+            "1: Edges (Uniform)",
+            "2: Surface / Faces (Area-Weighted)"
+        };
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo(Tr("분포 모드##ObjSampleMode", "Distribution##ObjSampleMode"), &u_obj_sample_mode,
+            (u_app_language == 0) ? objDistKo : objDistEn, 3)) {
+            if (!u_obj_file_path.empty()) LoadObjModelFromPath(u_obj_file_path, false);
+            RecordUndoHistoryIfChanged();
+        }
+        SetHoverHint(Tr("Vertices: 원본 정점 위치 · Edges: 메쉬 모서리 길이 균등(와이어프레임) · Surface: 삼각형 면적 가중 무게중심 표면 균등 분포.",
+            "Vertices: raw mesh vertices; Edges: length-weighted wireframe edges; Surface: area-weighted barycentric uniform face sampling."));
+
+        if (u_obj_sample_mode != OBJ_SAMPLE_VERTICES) {
+            if (ImGui::SliderInt(Tr("목표 파티클 수##ObjSurfCnt", "Target Particles##ObjSurfCnt"), &u_obj_surface_count, 1000, MAX_TOTAL_PARTICLES, "%d", GetParamSliderFlags())) {
+                u_obj_surface_count = std::clamp(u_obj_surface_count, 1000, MAX_TOTAL_PARTICLES);
+            }
+            DrawGlossySliderGrabInt(Tr("목표 파티클 수##ObjSurfCnt", "Target Particles##ObjSurfCnt"), u_obj_surface_count, 1000, MAX_TOTAL_PARTICLES, "%d");
+            if (HandleAltClickResetInt(&u_obj_surface_count, 30000)) {
+                if (!u_obj_file_path.empty()) LoadObjModelFromPath(u_obj_file_path, false);
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                if (!u_obj_file_path.empty()) LoadObjModelFromPath(u_obj_file_path, false);
+                RecordUndoHistoryIfChanged();
+            }
+        }
+
+        ImGui::Separator();
+        if (ImGui::Checkbox(Tr(".OBJ 시퀀스 애니메이션 사용 (Load as .OBJ Sequence)##ObjSeqEn", "Load as .OBJ Sequence##ObjSeqEn"), &u_obj_sequence_enabled)) {
+            if (!u_obj_file_path.empty()) LoadObjModelFromPath(u_obj_file_path, false);
+            RecordUndoHistoryIfChanged();
+        }
+        SetHoverHint(Tr("번호가 붙은 .obj 파일(예: mesh_0001.obj, mesh_0002.obj...)을 자동 탐색해 타임라인 시간에 맞춰 3D 메쉬를 실시간 전환합니다.",
+            "Auto-detects sibling numbered .obj files (e.g. mesh_0001.obj, mesh_0002.obj...) and animates mesh frames along the timeline."));
+        if (u_obj_sequence_enabled) {
+            SliderFloatAuto("OBJ Sequence FPS", &u_obj_sequence_fps, 1.0f, 60.0f, 24.0f, "%.1f fps",
+                Tr(".OBJ 시퀀스 재생 프레임레이트.", "Playback frame rate for the .OBJ mesh sequence."));
+            if (ImGui::Checkbox(Tr("시퀀스 반복 (Loop Sequence)##ObjSeqLoop", "Loop Sequence##ObjSeqLoop"), &u_obj_sequence_loop)) {
+                RecordUndoHistoryIfChanged();
+            }
+            if (g_ObjSequenceCount > 1) {
+                ImGui::TextColored(ColU32ToVec4(T.accent), Tr("시퀀스 프레임: %d / %d", "Sequence Frame: %d / %d"),
+                    g_ObjSequenceCurFrame + 1, g_ObjSequenceCount);
+            }
+            else if (!u_obj_file_path.empty()) {
+                DrawWrappedHintText(T.textSecondary,
+                    Tr("* 동일 폴더에 연속 번호 .obj 파일이 1개만 감지되었습니다.",
+                       "* Only 1 numbered .obj frame detected in this folder."));
+            }
+        }
+
         SliderFloatAuto("OBJ Model Scale", &u_obj_scale, 20.0f, 1500.0f, 260.0f, "%.1f",
             Tr("정규화된 3D .obj 모델의 공간 크기 배율 (우클릭 오토메이션 / Alt+클릭 리셋)", "Scale multiplier for the normalized 3D .obj model."));
     }
@@ -4847,14 +4993,15 @@ inline void DrawInspectorParticleSection() {
 
     if (u_particle_type == PARTICLE_CUSTOM_SPRITE || u_particle_type == PARTICLE_TEXTURED_POLYGON_3D) {
         ImGui::Spacing();
-        if (DrawStudioButton(Tr("스프라이트 불러오기...##LoadSpriteBtn", "Load Custom Sprite...##LoadSpriteBtn"), false, ImVec2(188.0f, 26.0f), BTN_ACTION,
-            Tr("외부 PNG(투명 알파 권장) 또는 JPG 이미지를 파티클 스프라이트/3D 카드 텍스처로 불러옵니다.",
-               "Load an external PNG (alpha recommended) or JPG image for Custom Sprite or 3D Textured Polygon cards."), !isDialogOpen)) {
-            RequestOpenFileAsync(12, "Image\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0All Files (*.*)\0*.*\0");
+        if (DrawStudioButton(Tr("스프라이트/비디오 불러오기...##LoadSpriteBtn", "Load Sprite / Video...##LoadSpriteBtn"), false, ImVec2(204.0f, 26.0f), BTN_ACTION,
+            Tr("외부 PNG/JPG 이미지, 스프라이트 시트, 또는 MP4/MOV/WEBM/AVI 동영상을 파티클 텍스처로 불러옵니다.",
+               "Load an external PNG/JPG image, sprite sheet, or MP4/MOV/WEBM/AVI video as an animated particle texture."), !isDialogOpen)) {
+            RequestOpenFileAsync(12, "Image or Video\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.mov;*.webm;*.avi;*.mkv\0All Files (*.*)\0*.*\0");
         }
         ImGui::SameLine(0, 8.0f);
-        if (customSpriteTexture != 0 && !u_sprite_file_path.empty()) {
-            ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s (%dx%d)",
+        if (!u_sprite_file_path.empty() && (customSpriteTexture != 0 || u_sprite_is_video)) {
+            ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s%s (%dx%d)",
+                u_sprite_is_video ? "[VIDEO] " : "",
                 GetShortFileName(u_sprite_file_path).c_str(), customSpriteTexW, customSpriteTexH);
         }
         else {
@@ -4862,6 +5009,47 @@ inline void DrawInspectorParticleSection() {
                 (u_particle_type == PARTICLE_TEXTURED_POLYGON_3D)
                     ? Tr("미로드 (절차적 3D 카드)", "Not loaded (Procedural 3D Card)")
                     : Tr("미로드 (Sphere 폴백)", "Not loaded (Sphere fallback)"));
+        }
+
+        if (!u_sprite_is_video) {
+            ImGui::Spacing();
+            ImGui::TextColored(ColU32ToVec4(T.accent), "%s",
+                Tr("애니메이션 스프라이트 시트 (Sprite Sheet Grid)", "Animated Sprite Sheet Grid"));
+            if (ImGui::SliderInt(Tr("시트 가로 칸 (Cols)##SprCols", "Sheet Cols##SprCols"), &u_sprite_grid_cols, 1, 16, "%d", GetParamSliderFlags())) {
+                u_sprite_grid_cols = std::clamp(u_sprite_grid_cols, 1, 16);
+            }
+            DrawGlossySliderGrabInt(Tr("시트 가로 칸 (Cols)##SprCols", "Sheet Cols##SprCols"), u_sprite_grid_cols, 1, 16, "%d");
+            HandleAltClickResetInt(&u_sprite_grid_cols, 1);
+            if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
+
+            if (ImGui::SliderInt(Tr("시트 세로 칸 (Rows)##SprRows", "Sheet Rows##SprRows"), &u_sprite_grid_rows, 1, 16, "%d", GetParamSliderFlags())) {
+                u_sprite_grid_rows = std::clamp(u_sprite_grid_rows, 1, 16);
+            }
+            DrawGlossySliderGrabInt(Tr("시트 세로 칸 (Rows)##SprRows", "Sheet Rows##SprRows"), u_sprite_grid_rows, 1, 16, "%d");
+            HandleAltClickResetInt(&u_sprite_grid_rows, 1);
+            if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
+
+            if (u_sprite_grid_cols * u_sprite_grid_rows > 1) {
+                SliderFloatAuto("Sprite Anim FPS", &u_sprite_anim_fps, 1.0f, 60.0f, 24.0f, "%.1f fps",
+                    Tr("스프라이트 시트 셀 전환 속도 (FPS).", "Sprite sheet frame rate (FPS)."));
+                const char* sprTimeKo[] = {
+                    "Loop (반복 재생)",
+                    "Play Once (1회 재생)",
+                    "Random Still Frame (파티클별 무작위 정지)",
+                    "Random Loop Offset (파티클별 무작위 루프 시작)"
+                };
+                const char* sprTimeEn[] = {
+                    "Loop",
+                    "Play Once",
+                    "Random Still Frame",
+                    "Random Loop Offset"
+                };
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::Combo(Tr("시트 재생 모드##SprTimeMd", "Sheet Time Mode##SprTimeMd"), &u_sprite_time_mode,
+                    (u_app_language == 0) ? sprTimeKo : sprTimeEn, 4)) {
+                    RecordUndoHistoryIfChanged();
+                }
+            }
         }
     }
 
@@ -5566,7 +5754,7 @@ inline void DrawInspectorMotionBlurSection() {
         SliderFloatAuto("Motion Blur Shutter", &u_motion_blur_shutter, 0.0f, 2.0f, 1.0f, "%.2f",
             Tr("셔터 개방 각도/잔상 길이 배율 (0.0 = 없음 ~ 2.0 = 긴 잔상).",
                "Shutter exposure / streak length multiplier (0.0 = none to 2.0 = long streak)."));
-        if (ImGui::SliderInt(Tr("샘플 수 (Samples)##MbSamples", "Samples##MbSamples"), &u_motion_blur_samples, 2, 8)) {
+        if (ImGui::SliderInt(Tr("샘플 수 (Samples)##MbSamples", "Samples##MbSamples"), &u_motion_blur_samples, 2, 8, "%d", GetParamSliderFlags())) {
             u_motion_blur_samples = std::clamp(u_motion_blur_samples, 2, 8);
         }
         DrawGlossySliderGrabInt(Tr("샘플 수 (Samples)##MbSamples", "Samples##MbSamples"), u_motion_blur_samples, 2, 8, "%d");
@@ -6440,7 +6628,7 @@ inline void DrawInspectorFormLayersBar() {
                 u_layer_scale = 1.0f;
                 u_layer_scale_x = u_layer_scale_y = u_layer_scale_z = 100.0f;
                 u_layer_opacity = 100.0f;
-                u_layer_glow_weight = 1.0f;
+                u_layer_glow_weight = (activeType == LAYER_MEDIA || activeType == LAYER_SOLID) ? 0.0f : 1.0f;
                 SyncGlobalsToFormLayer(activeL);
                 RecordUndoHistoryIfChanged();
             }
@@ -6463,8 +6651,9 @@ inline void DrawInspectorFormLayersBar() {
             if (activeType != LAYER_NULL) {
                 ImGui::Separator();
                 SliderFloatAuto("Layer Opacity", &u_layer_opacity, 0.0f, 100.0f, 100.0f, "%.1f%%");
-                SliderFloatAuto("Layer Glow Weight", &u_layer_glow_weight, 0.0f, 2.5f, 1.0f, "%.2f x",
-                    Tr("이 레이어가 Optical Glow 버퍼에 기여하는 광량 가중치.", "Glow emission weight contributed by this layer."));
+                float defGlowW = (activeType == LAYER_MEDIA || activeType == LAYER_SOLID) ? 0.0f : 1.0f;
+                SliderFloatAuto("Layer Glow Weight", &u_layer_glow_weight, 0.0f, 2.5f, defGlowW, "%.2f x",
+                    Tr("이 레이어가 Optical Glow 버퍼에 기여하는 광량 가중치 (일반 미디어·솔리드 기본 0.0).", "Glow emission weight contributed by this layer (0.0 default for Media/Solid)."));
             }
             ImGui::TreePop();
         }
@@ -6608,8 +6797,35 @@ inline void DrawInspectorFormLayersBar() {
             RecordUndoHistoryIfChanged();
         }
         if (u_media_is_video) {
-            SliderFloatAuto("Media Playback Speed", &u_media_playback_speed, 0.05f, 4.0f, 1.0f, "%.2fx",
-                Tr("이 비디오 레이어의 개별 재생 배속 (0.05x ~ 4.0x).", "Independent playback speed multiplier for this video layer."));
+            const float spdPresets[6] = { 0.25f, 0.5f, 1.0f, 1.5f, 2.0f, 4.0f };
+            const char* spdLbls[6] = { "0.25x", "0.5x", "1x", "1.5x", "2x", "4x" };
+            ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", Tr("배속 프리셋:", "Speed Presets:"));
+            for (int pi = 0; pi < 6; ++pi) {
+                if (pi > 0) ImGui::SameLine(0, 4.0f);
+                bool isCur = (std::abs(u_media_playback_speed - spdPresets[pi]) < 0.01f);
+                char pId[32]; snprintf(pId, sizeof(pId), "%s##MedSpdP%d", spdLbls[pi], pi);
+                if (DrawStudioButton(pId, isCur, ImVec2(44.0f, 22.0f), isCur ? BTN_TRANSPORT : BTN_TOOL)) {
+                    u_media_playback_speed = spdPresets[pi];
+                    activeL.mediaPlaybackSpeed = u_media_playback_speed;
+                    SyncVideoClipDurationsForLayer(activeL.layerId, u_media_playback_speed);
+                    SyncActiveCompFromGlobals();
+                    RecordUndoHistoryIfChanged();
+                }
+            }
+            if (SliderFloatAuto("Media Playback Speed", &u_media_playback_speed, 0.1f, 8.0f, 1.0f, "%.2fx",
+                Tr("이 비디오 레이어의 재생 배속 (0.1x ~ 8.0x). 변경 시 타임라인 클립 길이가 원본 길이/배속으로 자동 동기화됩니다.",
+                   "Playback speed multiplier (0.1x to 8.0x). Automatically updates timeline video clip length to origDuration / speed."))) {
+                u_media_playback_speed = u_advanced_mode ? std::max(0.05f, u_media_playback_speed) : std::clamp(u_media_playback_speed, 0.1f, 8.0f);
+                activeL.mediaPlaybackSpeed = u_media_playback_speed;
+                SyncVideoClipDurationsForLayer(activeL.layerId, u_media_playback_speed);
+            }
+            if (ImGui::Checkbox(Tr("역재생 (Reverse Playback)##MediaRevChk", "Reverse Playback##MediaRevChk"), &u_media_reverse)) {
+                activeL.mediaReverse = u_media_reverse;
+                SyncActiveCompFromGlobals();
+                RecordUndoHistoryIfChanged();
+            }
+            SetHoverHint(Tr("비디오를 끝 프레임에서 시작 프레임 방향으로 역재생합니다 (실시간 프리뷰 & 오프라인 Export 동일 지원).",
+                "Plays video frames backward from end to start (identical in real-time preview and offline Export)."));
             SliderFloatAuto("Media Time Offset", &u_media_time_offset, -120.0f, 120.0f, 0.0f, "%.2f s",
                 Tr("타임라인 클립 시작점 대비 비디오 내부 시간 오프셋 (초).", "Additional internal video timestamp offset in seconds."));
             if (ImGui::Checkbox(Tr("비디오 반복 재생 (Loop Video)##MediaLoopChk", "Loop Video##MediaLoopChk"), &u_media_loop)) {
@@ -6939,10 +7155,10 @@ inline void DrawInspectorCameraSection() {
     ImGui::Spacing();
     {
         EnsureSceneLayerIdsValid();
-        const char* typeTag[5] = { "FORM", "SOLID", "NULL", "ADJ", "PCMP" };
+        const char* typeTag[6] = { "FORM", "SOLID", "NULL", "ADJ", "PCMP", "MEDIA" };
         int cpIdx = FindSceneLayerIndexById(u_cam_parent_layer_id);
         std::string camParLbl = (cpIdx >= 0)
-            ? (std::string("[") + typeTag[std::clamp(g_FormLayers[cpIdx].layerType, 0, 4)] + "] " + g_FormLayers[cpIdx].name)
+            ? (std::string("[") + typeTag[std::clamp(g_FormLayers[cpIdx].layerType, 0, 5)] + "] " + g_FormLayers[cpIdx].name)
             : std::string(Tr("없음 (독립 카메라)", "None (Free Camera)"));
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::BeginCombo(Tr("카메라 부모 (Parent Layer)##CamParentCombo", "Camera Parent Layer##CamParentCombo"), camParLbl.c_str())) {
@@ -6955,7 +7171,7 @@ inline void DrawInspectorCameraSection() {
                 if (cand.layerType == LAYER_ADJUSTMENT) continue;
                 bool sel = (u_cam_parent_layer_id == cand.layerId);
                 char opt[160];
-                snprintf(opt, sizeof(opt), "[%s] %s##CamParOpt%d", typeTag[std::clamp(cand.layerType, 0, 4)], cand.name.c_str(), cand.layerId);
+                snprintf(opt, sizeof(opt), "[%s] %s##CamParOpt%d", typeTag[std::clamp(cand.layerType, 0, 5)], cand.name.c_str(), cand.layerId);
                 if (ImGui::Selectable(opt, sel)) {
                     u_cam_parent_layer_id = cand.layerId;
                     RecordUndoHistoryIfChanged();
@@ -6986,7 +7202,10 @@ inline void DrawInspectorCameraSection() {
         Tr("카메라 타겟 Z 좌표 (우클릭으로 오토메이션 클립 생성)", "Camera LookAt target Z coordinate (Right-click to create Automation Clip)."));
 
     ImGui::Separator();
-    ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("렌즈 및 클리핑 (Lens, Roll & Clipping)", "Lens, Roll & Clipping"));
+    ImGui::TextColored(ColU32ToVec4(T.accent), "%s", Tr("렌즈 · 투영 및 클리핑 (Lens, Projection & Clipping)", "Lens, Projection & Clipping"));
+    SliderFloatAuto("Persp <-> Ortho", &u_ortho_blend, 0.0f, 1.0f, 0.0f, "%.2f",
+        Tr("3D 원근 투영(0.0)과 평면 직교 투영(1.0) 사이를 부드럽게 전환합니다.",
+           "Blend smoothly between 3D Perspective (0.0) and flat Orthographic projection (1.0)."));
     SliderFloatAuto("Camera FOV", &u_cam_fov, 10.0f, 120.0f, 45.0f, "%.1f deg",
         Tr("수직 화각 (10 ~ 120 deg). 낮을수록 망원, 높을수록 광각 효과.", "Vertical Field of View (10 to 120 deg). Lower = telephoto, higher = wide angle."));
     SliderFloatAuto("Camera Roll", &u_cam_roll, -180.0f, 180.0f, 0.0f, "%.1f deg",
@@ -7836,7 +8055,9 @@ inline void DrawModulationMatrixContents() {
 
             ImGui::TableSetColumnIndex(2);
             ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("##MAmt", &mr.amount, -1.0f, 1.0f, "%+.2f");
+            if (ImGui::SliderFloat("##MAmt", &mr.amount, -1.0f, 1.0f, "%+.2f", GetParamSliderFlags()) && !u_advanced_mode) {
+                mr.amount = std::clamp(mr.amount, -1.0f, 1.0f);
+            }
             DrawGlossySliderGrabFloat("##MAmt", mr.amount, -1.0f, 1.0f, "%+.2f");
             if (HandleAltClickResetFloat(&mr.amount, 0.25f, true)) {}
             if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
@@ -7847,7 +8068,9 @@ inline void DrawModulationMatrixContents() {
 
             ImGui::TableSetColumnIndex(4);
             ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("##MSm", &mr.smoothing, 0.0f, 0.95f, "%.2f");
+            if (ImGui::SliderFloat("##MSm", &mr.smoothing, 0.0f, 0.95f, "%.2f", GetParamSliderFlags())) {
+                mr.smoothing = u_advanced_mode ? std::clamp(mr.smoothing, 0.0f, 0.999f) : std::clamp(mr.smoothing, 0.0f, 0.95f);
+            }
             DrawGlossySliderGrabFloat("##MSm", mr.smoothing, 0.0f, 0.95f, "%.2f");
             if (HandleAltClickResetFloat(&mr.smoothing, 0.18f, true)) {}
             if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
@@ -8114,7 +8337,8 @@ inline void DrawInspectorEffectControlsSection() {
                 else {
                     char sid[96];
                     snprintf(sid, sizeof(sid), "%s##FxD%d", autoName, ei);
-                    if (ImGui::SliderFloat(sid, fieldPtr, mn, mx, fmt)) {
+                    if (ImGui::SliderFloat(sid, fieldPtr, mn, mx, fmt, GetParamSliderFlags())) {
+                        if (!u_advanced_mode) *fieldPtr = std::clamp(*fieldPtr, mn, mx);
                         activeL.selectedEffectIdx = ei;
                         SyncActiveEffectMirrorsFromLayer(activeL);
                         SyncActiveCompFromGlobals();
@@ -8169,7 +8393,9 @@ inline void DrawInspectorEffectControlsSection() {
                     fxSlider("Center X", nullptr, &fx.dirBlurCenterX, 0.0f, 1.0f, 0.5f, "%.2f", Tr("방사형 줌 중심 X (0~1).", "Radial zoom center X (0..1)."));
                     fxSlider("Center Y", nullptr, &fx.dirBlurCenterY, 0.0f, 1.0f, 0.5f, "%.2f", Tr("방사형 줌 중심 Y (0~1).", "Radial zoom center Y (0..1)."));
                 }
-                if (ImGui::SliderInt(Tr("샘플 수 (Samples)##FxDirSamp", "Samples##FxDirSamp"), &fx.dirBlurSamples, 4, 32)) {
+                if (ImGui::SliderInt(Tr("샘플 수 (Samples)##FxDirSamp", "Samples##FxDirSamp"), &fx.dirBlurSamples, 4, 32, "%d", GetParamSliderFlags())) {
+                    fx.dirBlurSamples = std::clamp(fx.dirBlurSamples, 2, 64);
+                    if (!u_advanced_mode) fx.dirBlurSamples = std::clamp(fx.dirBlurSamples, 4, 32);
                     SyncActiveCompFromGlobals();
                 }
                 if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();

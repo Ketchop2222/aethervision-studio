@@ -657,6 +657,8 @@ inline float* ResolveLayerFieldPtr(FormLayer& L, const std::string& baseName) {
     if (baseName == "String Taper Opacity") return &L.stringTaperOpacity;
     if (baseName == "String Taper Curve") return &L.stringTaperCurve;
     if (baseName == "OBJ Model Scale") return &L.objScale;
+    if (baseName == "OBJ Sequence FPS") return &L.objSequenceFps;
+    if (baseName == "Sprite Anim FPS") return &L.spriteAnimFps;
     if (baseName == "Particle Size") return &L.ptSize;
     if (baseName == "Core Sharpness") return &L.coreRatio;
     if (baseName == "Particle Feather") return &L.particleFeather;
@@ -1118,17 +1120,73 @@ inline bool ResolveMediaLayerClipTime(int compId, const FormLayer& layer, float 
             if (anySolo && !g_PlaylistTracks[c.trackIdx].solo) continue;
         }
         if (playheadSec >= c.startTimeSec && playheadSec <= c.startTimeSec + c.durationSec) {
-            float localSec = (playheadSec - c.startTimeSec + c.sourceOffsetSec) * std::max(0.05f, layer.mediaPlaybackSpeed) + layer.mediaTimeOffset;
-            outMediaSec = std::max(0.0f, localSec);
+            float spd = std::clamp(layer.mediaPlaybackSpeed, 0.05f, 8.0f);
+            float localElapsed = (playheadSec - c.startTimeSec) * spd + c.sourceOffsetSec + layer.mediaTimeOffset;
+            if (layer.mediaReverse) {
+                float origDur = layer.mediaOrigDurationSec;
+                if (origDur <= 0.05f && c.origMediaDurationSec > 0.05f) origDur = c.origMediaDurationSec;
+                if (origDur <= 0.05f && !layer.mediaPath.empty()) {
+                    auto mit = g_MediaAssetCache.videoMeta.find(layer.mediaPath);
+                    if (mit != g_MediaAssetCache.videoMeta.end() && mit->second.valid) origDur = (float)mit->second.durationSec;
+                }
+                if (origDur > 0.05f) {
+                    if (layer.mediaLoop) {
+                        localElapsed = std::fmod(localElapsed, origDur);
+                        if (localElapsed < 0.0f) localElapsed += origDur;
+                    }
+                    outMediaSec = std::clamp(origDur - localElapsed, 0.0f, origDur);
+                }
+                else {
+                    outMediaSec = std::max(0.0f, localElapsed);
+                }
+            }
+            else {
+                outMediaSec = std::max(0.0f, localElapsed);
+            }
             return true;
         }
     }
     if (!foundLinkedClip && !layer.hasTimelineClipBound) {
-        outMediaSec = std::max(0.0f, playheadSec * std::max(0.05f, layer.mediaPlaybackSpeed) + layer.mediaTimeOffset);
+        float spd = std::clamp(layer.mediaPlaybackSpeed, 0.05f, 8.0f);
+        float localElapsed = playheadSec * spd + layer.mediaTimeOffset;
+        if (layer.mediaReverse && layer.mediaOrigDurationSec > 0.05f) {
+            float origDur = layer.mediaOrigDurationSec;
+            if (layer.mediaLoop) {
+                localElapsed = std::fmod(localElapsed, origDur);
+                if (localElapsed < 0.0f) localElapsed += origDur;
+            }
+            outMediaSec = std::clamp(origDur - localElapsed, 0.0f, origDur);
+        }
+        else {
+            outMediaSec = std::max(0.0f, localElapsed);
+        }
         return true;
     }
     outMediaSec = std::max(0.0f, layer.mediaTimeOffset);
     return false;
+}
+
+inline void SyncVideoClipDurationsForLayer(int layerId, float newSpeed) {
+    if (layerId <= 0) return;
+    float spd = std::clamp(newSpeed, 0.05f, 8.0f);
+    float layerOrigDur = 0.0f;
+    for (const auto& comp : g_Compositions) {
+        for (const auto& L : comp.layers) {
+            if (L.layerId == layerId) { layerOrigDur = L.mediaOrigDurationSec; break; }
+        }
+    }
+    for (const auto& L : g_FormLayers) {
+        if (L.layerId == layerId && L.mediaOrigDurationSec > 0.05f) { layerOrigDur = L.mediaOrigDurationSec; break; }
+    }
+    for (auto& c : g_PlaylistClips) {
+        if (c.clipType != CLIP_VIDEO || c.linkedLayerId != layerId) continue;
+        float baseSpan = c.origMediaDurationSec;
+        if (baseSpan <= 0.05f) {
+            baseSpan = (layerOrigDur > 0.05f) ? layerOrigDur : c.durationSec;
+            c.origMediaDurationSec = baseSpan;
+        }
+        c.durationSec = std::max(0.05f, baseSpan / spd);
+    }
 }
 
 inline void CreateLayerClipOnTimeline(FormLayer& layer, int compId, int preferredTrack = -1, bool placeAtZero = false, float overrideDurationSec = -1.0f) {
@@ -1173,6 +1231,11 @@ inline void CreateLayerClipOnTimeline(FormLayer& layer, int compId, int preferre
     clip.name = layer.name;
     clip.startTimeSec = startSec;
     clip.durationSec = clipDur;
+    if (clip.clipType == CLIP_VIDEO) {
+        float baseOrig = (layer.mediaOrigDurationSec > 0.05f) ? layer.mediaOrigDurationSec : clipDur;
+        clip.origMediaDurationSec = baseOrig;
+        clip.durationSec = std::max(0.05f, baseOrig / std::clamp(layer.mediaPlaybackSpeed, 0.05f, 8.0f));
+    }
     clip.linkedLayerId = layer.layerId;
     clip.linkedCompId = compId;
     clip.color = (layer.layerType == LAYER_MEDIA) ? (layer.mediaIsVideo ? IM_COL32(158, 108, 198, 255) : IM_COL32(126, 118, 206, 255))
@@ -1575,22 +1638,101 @@ inline void RebuildParticleBuffer() {
 
 inline std::wstring ConvertPathToWide(const std::string& path);
 
-inline bool LoadObjModelFromPath(const std::string& path, bool switchForm = true) {
+// 3단계-B2: .OBJ 파싱 + Vertices / Edges(길이 가중 균등) / Surface(면적 가중 무게중심 균등) 샘플러 + 번호 시퀀스 탐색
+inline std::vector<std::string> DiscoverObjSequencePaths(const std::string& firstPath) {
+    std::vector<std::string> result;
+    if (firstPath.empty()) return result;
+    size_t slash = firstPath.find_last_of("\\/");
+    std::string dir = (slash != std::string::npos) ? firstPath.substr(0, slash + 1) : "";
+    std::string fileName = (slash != std::string::npos) ? firstPath.substr(slash + 1) : firstPath;
+    size_t dot = fileName.find_last_of('.');
+    if (dot == std::string::npos) { result.push_back(firstPath); return result; }
+    std::string stem = fileName.substr(0, dot);
+    std::string ext = fileName.substr(dot);
+    std::string extLow = ext;
+    std::transform(extLow.begin(), extLow.end(), extLow.begin(), ::tolower);
+    if (extLow != ".obj") { result.push_back(firstPath); return result; }
+
+    size_t numStart = stem.size();
+    while (numStart > 0 && std::isdigit((unsigned char)stem[numStart - 1])) --numStart;
+    if (numStart == stem.size()) {
+        result.push_back(firstPath);
+        return result;
+    }
+    std::string prefix = stem.substr(0, numStart);
+    std::string prefixLow = prefix;
+    std::transform(prefixLow.begin(), prefixLow.end(), prefixLow.begin(), ::tolower);
+
+    std::string pattern = dir + "*" + ext;
+    std::wstring wPattern = ConvertPathToWide(pattern);
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(wPattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        result.push_back(firstPath);
+        return result;
+    }
+    std::vector<std::pair<long long, std::string>> entries;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        int u8Len = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, nullptr, 0, nullptr, nullptr);
+        if (u8Len <= 1) continue;
+        std::string fn((size_t)(u8Len - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, &fn[0], u8Len, nullptr, nullptr);
+        size_t fDot = fn.find_last_of('.');
+        if (fDot == std::string::npos) continue;
+        std::string fStem = fn.substr(0, fDot);
+        std::string fExt = fn.substr(fDot);
+        std::transform(fExt.begin(), fExt.end(), fExt.begin(), ::tolower);
+        if (fExt != ".obj") continue;
+        if (fStem.size() <= prefixLow.size()) continue;
+        std::string fPref = fStem.substr(0, prefixLow.size());
+        std::transform(fPref.begin(), fPref.end(), fPref.begin(), ::tolower);
+        if (fPref != prefixLow) continue;
+        std::string numStr = fStem.substr(prefixLow.size());
+        bool allDig = !numStr.empty();
+        for (char ch : numStr) { if (!std::isdigit((unsigned char)ch)) { allDig = false; break; } }
+        if (!allDig) continue;
+        long long frameNum = std::atoll(numStr.c_str());
+        entries.push_back({ frameNum, dir + fn });
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    if (entries.empty()) {
+        result.push_back(firstPath);
+        return result;
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    });
+    result.reserve(entries.size());
+    for (auto& e : entries) result.push_back(std::move(e.second));
+    return result;
+}
+
+inline bool ParseAndSampleObjMesh(const std::string& path, int sampleMode, int targetSurfaceCount,
+    bool useExternalNorm, float& ioCx, float& ioCy, float& ioCz, float& ioInvE,
+    std::vector<float>& outVerts4, size_t* outRawVertCount = nullptr, size_t* outTriCount = nullptr)
+{
+    outVerts4.clear();
+    if (outRawVertCount) *outRawVertCount = 0;
+    if (outTriCount) *outTriCount = 0;
     if (path.empty()) return false;
 
     std::wstring wPath = ConvertPathToWide(path);
     std::ifstream f(wPath);
-    if (!f.is_open()) {
-        f.open(path);
-    }
-    if (!f.is_open()) {
-        g_ErrorMessage = std::string(Tr("3D OBJ 파일을 열 수 없습니다:\n", "Failed to open 3D OBJ file:\n")) + path;
-        g_ShowError = true;
-        return false;
-    }
+    if (!f.is_open()) f.open(path);
+    if (!f.is_open()) return false;
 
     std::vector<Vec3f> rawVerts;
     rawVerts.reserve(16384);
+    struct ObjTri { uint32_t a, b, c; };
+    std::vector<ObjTri> tris;
+    bool needFaces = (sampleMode == OBJ_SAMPLE_EDGES || sampleMode == OBJ_SAMPLE_SURFACE);
+    if (needFaces) tris.reserve(32768);
+
+    std::vector<uint32_t> faceIdxBuf;
+    faceIdxBuf.reserve(16);
     std::string line;
     while (std::getline(f, line)) {
         const char* p = line.c_str();
@@ -1603,64 +1745,219 @@ inline bool LoadObjModelFromPath(const std::string& path, bool switchForm = true
                 }
             }
         }
+        else if (needFaces && p[0] == 'f' && (p[1] == ' ' || p[1] == '\t')) {
+            faceIdxBuf.clear();
+            const char* q = p + 2;
+            int nVerts = (int)rawVerts.size();
+            while (*q) {
+                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') ++q;
+                if (!*q || *q == '#') break;
+                char* endPtr = nullptr;
+                long vi = std::strtol(q, &endPtr, 10);
+                if (endPtr != q) {
+                    int resolved = (vi > 0) ? (int)(vi - 1) : (int)(nVerts + vi);
+                    if (resolved >= 0 && resolved < nVerts) {
+                        faceIdxBuf.push_back((uint32_t)resolved);
+                    }
+                }
+                while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') ++q;
+            }
+            if (faceIdxBuf.size() >= 3) {
+                uint32_t v0 = faceIdxBuf[0];
+                for (size_t k = 1; k + 1 < faceIdxBuf.size(); ++k) {
+                    tris.push_back({ v0, faceIdxBuf[k], faceIdxBuf[k + 1] });
+                }
+            }
+        }
     }
     f.close();
 
-    if (rawVerts.empty()) {
-        g_ErrorMessage = std::string(Tr("OBJ 파일에서 유효한 정점(v x y z)을 찾을 수 없습니다:\n",
-            "No valid vertices (v x y z) were found in the OBJ file:\n")) + path;
-        g_ShowError = true;
-        return false;
+    if (rawVerts.empty()) return false;
+    if (outRawVertCount) *outRawVertCount = rawVerts.size();
+    if (outTriCount) *outTriCount = tris.size();
+
+    if (!useExternalNorm) {
+        float minX = rawVerts[0].x, maxX = rawVerts[0].x;
+        float minY = rawVerts[0].y, maxY = rawVerts[0].y;
+        float minZ = rawVerts[0].z, maxZ = rawVerts[0].z;
+        for (const auto& v : rawVerts) {
+            if (v.x < minX) minX = v.x; if (v.x > maxX) maxX = v.x;
+            if (v.y < minY) minY = v.y; if (v.y > maxY) maxY = v.y;
+            if (v.z < minZ) minZ = v.z; if (v.z > maxZ) maxZ = v.z;
+        }
+        ioCx = (minX + maxX) * 0.5f;
+        ioCy = (minY + maxY) * 0.5f;
+        ioCz = (minZ + maxZ) * 0.5f;
+        float maxExtent = std::max({ maxX - minX, maxY - minY, maxZ - minZ, 1e-5f });
+        ioInvE = 1.0f / maxExtent;
     }
 
-    float minX = rawVerts[0].x, maxX = rawVerts[0].x;
-    float minY = rawVerts[0].y, maxY = rawVerts[0].y;
-    float minZ = rawVerts[0].z, maxZ = rawVerts[0].z;
-    for (const auto& v : rawVerts) {
-        if (v.x < minX) minX = v.x; if (v.x > maxX) maxX = v.x;
-        if (v.y < minY) minY = v.y; if (v.y > maxY) maxY = v.y;
-        if (v.z < minZ) minZ = v.z; if (v.z > maxZ) maxZ = v.z;
+    auto xorshiftFloat = [](uint32_t& state) -> float {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return (float)(state & 0x00FFFFFFu) / 16777216.0f;
+    };
+
+    int safeCount = std::clamp(targetSurfaceCount, 1000, MAX_TOTAL_PARTICLES);
+
+    if (sampleMode == OBJ_SAMPLE_SURFACE && !tris.empty()) {
+        std::vector<double> areaCdf;
+        areaCdf.reserve(tris.size());
+        double totalArea = 0.0;
+        for (const auto& t : tris) {
+            const Vec3f& a = rawVerts[t.a];
+            const Vec3f& b = rawVerts[t.b];
+            const Vec3f& c = rawVerts[t.c];
+            Vec3f e1 = { b.x - a.x, b.y - a.y, b.z - a.z };
+            Vec3f e2 = { c.x - a.x, c.y - a.y, c.z - a.z };
+            Vec3f cr = { e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x };
+            double area = 0.5 * std::sqrt((double)cr.x * cr.x + (double)cr.y * cr.y + (double)cr.z * cr.z);
+            totalArea += std::max(0.0, area);
+            areaCdf.push_back(totalArea);
+        }
+        if (totalArea > 1e-12) {
+            outVerts4.resize((size_t)safeCount * 4);
+            uint32_t rng = 0x9E3779B9u;
+            for (int i = 0; i < safeCount; ++i) {
+                double u = ((double)i + (double)xorshiftFloat(rng)) / (double)safeCount * totalArea;
+                auto it = std::lower_bound(areaCdf.begin(), areaCdf.end(), u);
+                size_t ti = (it == areaCdf.end()) ? (tris.size() - 1) : (size_t)(it - areaCdf.begin());
+                const Vec3f& v0 = rawVerts[tris[ti].a];
+                const Vec3f& v1 = rawVerts[tris[ti].b];
+                const Vec3f& v2 = rawVerts[tris[ti].c];
+                float r1 = xorshiftFloat(rng);
+                float r2 = xorshiftFloat(rng);
+                float s1 = std::sqrt(r1);
+                float w0 = 1.0f - s1;
+                float w1 = s1 * (1.0f - r2);
+                float w2 = s1 * r2;
+                float px = v0.x * w0 + v1.x * w1 + v2.x * w2;
+                float py = v0.y * w0 + v1.y * w1 + v2.y * w2;
+                float pz = v0.z * w0 + v1.z * w1 + v2.z * w2;
+                outVerts4[(size_t)i * 4 + 0] = (px - ioCx) * ioInvE;
+                outVerts4[(size_t)i * 4 + 1] = (py - ioCy) * ioInvE;
+                outVerts4[(size_t)i * 4 + 2] = (pz - ioCz) * ioInvE;
+                outVerts4[(size_t)i * 4 + 3] = 1.0f;
+            }
+            return true;
+        }
+    }
+    else if (sampleMode == OBJ_SAMPLE_EDGES && !tris.empty()) {
+        std::vector<uint64_t> edgeKeys;
+        edgeKeys.reserve(tris.size() * 3);
+        auto pushEdge = [&](uint32_t a, uint32_t b) {
+            if (a == b) return;
+            if (a > b) std::swap(a, b);
+            edgeKeys.push_back(((uint64_t)a << 32) | (uint64_t)b);
+        };
+        for (const auto& t : tris) {
+            pushEdge(t.a, t.b);
+            pushEdge(t.b, t.c);
+            pushEdge(t.c, t.a);
+        }
+        std::sort(edgeKeys.begin(), edgeKeys.end());
+        edgeKeys.erase(std::unique(edgeKeys.begin(), edgeKeys.end()), edgeKeys.end());
+
+        std::vector<double> lenCdf;
+        lenCdf.reserve(edgeKeys.size());
+        double totalLen = 0.0;
+        for (uint64_t ek : edgeKeys) {
+            const Vec3f& a = rawVerts[(uint32_t)(ek >> 32)];
+            const Vec3f& b = rawVerts[(uint32_t)(ek & 0xFFFFFFFFu)];
+            double dx = (double)b.x - a.x, dy = (double)b.y - a.y, dz = (double)b.z - a.z;
+            totalLen += std::sqrt(dx * dx + dy * dy + dz * dz);
+            lenCdf.push_back(totalLen);
+        }
+        if (totalLen > 1e-12 && !edgeKeys.empty()) {
+            outVerts4.resize((size_t)safeCount * 4);
+            uint32_t rng = 0x85EBCA6Bu;
+            for (int i = 0; i < safeCount; ++i) {
+                double u = ((double)i + (double)xorshiftFloat(rng)) / (double)safeCount * totalLen;
+                auto it = std::lower_bound(lenCdf.begin(), lenCdf.end(), u);
+                size_t ei = (it == lenCdf.end()) ? (edgeKeys.size() - 1) : (size_t)(it - lenCdf.begin());
+                const Vec3f& a = rawVerts[(uint32_t)(edgeKeys[ei] >> 32)];
+                const Vec3f& b = rawVerts[(uint32_t)(edgeKeys[ei] & 0xFFFFFFFFu)];
+                float t = xorshiftFloat(rng);
+                float px = a.x + (b.x - a.x) * t;
+                float py = a.y + (b.y - a.y) * t;
+                float pz = a.z + (b.z - a.z) * t;
+                outVerts4[(size_t)i * 4 + 0] = (px - ioCx) * ioInvE;
+                outVerts4[(size_t)i * 4 + 1] = (py - ioCy) * ioInvE;
+                outVerts4[(size_t)i * 4 + 2] = (pz - ioCz) * ioInvE;
+                outVerts4[(size_t)i * 4 + 3] = 1.0f;
+            }
+            return true;
+        }
     }
 
-    float cx = (minX + maxX) * 0.5f;
-    float cy = (minY + maxY) * 0.5f;
-    float cz = (minZ + maxZ) * 0.5f;
-    float maxExtent = std::max({ maxX - minX, maxY - minY, maxZ - minZ, 1e-5f });
-    float invExtent = 1.0f / maxExtent;
-
+    // OBJ_SAMPLE_VERTICES (또는 면 정보가 없는 .obj 폴백)
     size_t rawCount = rawVerts.size();
     size_t targetCount = std::min<size_t>(rawCount, (size_t)MAX_TOTAL_PARTICLES);
-    g_ObjNormalizedVerts.resize(targetCount * 4);
+    outVerts4.resize(targetCount * 4);
     for (size_t i = 0; i < targetCount; ++i) {
         size_t srcIdx = (targetCount == rawCount)
             ? i
             : std::min<size_t>(rawCount - 1, (size_t)((double)i * (double)rawCount / (double)targetCount));
         const Vec3f& v = rawVerts[srcIdx];
-        g_ObjNormalizedVerts[i * 4 + 0] = (v.x - cx) * invExtent;
-        g_ObjNormalizedVerts[i * 4 + 1] = (v.y - cy) * invExtent;
-        g_ObjNormalizedVerts[i * 4 + 2] = (v.z - cz) * invExtent;
-        g_ObjNormalizedVerts[i * 4 + 3] = 1.0f;
+        outVerts4[i * 4 + 0] = (v.x - ioCx) * ioInvE;
+        outVerts4[i * 4 + 1] = (v.y - ioCy) * ioInvE;
+        outVerts4[i * 4 + 2] = (v.z - ioCz) * ioInvE;
+        outVerts4[i * 4 + 3] = 1.0f;
+    }
+    return true;
+}
+
+inline bool LoadObjModelFromPath(const std::string& path, bool switchForm = true) {
+    if (path.empty()) return false;
+
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f, invE = 1.0f;
+    size_t rawCount = 0, triCount = 0;
+    std::vector<float> sampledVerts;
+    if (!ParseAndSampleObjMesh(path, u_obj_sample_mode, u_obj_surface_count, false, cx, cy, cz, invE, sampledVerts, &rawCount, &triCount)) {
+        g_ErrorMessage = std::string(Tr("3D OBJ 파일을 열 수 없거나 유효한 정점이 없습니다:\n",
+            "Failed to open 3D OBJ file or no valid vertices found:\n")) + path;
+        g_ShowError = true;
+        return false;
     }
 
-    g_ObjVertexCount = (int)targetCount;
+    g_ObjNormalizedVerts = std::move(sampledVerts);
+    g_ObjVertexCount = (int)(g_ObjNormalizedVerts.size() / 4);
     u_obj_file_path = path;
     if (switchForm) {
         u_base_form_type = FORM_OBJ_MODEL;
     }
+    auto seqPaths = DiscoverObjSequencePaths(path);
+    g_ObjSequenceCount = (int)seqPaths.size();
+    g_ObjSequenceCurFrame = 0;
     if (!g_FormLayers.empty() && active_form_layer_idx >= 0 && active_form_layer_idx < (int)g_FormLayers.size()) {
-        g_FormLayers[active_form_layer_idx].objFilePath = path;
-        if (switchForm) g_FormLayers[active_form_layer_idx].baseFormType = FORM_OBJ_MODEL;
+        auto& activeL = g_FormLayers[active_form_layer_idx];
+        activeL.objFilePath = path;
+        if (switchForm) activeL.baseFormType = FORM_OBJ_MODEL;
+        activeL.objSampleMode = u_obj_sample_mode;
+        activeL.objSurfaceCount = u_obj_surface_count;
+        activeL.objSequenceEnabled = u_obj_sequence_enabled;
+        activeL.objSequenceFps = u_obj_sequence_fps;
+        activeL.objSequenceLoop = u_obj_sequence_loop;
+        // 해당 레이어 GPU OBJ 캐시 강제 갱신
+        if (g_ActiveCompIdx >= 0 && g_ActiveCompIdx < MAX_COMPOSITIONS && active_form_layer_idx < MAX_FORM_LAYERS) {
+            auto& gc = g_CompLayerGpu[g_ActiveCompIdx][active_form_layer_idx];
+            gc.loadedObjPath.clear();
+            gc.objSeqFrameCache.clear();
+            gc.objSeqCacheOrder.clear();
+            gc.objSeqCurFrame = -1;
+        }
     }
     RebuildParticleBuffer();
 
-    char msgBuf[192];
-    if (rawCount > (size_t)MAX_TOTAL_PARTICLES) {
-        snprintf(msgBuf, sizeof(msgBuf), "%s %d / %zu pts",
-            Tr("OBJ 모델 로드 (균등 샘플링):", "Loaded OBJ Model (Subsampled):"), g_ObjVertexCount, rawCount);
+    char msgBuf[224];
+    if (g_ObjSequenceCount > 1) {
+        snprintf(msgBuf, sizeof(msgBuf), "%s %d pts (%d seq frames)",
+            Tr("OBJ 모델 로드 완료:", "Loaded OBJ Model:"), g_ObjVertexCount, g_ObjSequenceCount);
     }
     else {
-        snprintf(msgBuf, sizeof(msgBuf), "%s %d pts",
-            Tr("OBJ 모델 로드 완료:", "Loaded OBJ Model:"), g_ObjVertexCount);
+        snprintf(msgBuf, sizeof(msgBuf), "%s %d pts (raw %zu v / %zu f)",
+            Tr("OBJ 모델 로드 완료:", "Loaded OBJ Model:"), g_ObjVertexCount, rawCount, triCount);
     }
     g_SaveStatusText = msgBuf;
     g_SaveStatusTimer = 3.0f;
@@ -1846,6 +2143,7 @@ inline void SaveAppSettings() {
     f << "Process_Priority = " << u_process_priority_idx << "\n";
     f << "Show_Perf_Hud = " << (u_show_perf_hud ? 1 : 0) << "\n";
     f << "Monitor_Vst_Audio = " << (u_monitor_vst_audio ? 1 : 0) << "\n";
+    f << "Advanced_Mode = " << (u_advanced_mode ? 1 : 0) << "\n";
 }
 
 inline void LoadAppSettings() {
@@ -1879,6 +2177,7 @@ inline void LoadAppSettings() {
         else if (key == "Process_Priority") u_process_priority_idx = std::clamp(val, 0, 2);
         else if (key == "Show_Perf_Hud") u_show_perf_hud = (val != 0);
         else if (key == "Monitor_Vst_Audio") { u_monitor_vst_audio = (val != 0); hasMonitorVst = true; }
+        else if (key == "Advanced_Mode") u_advanced_mode = (val != 0);
     }
     if (!hasMonitorVst) u_monitor_vst_audio = false;
     g_ActivePreviewScaleIdx = u_preview_res_scale;
@@ -2109,6 +2408,56 @@ inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaT
         }
     }
 
+    size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
+    if (layer.mediaReverse) {
+        // 역재생 전용 바운디드 GOP 청크 캐시 (실시간 60fps & 오프라인 Export 모두 부드럽고 프레임 정확)
+        dec.ClosePipe();
+        double chunkEnd = dec.revChunkStartSec + (double)(dec.revChunkFrames.empty() ? 0 : (dec.revChunkFrames.size() - 1)) * std::max(1e-4, dec.revChunkStepSec);
+        bool inChunk = (!dec.revChunkFrames.empty() && targetSec >= dec.revChunkStartSec - frameStepSec * 0.55 && targetSec <= chunkEnd + frameStepSec * 0.55);
+        if (!inChunk) {
+            size_t memCapFrames = std::max<size_t>(4, (size_t)(64 * 1024 * 1024) / std::max<size_t>(1, fBytes));
+            int chunkFrames = (int)std::min<size_t>(36, memCapFrames);
+            double chunkStart = std::max(0.0, targetSec - (double)(chunkFrames - 1) * frameStepSec);
+            dec.revChunkFrames.clear();
+            dec.revChunkStartSec = chunkStart;
+            dec.revChunkStepSec = frameStepSec;
+
+            char cmd[2048];
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -v error -ss %.4f -i \"%s\" -frames:v %d -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -vf vflip -an -",
+                chunkStart, dec.path.c_str(), chunkFrames);
+            HANDLE hTmp = NULL;
+            FILE* tmpPipe = OpenHiddenPipe(cmd, "rb", &hTmp);
+            if (tmpPipe) {
+                dec.revChunkFrames.reserve((size_t)chunkFrames);
+                for (int fi = 0; fi < chunkFrames; ++fi) {
+                    std::vector<uint8_t> fb(fBytes);
+                    size_t got = fread(fb.data(), 1, fBytes, tmpPipe);
+                    if (got == fBytes) dec.revChunkFrames.push_back(std::move(fb));
+                    else break;
+                }
+                if (hTmp) { TerminateProcess(hTmp, 0); CloseHandle(hTmp); }
+                fclose(tmpPipe);
+            }
+        }
+        if (!dec.revChunkFrames.empty()) {
+            int idx = (int)std::llround((targetSec - dec.revChunkStartSec) / std::max(1e-4, dec.revChunkStepSec));
+            idx = std::clamp(idx, 0, (int)dec.revChunkFrames.size() - 1);
+            if (!dec.hasUploadedFrame || std::abs(targetSec - dec.lastTargetSec) > frameStepSec * 0.25) {
+                glBindTexture(GL_TEXTURE_2D, dec.tex);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.revChunkFrames[idx].data());
+                dec.hasUploadedFrame = true;
+            }
+        }
+        dec.lastTargetSec = targetSec;
+        return dec.tex;
+    }
+    if (!dec.revChunkFrames.empty()) {
+        dec.revChunkFrames.clear();
+        dec.revChunkStartSec = -1.0;
+    }
+
     auto openAndReadFirstFrame = [&](double seekSec) -> bool {
         dec.ClosePipe();
         char cmd[2048];
@@ -2117,7 +2466,6 @@ inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaT
             std::max(0.0, seekSec), dec.path.c_str());
         dec.pipe = OpenHiddenPipe(cmd, "rb", &dec.hProc);
         if (!dec.pipe) return false;
-        size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
         size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
         if (got == fBytes) {
             dec.pipeCurrentSec = seekSec;
@@ -2143,7 +2491,6 @@ inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaT
     }
 
     if (targetSec >= dec.pipeCurrentSec + frameStepSec * 0.55) {
-        size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
         int maxReads = isOfflineExport ? 24 : 8;
         int reads = 0;
         bool gotNew = false;
@@ -2174,11 +2521,114 @@ inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaT
     return dec.tex;
 }
 
+// 3단계-B1: Animated Video Sprite 전용 레이어별 독립 비디오 텍스처 업데이터 (정방향 Top-Down UV)
+inline GLuint UpdateAndGetSpriteVideoTexture(const FormLayer& layer, float timeSec, bool isOfflineExport, int& outW, int& outH) {
+    outW = 0; outH = 0;
+    if (!layer.spriteIsVideo || layer.spriteFilePath.empty()) return 0;
+
+    int decKey = -(layer.layerId * 1000 + 7);
+    auto& decPtr = g_MediaAssetCache.videoDecoders[decKey];
+    if (!decPtr) decPtr = std::make_unique<VideoStreamDecoderState>();
+    VideoStreamDecoderState& dec = *decPtr;
+
+    if (dec.path != layer.spriteFilePath || dec.width <= 0 || dec.height <= 0 || dec.tex == 0) {
+        dec.DestroyAll();
+        dec.path = layer.spriteFilePath;
+        VideoMetaInfo meta;
+        if (!ProbeVideoFileMetadata(layer.spriteFilePath, meta)) return 0;
+        // 스프라이트용이므로 초고해상도 영상은 최대 512px로 안전 리스케일해 실시간 성능 보호
+        int tw = meta.width, th = meta.height;
+        if (tw > 512 || th > 512) {
+            double sc = 512.0 / (double)std::max(tw, th);
+            tw = std::max(2, ((int)std::round(tw * sc)) & ~1);
+            th = std::max(2, ((int)std::round(th * sc)) & ~1);
+        }
+        dec.width = tw;
+        dec.height = th;
+        dec.durationSec = meta.durationSec;
+        dec.fps = std::clamp(meta.fps, 1.0, 120.0);
+        dec.frameBuf.assign((size_t)dec.width * (size_t)dec.height * 3, 0);
+
+        glGenTextures(1, &dec.tex);
+        glBindTexture(GL_TEXTURE_2D, dec.tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, dec.width, dec.height, 0, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
+    }
+
+    outW = dec.width; outH = dec.height;
+    double frameStepSec = 1.0 / std::clamp(dec.fps, 1.0, 120.0);
+    double targetSec = std::max(0.0, (double)timeSec);
+    if (dec.durationSec > 0.05) {
+        targetSec = std::fmod(targetSec, dec.durationSec);
+        if (targetSec < 0.0) targetSec += dec.durationSec;
+    }
+
+    size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
+    auto openSpritePipe = [&](double seekSec) -> bool {
+        dec.ClosePipe();
+        char cmd[2048];
+        snprintf(cmd, sizeof(cmd),
+            "ffmpeg -v error -ss %.4f -i \"%s\" -vf \"scale=%d:%d\" -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -an -",
+            std::max(0.0, seekSec), dec.path.c_str(), dec.width, dec.height);
+        dec.pipe = OpenHiddenPipe(cmd, "rb", &dec.hProc);
+        if (!dec.pipe) return false;
+        size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
+        if (got == fBytes) {
+            dec.pipeCurrentSec = seekSec;
+            dec.hasUploadedFrame = true;
+            glBindTexture(GL_TEXTURE_2D, dec.tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
+            return true;
+        }
+        dec.ClosePipe();
+        return false;
+    };
+
+    double maxJump = isOfflineExport ? 0.35 : 0.65;
+    bool needSeek = (!dec.pipe) || (!dec.hasUploadedFrame)
+        || (targetSec < dec.pipeCurrentSec - frameStepSec * 1.25)
+        || (targetSec > dec.pipeCurrentSec + maxJump);
+    if (needSeek) {
+        openSpritePipe(targetSec);
+        dec.lastTargetSec = targetSec;
+        return dec.tex;
+    }
+    if (targetSec >= dec.pipeCurrentSec + frameStepSec * 0.55) {
+        int maxReads = isOfflineExport ? 24 : 8;
+        int reads = 0;
+        bool gotNew = false;
+        while (reads < maxReads && dec.pipe && dec.pipeCurrentSec + frameStepSec * 0.55 <= targetSec) {
+            size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
+            if (got == fBytes) { dec.pipeCurrentSec += frameStepSec; gotNew = true; ++reads; }
+            else { dec.ClosePipe(); openSpritePipe(targetSec); gotNew = false; break; }
+        }
+        if (gotNew) {
+            dec.hasUploadedFrame = true;
+            glBindTexture(GL_TEXTURE_2D, dec.tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
+        }
+    }
+    dec.lastTargetSec = targetSec;
+    return dec.tex;
+}
+
 inline void ReleaseVideoDecoderForLayer(int layerId) {
     auto it = g_MediaAssetCache.videoDecoders.find(layerId);
     if (it != g_MediaAssetCache.videoDecoders.end()) {
         if (it->second) it->second->DestroyAll();
         g_MediaAssetCache.videoDecoders.erase(it);
+    }
+    int sprKey = -(layerId * 1000 + 7);
+    auto sit = g_MediaAssetCache.videoDecoders.find(sprKey);
+    if (sit != g_MediaAssetCache.videoDecoders.end()) {
+        if (sit->second) sit->second->DestroyAll();
+        g_MediaAssetCache.videoDecoders.erase(sit);
     }
 }
 
@@ -2254,6 +2704,34 @@ inline void UnloadCustomSpriteImage() {
 
 inline bool LoadCustomSpriteImage(const std::string& path, bool switchType = true) {
     if (path.empty()) return false;
+    if (IsVideoFileExtension(path)) {
+        VideoMetaInfo meta;
+        if (!ProbeVideoFileMetadata(path, meta)) {
+            g_ErrorMessage = std::string(Tr("비디오 스프라이트 정보를 읽을 수 없습니다 (FFmpeg/ffprobe 확인):\n",
+                "Failed to read video sprite metadata (check FFmpeg/ffprobe):\n")) + path;
+            g_ShowError = true;
+            return false;
+        }
+        customSpriteTexW = meta.width;
+        customSpriteTexH = meta.height;
+        u_sprite_file_path = path;
+        u_sprite_is_video = true;
+        if (switchType && u_particle_type != PARTICLE_TEXTURED_POLYGON_3D) {
+            u_particle_type = PARTICLE_CUSTOM_SPRITE;
+        }
+        if (!g_FormLayers.empty() && active_form_layer_idx >= 0 && active_form_layer_idx < (int)g_FormLayers.size()) {
+            auto& activeL = g_FormLayers[active_form_layer_idx];
+            activeL.spriteFilePath = path;
+            activeL.spriteIsVideo = true;
+            if (switchType && activeL.particleType != PARTICLE_TEXTURED_POLYGON_3D) {
+                activeL.particleType = PARTICLE_CUSTOM_SPRITE;
+            }
+        }
+        g_SaveStatusText = std::string(Tr("비디오 스프라이트 로드 완료: ", "Loaded Video Sprite: ")) + GetShortFileName(path);
+        g_SaveStatusTimer = 2.5f;
+        return true;
+    }
+
     int w = 0, h = 0, nrChannels = 0;
     // OpenGL gl_PointCoord는 (0,0)이 좌상단이므로 flip=false로 로드해 스프라이트가 정방향으로 표시되게 함
     stbi_set_flip_vertically_on_load(false);
@@ -2278,10 +2756,13 @@ inline bool LoadCustomSpriteImage(const std::string& path, bool switchType = tru
     customSpriteTexW = w;
     customSpriteTexH = h;
     u_sprite_file_path = path;
-    if (switchType) u_particle_type = PARTICLE_CUSTOM_SPRITE;
+    u_sprite_is_video = false;
+    if (switchType && u_particle_type != PARTICLE_TEXTURED_POLYGON_3D) u_particle_type = PARTICLE_CUSTOM_SPRITE;
     if (!g_FormLayers.empty() && active_form_layer_idx >= 0 && active_form_layer_idx < (int)g_FormLayers.size()) {
-        g_FormLayers[active_form_layer_idx].spriteFilePath = path;
-        if (switchType) g_FormLayers[active_form_layer_idx].particleType = PARTICLE_CUSTOM_SPRITE;
+        auto& activeL = g_FormLayers[active_form_layer_idx];
+        activeL.spriteFilePath = path;
+        activeL.spriteIsVideo = false;
+        if (switchType && activeL.particleType != PARTICLE_TEXTURED_POLYGON_3D) activeL.particleType = PARTICLE_CUSTOM_SPRITE;
     }
     g_SaveStatusText = std::string(Tr("스프라이트 로드 완료: ", "Loaded Custom Sprite: ")) + GetShortFileName(path);
     g_SaveStatusTimer = 2.5f;
@@ -2862,6 +3343,8 @@ inline void SyncGlobalsToFormLayer(FormLayer& L) {
     L.mediaTimeOffset = u_media_time_offset;
     L.mediaLoop = u_media_loop;
     L.mediaPlaybackSpeed = u_media_playback_speed;
+    L.mediaReverse = u_media_reverse;
+    L.mediaOrigDurationSec = u_media_orig_duration_sec;
 
     L.baseFormType = u_base_form_type;
     L.formParticlesX = u_form_particles_x; L.formParticlesY = u_form_particles_y; L.formParticlesZ = u_form_particles_z;
@@ -2875,6 +3358,11 @@ inline void SyncGlobalsToFormLayer(FormLayer& L) {
     L.stringTaperCurve = u_string_taper_curve;
     L.objFilePath = u_obj_file_path;
     L.objScale = u_obj_scale;
+    L.objSampleMode = u_obj_sample_mode;
+    L.objSurfaceCount = u_obj_surface_count;
+    L.objSequenceEnabled = u_obj_sequence_enabled;
+    L.objSequenceFps = u_obj_sequence_fps;
+    L.objSequenceLoop = u_obj_sequence_loop;
 
     L.ptSize = u_pt_size;
     L.coreRatio = u_core_ratio;
@@ -2890,6 +3378,11 @@ inline void SyncGlobalsToFormLayer(FormLayer& L) {
     L.polygonOrientToCamera = u_polygon_orient_to_camera;
     L.polygonDoubleSidedLighting = u_polygon_double_sided_lighting;
     L.spriteFilePath = u_sprite_file_path;
+    L.spriteGridCols = u_sprite_grid_cols;
+    L.spriteGridRows = u_sprite_grid_rows;
+    L.spriteAnimFps = u_sprite_anim_fps;
+    L.spriteTimeMode = u_sprite_time_mode;
+    L.spriteIsVideo = u_sprite_is_video;
     g_QuickMap.colorStrength = u_qmap_color_strength;
     L.quickMap = g_QuickMap;
 
@@ -3051,6 +3544,8 @@ inline void SyncFormLayerToGlobals(const FormLayer& L) {
     u_media_time_offset = L.mediaTimeOffset;
     u_media_loop = L.mediaLoop;
     u_media_playback_speed = L.mediaPlaybackSpeed;
+    u_media_reverse = L.mediaReverse;
+    u_media_orig_duration_sec = L.mediaOrigDurationSec;
     SyncActiveEffectMirrorsFromLayer(L);
 
     u_base_form_type = L.baseFormType;
@@ -3065,6 +3560,11 @@ inline void SyncFormLayerToGlobals(const FormLayer& L) {
     u_string_taper_curve = L.stringTaperCurve;
     u_obj_file_path = L.objFilePath;
     u_obj_scale = L.objScale;
+    u_obj_sample_mode = L.objSampleMode;
+    u_obj_surface_count = L.objSurfaceCount;
+    u_obj_sequence_enabled = L.objSequenceEnabled;
+    u_obj_sequence_fps = L.objSequenceFps;
+    u_obj_sequence_loop = L.objSequenceLoop;
 
     u_pt_size = L.ptSize;
     u_core_ratio = L.coreRatio;
@@ -3080,6 +3580,11 @@ inline void SyncFormLayerToGlobals(const FormLayer& L) {
     u_polygon_orient_to_camera = L.polygonOrientToCamera;
     u_polygon_double_sided_lighting = L.polygonDoubleSidedLighting;
     u_sprite_file_path = L.spriteFilePath;
+    u_sprite_grid_cols = L.spriteGridCols;
+    u_sprite_grid_rows = L.spriteGridRows;
+    u_sprite_anim_fps = L.spriteAnimFps;
+    u_sprite_time_mode = L.spriteTimeMode;
+    u_sprite_is_video = L.spriteIsVideo;
     g_QuickMap = L.quickMap;
     u_qmap_color_strength = L.quickMap.colorStrength;
 
@@ -3275,13 +3780,8 @@ inline Mat4f ComputeLayerParentWorldMatrix(int layerIdx) {
 }
 
 inline Mat4f ComputeSceneBaseMatrix() {
-    float z = std::max(0.05f, u_zoom);
-    Mat4f T = MakeTranslateMatrix(u_pos_x, u_pos_y, 0.0f);
-    Mat4f S = MakeScaleMatrix(z, z, z);
-    Mat4f Rz = MakeRotateZMatrix(u_rot_z);
-    Mat4f Ry = MakeRotateYMatrix(u_rot_y);
-    Mat4f Rx = MakeRotateXMatrix(u_rot_x);
-    return Mat4Mul(T, Mat4Mul(S, Mat4Mul(Rz, Mat4Mul(Ry, Rx))));
+    // Part A-2: 레이어 3D Transform / Null Object / 3D Camera 중심 표준 구조 — 신규 프로젝트에서는 항상 항등 행렬
+    return Mat4f{};
 }
 
 inline void ComputeEffectiveCameraVectorsForList(const std::vector<FormLayer>& layers, Vec3f& outEye, Vec3f& outTgt, Vec3f& outBaseUp) {
@@ -3304,6 +3804,15 @@ inline void ComputeEffectiveCameraVectors(Vec3f& outEye, Vec3f& outTgt, Vec3f& o
 inline void CleanupSingleFormLayerGpuCache(FormLayerGpuCache& c) {
     if (c.particleSSBO != 0) { glDeleteBuffers(1, &c.particleSSBO); c.particleSSBO = 0; }
     if (c.objVertexSSBO != 0) { glDeleteBuffers(1, &c.objVertexSSBO); c.objVertexSSBO = 0; }
+    c.objSeqPaths.clear();
+    c.objSeqFrameCache.clear();
+    c.objSeqCacheOrder.clear();
+    c.objSeqCurFrame = -1;
+    c.objSeqHasNormBounds = false;
+    c.loadedObjPath.clear();
+    c.loadedObjSampleMode = -1;
+    c.loadedObjSurfaceCount = -1;
+    c.loadedObjSeqEnabled = false;
     if (c.lmapTex != 0) { glDeleteTextures(1, &c.lmapTex); c.lmapTex = 0; }
     if (c.spriteTex != 0) { glDeleteTextures(1, &c.spriteTex); c.spriteTex = 0; }
     if (c.textTex != 0) { glDeleteTextures(1, &c.textTex); c.textTex = 0; }
@@ -3666,6 +4175,7 @@ inline void AddNewSceneLayer(int layerType) {
     else if (nl.layerType == LAYER_SOLID) {
         nl.name = "Solid " + std::to_string(typeCount + 1);
         nl.blendMode = LAYER_BLEND_ALPHA;
+        nl.glowWeight = 0.0f;
         nl.solidWidth = 600.0f;
         nl.solidHeight = 400.0f;
         nl.solidColor[0] = 0.16f; nl.solidColor[1] = 0.24f; nl.solidColor[2] = 0.38f; nl.solidColor[3] = 1.0f;
@@ -3708,9 +4218,11 @@ inline void AddNewSceneLayer(int layerType) {
     else if (nl.layerType == LAYER_MEDIA) {
         nl.name = "Media Layer " + std::to_string(typeCount + 1);
         nl.blendMode = LAYER_BLEND_ALPHA;
+        nl.glowWeight = 0.0f;
         nl.mediaFitMode = MEDIA_FIT_CONTAIN;
         nl.mediaLoop = true;
         nl.mediaPlaybackSpeed = 1.0f;
+        nl.mediaReverse = false;
     }
 
     g_FormLayers.push_back(nl);
@@ -3769,6 +4281,7 @@ inline int CreateMediaSceneLayerFromPath(const std::string& path, bool isVideo, 
     nl.name = GetShortFileName(path);
     nl.visible = true;
     nl.blendMode = LAYER_BLEND_ALPHA;
+    nl.glowWeight = 0.0f;
     nl.mediaPath = path;
     nl.mediaIsVideo = isVideo;
     nl.mediaFitMode = MEDIA_FIT_CONTAIN;
@@ -3777,6 +4290,8 @@ inline int CreateMediaSceneLayerFromPath(const std::string& path, bool isVideo, 
     nl.mediaTimeOffset = 0.0f;
     nl.mediaLoop = true;
     nl.mediaPlaybackSpeed = 1.0f;
+    nl.mediaReverse = false;
+    nl.mediaOrigDurationSec = isVideo ? mediaDurSec : 0.0f;
     nl.solidWidth = (float)mw;
     nl.solidHeight = (float)mh;
 
@@ -3833,6 +4348,7 @@ inline bool ReplaceActiveMediaLayerFile(const std::string& path) {
     ReleaseVideoDecoderForLayer(activeL.layerId);
     activeL.mediaPath = path;
     activeL.mediaIsVideo = isVid;
+    activeL.mediaOrigDurationSec = isVid ? newDur : 0.0f;
     activeL.name = GetShortFileName(path);
     activeL.solidWidth = (float)mw;
     activeL.solidHeight = (float)mh;
@@ -3845,7 +4361,10 @@ inline bool ReplaceActiveMediaLayerFile(const std::string& path) {
             c.clipType = isVid ? CLIP_VIDEO : CLIP_IMAGE;
             c.mediaPath = path;
             c.name = activeL.name;
-            if (isVid && newDur > 0.1f) c.durationSec = newDur;
+            if (isVid && newDur > 0.1f) {
+                c.origMediaDurationSec = newDur;
+                c.durationSec = std::max(0.05f, newDur / std::clamp(activeL.mediaPlaybackSpeed, 0.05f, 8.0f));
+            }
         }
     }
     SyncFormLayerToGlobals(activeL);
@@ -4055,62 +4574,94 @@ inline bool ExtractVideoFreezeFrameToTexture(GLuint& texId, const std::string& v
 }
 
 // 컴포지션·레이어별 독립 GPU 캐시(SSBO / OBJ / Custom LayerMap / Built-in Text / Custom Sprite / Quick Maps LUT / Freeze Frame) 지연 갱신
-inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormLayer& L, int& outGx, int& outGy, int& outGz, int& outTotal) {
+inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormLayer& L, int& outGx, int& outGy, int& outGz, int& outTotal, float evalTimeSec = 0.0f) {
     compIdx = std::clamp(compIdx, 0, MAX_COMPOSITIONS - 1);
     slotIdx = std::clamp(slotIdx, 0, MAX_FORM_LAYERS - 1);
     FormLayerGpuCache& cache = g_CompLayerGpu[compIdx][slotIdx];
 
     ComputeSafeParticleGridDims(L.formParticlesX, L.formParticlesY, L.formParticlesZ, outGx, outGy, outGz, outTotal);
 
-    // 1) OBJ 정점 SSBO
+    // 1) OBJ 정점/모서리/표면 SSBO + .OBJ 시퀀스 애니메이션 (바운디드 64프레임 캐시)
     if (L.baseFormType == FORM_OBJ_MODEL && !L.objFilePath.empty()) {
-        if (cache.loadedObjPath != L.objFilePath || cache.objVertexSSBO == 0) {
+        int reqMode = std::clamp(L.objSampleMode, (int)OBJ_SAMPLE_VERTICES, (int)OBJ_SAMPLE_SURFACE);
+        int reqCount = std::clamp(L.objSurfaceCount, 1000, MAX_TOTAL_PARTICLES);
+        bool objConfigChanged = (cache.loadedObjPath != L.objFilePath)
+            || (cache.loadedObjSampleMode != reqMode)
+            || (reqMode != OBJ_SAMPLE_VERTICES && cache.loadedObjSurfaceCount != reqCount)
+            || (cache.loadedObjSeqEnabled != L.objSequenceEnabled)
+            || (cache.objVertexSSBO == 0);
+
+        if (objConfigChanged) {
             cache.loadedObjPath = L.objFilePath;
+            cache.loadedObjSampleMode = reqMode;
+            cache.loadedObjSurfaceCount = reqCount;
+            cache.loadedObjSeqEnabled = L.objSequenceEnabled;
+            cache.objSeqFrameCache.clear();
+            cache.objSeqCacheOrder.clear();
+            cache.objSeqCurFrame = -1;
+            cache.objSeqHasNormBounds = false;
             cache.objVertexCount = 0;
-            std::wstring wPath = ConvertPathToWide(L.objFilePath);
-            std::ifstream f(wPath);
-            if (!f.is_open()) f.open(L.objFilePath);
-            if (f.is_open()) {
-                std::vector<Vec3f> rawVerts;
-                rawVerts.reserve(16384);
-                std::string line;
-                while (std::getline(f, line)) {
-                    const char* p = line.c_str();
-                    while (*p == ' ' || *p == '\t') ++p;
-                    if (p[0] == 'v' && (p[1] == ' ' || p[1] == '\t')) {
-                        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
-                        if (sscanf(p + 2, "%f %f %f", &vx, &vy, &vz) == 3 && std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)) {
-                            rawVerts.push_back({ vx, vy, vz });
-                        }
+            cache.objSeqPaths = L.objSequenceEnabled ? DiscoverObjSequencePaths(L.objFilePath) : std::vector<std::string>{ L.objFilePath };
+            if (cache.objSeqPaths.empty()) cache.objSeqPaths.push_back(L.objFilePath);
+        }
+
+        int targetFrameIdx = 0;
+        if (L.objSequenceEnabled && cache.objSeqPaths.size() > 1) {
+            int nFrames = (int)cache.objSeqPaths.size();
+            float fps = std::clamp(L.objSequenceFps, 1.0f, 120.0f);
+            long long rawFi = (long long)std::floor(std::max(0.0f, evalTimeSec) * fps);
+            if (L.objSequenceLoop) {
+                targetFrameIdx = (int)(rawFi % nFrames);
+                if (targetFrameIdx < 0) targetFrameIdx += nFrames;
+            }
+            else {
+                targetFrameIdx = (int)std::clamp<long long>(rawFi, 0, nFrames - 1);
+            }
+        }
+
+        if (targetFrameIdx != cache.objSeqCurFrame || cache.objVertexCount <= 0) {
+            auto itF = cache.objSeqFrameCache.find(targetFrameIdx);
+            if (itF == cache.objSeqFrameCache.end()) {
+                // 첫 프레임 정규화 경계를 캐시해 시퀀스 프레임 간 스케일/중심 흔들림 방지
+                if (!cache.objSeqHasNormBounds && targetFrameIdx != 0 && !cache.objSeqPaths.empty()) {
+                    std::vector<float> f0Verts;
+                    if (ParseAndSampleObjMesh(cache.objSeqPaths[0], reqMode, reqCount, false,
+                        cache.objSeqNormCx, cache.objSeqNormCy, cache.objSeqNormCz, cache.objSeqNormInvE, f0Verts)) {
+                        cache.objSeqHasNormBounds = true;
+                        cache.objSeqFrameCache[0] = std::move(f0Verts);
+                        cache.objSeqCacheOrder.push_back(0);
                     }
                 }
-                if (!rawVerts.empty()) {
-                    float minX = rawVerts[0].x, maxX = rawVerts[0].x;
-                    float minY = rawVerts[0].y, maxY = rawVerts[0].y;
-                    float minZ = rawVerts[0].z, maxZ = rawVerts[0].z;
-                    for (const auto& v : rawVerts) {
-                        minX = std::min(minX, v.x); maxX = std::max(maxX, v.x);
-                        minY = std::min(minY, v.y); maxY = std::max(maxY, v.y);
-                        minZ = std::min(minZ, v.z); maxZ = std::max(maxZ, v.z);
+                std::vector<float> sampled;
+                bool ok = ParseAndSampleObjMesh(cache.objSeqPaths[targetFrameIdx], reqMode, reqCount,
+                    cache.objSeqHasNormBounds,
+                    cache.objSeqNormCx, cache.objSeqNormCy, cache.objSeqNormCz, cache.objSeqNormInvE, sampled);
+                if (ok && !sampled.empty()) {
+                    cache.objSeqHasNormBounds = true;
+                    // 메모리 안전 상한: 최대 64프레임 캐싱 (초과 시 가장 오래된 프레임 축출)
+                    constexpr size_t MAX_OBJ_SEQ_CACHE_FRAMES = 64;
+                    while (cache.objSeqCacheOrder.size() >= MAX_OBJ_SEQ_CACHE_FRAMES) {
+                        int evictIdx = cache.objSeqCacheOrder.front();
+                        cache.objSeqCacheOrder.erase(cache.objSeqCacheOrder.begin());
+                        if (evictIdx != targetFrameIdx) cache.objSeqFrameCache.erase(evictIdx);
                     }
-                    float cx = (minX + maxX) * 0.5f, cy = (minY + maxY) * 0.5f, cz = (minZ + maxZ) * 0.5f;
-                    float invE = 1.0f / std::max({ maxX - minX, maxY - minY, maxZ - minZ, 1e-5f });
-                    size_t rawN = rawVerts.size();
-                    size_t tgtN = std::min<size_t>(rawN, (size_t)MAX_TOTAL_PARTICLES);
-                    std::vector<float> normVerts(tgtN * 4);
-                    for (size_t i = 0; i < tgtN; ++i) {
-                        size_t si = (tgtN == rawN) ? i : std::min<size_t>(rawN - 1, (size_t)((double)i * (double)rawN / (double)tgtN));
-                        normVerts[i * 4 + 0] = (rawVerts[si].x - cx) * invE;
-                        normVerts[i * 4 + 1] = (rawVerts[si].y - cy) * invE;
-                        normVerts[i * 4 + 2] = (rawVerts[si].z - cz) * invE;
-                        normVerts[i * 4 + 3] = 1.0f;
-                    }
-                    if (cache.objVertexSSBO == 0) glGenBuffers(1, &cache.objVertexSSBO);
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, cache.objVertexSSBO);
-                    glBufferData(GL_SHADER_STORAGE_BUFFER, normVerts.size() * sizeof(float), normVerts.data(), GL_STATIC_DRAW);
-                    cache.objVertexCount = (int)tgtN;
+                    cache.objSeqFrameCache[targetFrameIdx] = std::move(sampled);
+                    cache.objSeqCacheOrder.push_back(targetFrameIdx);
+                    itF = cache.objSeqFrameCache.find(targetFrameIdx);
                 }
             }
+            if (itF != cache.objSeqFrameCache.end() && !itF->second.empty()) {
+                if (cache.objVertexSSBO == 0) glGenBuffers(1, &cache.objVertexSSBO);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, cache.objVertexSSBO);
+                glBufferData(GL_SHADER_STORAGE_BUFFER, itF->second.size() * sizeof(float), itF->second.data(), GL_DYNAMIC_DRAW);
+                cache.objVertexCount = (int)(itF->second.size() / 4);
+                cache.objSeqCurFrame = targetFrameIdx;
+            }
+        }
+        if (compIdx == g_ActiveCompIdx && slotIdx == active_form_layer_idx) {
+            g_ObjVertexCount = cache.objVertexCount;
+            g_ObjSequenceCount = (int)cache.objSeqPaths.size();
+            g_ObjSequenceCurFrame = std::max(0, cache.objSeqCurFrame);
         }
         if (cache.objVertexCount > 0) {
             outTotal = std::clamp(cache.objVertexCount, 1, MAX_TOTAL_PARTICLES);
@@ -4194,8 +4745,8 @@ inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormL
         }
     }
 
-    // 5) 레이어별 Custom Sprite 텍스처 (Custom Sprite 및 3D Textured Polygon 공용)
-    if ((L.particleType == PARTICLE_CUSTOM_SPRITE || L.particleType == PARTICLE_TEXTURED_POLYGON_3D) && !L.spriteFilePath.empty()) {
+    // 5) 레이어별 Custom Sprite 텍스처 (정지 이미지 및 스프라이트 시트; 비디오 스프라이트는 렌더 단계에서 시간 동기화)
+    if ((L.particleType == PARTICLE_CUSTOM_SPRITE || L.particleType == PARTICLE_TEXTURED_POLYGON_3D) && !L.spriteFilePath.empty() && !L.spriteIsVideo) {
         if (cache.loadedSpritePath != L.spriteFilePath || cache.spriteTex == 0) {
             cache.loadedSpritePath = L.spriteFilePath;
             int w = 0, h = 0, ch = 0;
@@ -5272,7 +5823,18 @@ inline bool SplitSingleClipAtTimeEngine(int clipIdx, float sliceTimeSec) {
     rightClip.id = g_NextClipId++;
     rightClip.startTimeSec = sliceTimeSec;
     rightClip.durationSec = orig.durationSec - localSplit;
-    rightClip.sourceOffsetSec = orig.sourceOffsetSec + localSplit;
+    if (orig.clipType == CLIP_VIDEO) {
+        float spd = 1.0f;
+        for (const auto& L : g_FormLayers) {
+            if (L.layerId == orig.linkedLayerId) { spd = std::clamp(L.mediaPlaybackSpeed, 0.05f, 8.0f); break; }
+        }
+        rightClip.sourceOffsetSec = orig.sourceOffsetSec + localSplit * spd;
+        g_PlaylistClips[clipIdx].origMediaDurationSec = localSplit * spd;
+        rightClip.origMediaDurationSec = rightClip.durationSec * spd;
+    }
+    else {
+        rightClip.sourceOffsetSec = orig.sourceOffsetSec + localSplit;
+    }
 
     g_PlaylistClips[clipIdx].durationSec = localSplit;
 
@@ -7277,6 +7839,8 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "MedOff = " << L.mediaTimeOffset << "\n";
     f << p << "MedLoop = " << (L.mediaLoop ? 1 : 0) << "\n";
     f << p << "MedSpd = " << L.mediaPlaybackSpeed << "\n";
+    f << p << "MedRev = " << (L.mediaReverse ? 1 : 0) << "\n";
+    f << p << "MedOrigDur = " << L.mediaOrigDurationSec << "\n";
     f << p << "TlBound = " << (L.hasTimelineClipBound ? 1 : 0) << "\n";
     f << p << "FXCount = " << L.effects.size() << "\n";
     for (size_t fi = 0; fi < L.effects.size(); ++fi) {
@@ -7314,6 +7878,11 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "StrTapCrv = " << L.stringTaperCurve << "\n";
     f << p << "ObjPath = " << EscapeSingleLineText(L.objFilePath) << "\n";
     f << p << "ObjScale = " << L.objScale << "\n";
+    f << p << "ObjMode = " << L.objSampleMode << "\n";
+    f << p << "ObjSurfCnt = " << L.objSurfaceCount << "\n";
+    f << p << "ObjSeqEn = " << (L.objSequenceEnabled ? 1 : 0) << "\n";
+    f << p << "ObjSeqFps = " << L.objSequenceFps << "\n";
+    f << p << "ObjSeqLoop = " << (L.objSequenceLoop ? 1 : 0) << "\n";
 
     f << p << "PtSize = " << L.ptSize << "\n";
     f << p << "CoreR = " << L.coreRatio << "\n";
@@ -7335,6 +7904,11 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "PolyCam = " << (L.polygonOrientToCamera ? 1 : 0) << "\n";
     f << p << "PolyDbl = " << (L.polygonDoubleSidedLighting ? 1 : 0) << "\n";
     f << p << "SpritePath = " << EscapeSingleLineText(L.spriteFilePath) << "\n";
+    f << p << "SprCols = " << L.spriteGridCols << "\n";
+    f << p << "SprRows = " << L.spriteGridRows << "\n";
+    f << p << "SprFps = " << L.spriteAnimFps << "\n";
+    f << p << "SprTimeMd = " << L.spriteTimeMode << "\n";
+    f << p << "SprVid = " << (L.spriteIsVideo ? 1 : 0) << "\n";
 
     f << p << "QmSzX = " << SerializeQuickMapCurveStr(L.quickMap.sizeCurves[0]) << "\n";
     f << p << "QmSzY = " << SerializeQuickMapCurveStr(L.quickMap.sizeCurves[1]) << "\n";
@@ -7498,6 +8072,8 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "MedOff") { L.mediaTimeOffset = std::clamp(value, -300.0f, 300.0f); return; }
     else if (field == "MedLoop") { L.mediaLoop = ((int)value != 0); return; }
     else if (field == "MedSpd") { L.mediaPlaybackSpeed = std::clamp(value, 0.05f, 8.0f); return; }
+    else if (field == "MedRev") { L.mediaReverse = ((int)value != 0); return; }
+    else if (field == "MedOrigDur") { L.mediaOrigDurationSec = std::max(0.0f, value); return; }
     else if (field == "TlBound") { L.hasTimelineClipBound = ((int)value != 0); return; }
     else if (field == "MaskEn") { L.maskEnabled = ((int)value != 0); return; }
     else if (field == "MaskSh") { L.maskShape = std::clamp((int)value, 0, 2); return; }
@@ -7602,6 +8178,11 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "StrTapCrv") { L.stringTaperCurve = std::clamp(value, 0.5f, 4.0f); return; }
     else if (field == "ObjPath") { L.objFilePath = UnescapeSingleLineText(valStr); return; }
     else if (field == "ObjScale") { L.objScale = value; return; }
+    else if (field == "ObjMode") { L.objSampleMode = std::clamp((int)value, 0, 2); return; }
+    else if (field == "ObjSurfCnt") { L.objSurfaceCount = std::clamp((int)value, 1000, MAX_TOTAL_PARTICLES); return; }
+    else if (field == "ObjSeqEn") { L.objSequenceEnabled = ((int)value != 0); return; }
+    else if (field == "ObjSeqFps") { L.objSequenceFps = std::clamp(value, 1.0f, 120.0f); return; }
+    else if (field == "ObjSeqLoop") { L.objSequenceLoop = ((int)value != 0); return; }
 
     // Group 2: Particle & 3D Polygon & Quick Maps
     if (field == "PtSize") { L.ptSize = value; return; }
@@ -7624,6 +8205,11 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "PolyCam") { L.polygonOrientToCamera = ((int)value != 0); return; }
     else if (field == "PolyDbl") { L.polygonDoubleSidedLighting = ((int)value != 0); return; }
     else if (field == "SpritePath") { L.spriteFilePath = UnescapeSingleLineText(valStr); return; }
+    else if (field == "SprCols") { L.spriteGridCols = std::clamp((int)value, 1, 16); return; }
+    else if (field == "SprRows") { L.spriteGridRows = std::clamp((int)value, 1, 16); return; }
+    else if (field == "SprFps") { L.spriteAnimFps = std::clamp(value, 0.5f, 120.0f); return; }
+    else if (field == "SprTimeMd") { L.spriteTimeMode = std::clamp((int)value, 0, 3); return; }
+    else if (field == "SprVid") { L.spriteIsVideo = ((int)value != 0); return; }
 
     if (field == "QmSzX") { ParseQuickMapCurveStr(valStr, L.quickMap.sizeCurves[0]); L.quickMap.revision++; return; }
     else if (field == "QmSzY") { ParseQuickMapCurveStr(valStr, L.quickMap.sizeCurves[1]); L.quickMap.revision++; return; }
@@ -7856,6 +8442,8 @@ inline void RegisterAllCoreAutomatableParams() {
     R("String Taper Opacity", &u_string_taper_opacity, 0.0f, 1.0f, 0.0f, "%.2f");
     R("String Taper Curve", &u_string_taper_curve, 0.5f, 4.0f, 1.5f, "%.2f");
     R("OBJ Model Scale", &u_obj_scale, 20.0f, 1500.0f, 260.0f, "%.1f");
+    R("OBJ Sequence FPS", &u_obj_sequence_fps, 1.0f, 60.0f, 24.0f, "%.1f fps");
+    R("Sprite Anim FPS", &u_sprite_anim_fps, 1.0f, 60.0f, 24.0f, "%.1f fps");
     R("Particle Size", &u_pt_size, 0.5f, 40.0f, 2.0f, "%.2f px");
     R("Core Sharpness", &u_core_ratio, 0.01f, 1.0f, 0.5f, "%.2f");
     R("Particle Feather", &u_particle_feather, 0.0f, 1.0f, 0.5f, "%.2f");
@@ -7896,7 +8484,7 @@ inline void RegisterAllCoreAutomatableParams() {
     R("Map Freeze Time", &u_lmap_freeze_time, 0.0f, 300.0f, 0.0f, "%.2f s");
     R("Map B Freeze Time", &u_lmap_slots[1].freezeTime, 0.0f, 300.0f, 0.0f, "%.2f s");
     R("Map C Freeze Time", &u_lmap_slots[2].freezeTime, 0.0f, 300.0f, 0.0f, "%.2f s");
-    R("Media Playback Speed", &u_media_playback_speed, 0.05f, 4.0f, 1.0f, "%.2fx");
+    R("Media Playback Speed", &u_media_playback_speed, 0.1f, 8.0f, 1.0f, "%.2fx");
     R("Media Time Offset", &u_media_time_offset, -120.0f, 120.0f, 0.0f, "%.2f s");
     R("Gravity Speed", &u_gravity_speed, -10.0f, 10.0f, 10.0f, "%.2f");
     R("Fractal Flow", &u_flow_speed, 0.0f, 20.0f, 3.0f, "%.2f");
@@ -8230,6 +8818,9 @@ inline std::string SerializeTimelineStateToString() {
         f << "TL_Clip_" << i << "_Start = " << c.startTimeSec << "\n";
         f << "TL_Clip_" << i << "_Dur = " << c.durationSec << "\n";
         f << "TL_Clip_" << i << "_Offset = " << c.sourceOffsetSec << "\n";
+        if (c.origMediaDurationSec > 0.01f) {
+            f << "TL_Clip_" << i << "_OrigDur = " << c.origMediaDurationSec << "\n";
+        }
         f << "TL_Clip_" << i << "_Gain = " << c.gain << "\n";
         f << "TL_Clip_" << i << "_Mute = " << (c.muted ? 1 : 0) << "\n";
         f << "TL_Clip_" << i << "_Color = " << (unsigned int)c.color << "\n";
@@ -8858,6 +9449,25 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
         SyncGlobalsToFormLayer(g_FormLayers[0]);
     }
 
+    // Part A-2: 구형 .avproj의 전역 Scene Transform 값이 있으면 최상위 레이어 3D Transform으로 안전 이관 후 항등 초기화
+    if (std::abs(u_pos_x) > 1e-4f || std::abs(u_pos_y) > 1e-4f || std::abs(u_zoom - 1.0f) > 1e-4f ||
+        std::abs(u_rot_x) > 1e-4f || std::abs(u_rot_y) > 1e-4f || std::abs(u_rot_z) > 1e-4f) {
+        for (auto& L : g_FormLayers) {
+            if (L.parentLayerId <= 0) {
+                L.layerPosX += u_pos_x;
+                L.layerPosY += u_pos_y;
+                L.layerRotX += u_rot_x;
+                L.layerRotY += u_rot_y;
+                L.layerRotZ += u_rot_z;
+                L.layerScale = std::clamp(L.layerScale * std::max(0.05f, u_zoom), 0.05f, 10.0f);
+            }
+        }
+        u_pos_x = u_pos_y = 0.0f;
+        u_rot_x = u_rot_y = u_rot_z = 0.0f;
+        u_zoom = 1.0f;
+        SyncFormLayerToGlobals(g_FormLayers[active_form_layer_idx]);
+    }
+
     // 10단계: Main Comp + Pre-Compositions 복원 (기존 단일 컴프 .avproj 100% 하위 호환)
     for (auto& oldC : g_Compositions) CleanupCompositionFBO(oldC);
     g_Compositions.clear();
@@ -8950,6 +9560,7 @@ inline void ApplyTimelineStringInMemory(const std::string& stateText) {
                     else if (field == "Start") c.startTimeSec = std::max(0.0f, (float)std::atof(valStr.c_str()));
                     else if (field == "Dur") c.durationSec = std::max(0.1f, (float)std::atof(valStr.c_str()));
                     else if (field == "Offset") c.sourceOffsetSec = std::max(0.0f, (float)std::atof(valStr.c_str()));
+                    else if (field == "OrigDur") c.origMediaDurationSec = std::max(0.0f, (float)std::atof(valStr.c_str()));
                     else if (field == "Gain") c.gain = std::clamp((float)std::atof(valStr.c_str()), 0.0f, 4.0f);
                     else if (field == "Mute") c.muted = (std::atoi(valStr.c_str()) != 0);
                     else if (field == "Color") c.color = (ImU32)std::strtoul(valStr.c_str(), nullptr, 10);
