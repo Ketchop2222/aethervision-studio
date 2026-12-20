@@ -70,6 +70,10 @@ int main() {
         fxGlowExtractProgram, fxGlowCompositeProgram,
         fxChromaticAberrationProgram, fxTurbulentDisplaceProgram, fxDisplacementMapProgram);
 
+    // Part B-2: .OBJ 고체(Solid) -> 가루 분해 하이브리드 메쉬 셰이더 컴파일 및 유니폼 캐싱
+    objSolidMeshProgram = createProgram(objSolidVertexShaderSrc, objSolidFragmentShaderSrc);
+    CacheObjSolidMeshUniformLocations(objSolidMeshProgram);
+
     float quadVertices[] = { -1.0f,  1.0f, 0.0f, 1.0f,  -1.0f, -1.0f, 0.0f, 0.0f,   1.0f, -1.0f, 1.0f, 0.0f,
                              -1.0f,  1.0f, 0.0f, 1.0f,   1.0f, -1.0f, 1.0f, 0.0f,   1.0f,  1.0f, 1.0f, 1.0f };
     glGenVertexArrays(1, &quadVAO); glGenBuffers(1, &quadVBO);
@@ -192,6 +196,8 @@ int main() {
     if (fxChromaticAberrationProgram != 0) { glDeleteProgram(fxChromaticAberrationProgram); fxChromaticAberrationProgram = 0; }
     if (fxTurbulentDisplaceProgram != 0) { glDeleteProgram(fxTurbulentDisplaceProgram); fxTurbulentDisplaceProgram = 0; }
     if (fxDisplacementMapProgram != 0) { glDeleteProgram(fxDisplacementMapProgram); fxDisplacementMapProgram = 0; }
+    if (objSolidMeshProgram != 0) { glDeleteProgram(objSolidMeshProgram); objSolidMeshProgram = 0; }
+    CleanupFboPool();
     UnloadBackgroundImage();
     UnloadMediaFile();
 
@@ -602,9 +608,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         bgVideoFrameReady = false;
     }
 
-    // 오디오 스레드와 분리된 FFT 스펙트럼 갱신, VST3 샘플레이트 지연 재설정 및 타임라인 스팬 동기화
+    // 오디오 스레드와 분리된 FFT 스펙트럼 갱신, VST3 샘플레이트 지연 재설정 및 Dirty-Flag 기반 타임라인 스팬 동기화
     ServicePendingVstSampleRateChanges();
-    SyncAudioPlaybackSpans();
+    SyncAudioPlaybackSpansIfDirty();
     if (currentMode != MODE_RENDER) {
         UpdateAudioSpectrumFromRingBuffer();
     }
@@ -1023,15 +1029,19 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     }
 
     // 적응형 프리뷰 해상도 평가 (최종 렌더링 중에는 무조건 100% Full 고정)
+    // Part A-1(b): 4슬롯 FBO 캐시 풀 + 강화된 히스테리시스(연속 초과 프레임 & 2.0초 쿨다운)로 스케일 전환 스톨/진동 원천 차단
+    static int s_AdaptiveOverBudgetStreak = 0;
     if (isRendering) {
         g_ActivePreviewScaleIdx = 0;
         g_AdaptiveRecoverTimer = 0.0f;
         g_AdaptiveDownshiftCooldown = 0.0f;
+        s_AdaptiveOverBudgetStreak = 0;
     }
     else if (!u_adaptive_res) {
         g_ActivePreviewScaleIdx = u_preview_res_scale;
         g_AdaptiveRecoverTimer = 0.0f;
         g_AdaptiveDownshiftCooldown = 0.0f;
+        s_AdaptiveOverBudgetStreak = 0;
     }
     else {
         if (g_ActivePreviewScaleIdx < u_preview_res_scale) {
@@ -1047,16 +1057,24 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         if (activeMotion) {
             g_AdaptiveRecoverTimer = 0.0f;
             g_AdaptiveDownshiftCooldown = std::max(0.0f, g_AdaptiveDownshiftCooldown - dtSafe);
-            if (!g_IdleThrottledNow && g_PerfEmaFrameMs > budgetMs && g_AdaptiveDownshiftCooldown <= 0.0f) {
-                if (g_ActivePreviewScaleIdx == 0) g_ActivePreviewScaleIdx = 1;      // Full -> Half
-                else if (g_ActivePreviewScaleIdx < 3) g_ActivePreviewScaleIdx = 3;  // Half/Third -> Quarter
-                g_AdaptiveDownshiftCooldown = 0.45f;
+            if (!g_IdleThrottledNow && g_PerfEmaFrameMs > budgetMs * 1.12f) {
+                s_AdaptiveOverBudgetStreak++;
+                if (s_AdaptiveOverBudgetStreak >= 8 && g_AdaptiveDownshiftCooldown <= 0.0f) {
+                    if (g_ActivePreviewScaleIdx == 0) g_ActivePreviewScaleIdx = 1;      // Full -> Half
+                    else if (g_ActivePreviewScaleIdx < 3) g_ActivePreviewScaleIdx = 3;  // Half/Third -> Quarter
+                    g_AdaptiveDownshiftCooldown = 2.0f;
+                    s_AdaptiveOverBudgetStreak = 0;
+                }
+            }
+            else {
+                s_AdaptiveOverBudgetStreak = 0;
             }
         }
         else {
+            s_AdaptiveOverBudgetStreak = 0;
             if (g_ActivePreviewScaleIdx > u_preview_res_scale) {
                 g_AdaptiveRecoverTimer += dtSafe;
-                if (g_AdaptiveRecoverTimer >= 0.30f) {
+                if (g_AdaptiveRecoverTimer >= 1.8f) {
                     g_ActivePreviewScaleIdx = u_preview_res_scale;
                     g_AdaptiveRecoverTimer = 0.0f;
                 }
@@ -1697,48 +1715,130 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             DrawInspectorFluidWindSection();
         }
         else if (u_inspector_tab == 2) {
-            // [Tab 2] Post FX & Glow (Optical Glow 5-Mode Engine, Post Color/Gamma, Timeline Media Compositing)
-            auto secGlow = BeginInspectorDepthSection(Tr("광학 글로우 엔진 (Optical Glow · Modes 1~5)###OpticalGlowHeader",
-                                                         "Optical Glow Engine (Modes 1~5)###OpticalGlowHeader"));
+            // [Tab 2] Post FX & Glow — Part B-1: 레이어별 독립 Optical Glow (Modes 1~5, 기본 40px) + Adjustment Layer 전역 적용
+            auto secGlow = BeginInspectorDepthSection(Tr("광학 글로우 (Per-Layer Optical Glow · Modes 1~5)###OpticalGlowHeader",
+                                                         "Optical Glow (Per-Layer · Modes 1~5)###OpticalGlowHeader"));
             if (secGlow.open) {
-                const char* glow_modes[] = {
-                    "1: Additive (Pure Linear Glow)",
-                    "2: Screen (Soft Neon)",
-                    "3: Dark Shadow Aura (Alpha Matte)",
-                    "4: Classic White-Hot Rim (Overexposed Core)",
-                    "5: Modern 3D Translucent Silk (Chromatic Optical)"
-                };
-                const char* glow_mode_descriptions[] = {
-                    "Mode 1 [Additive]: Linearly adds blurred light onto the background (Bg + Glow). Brightest highlights.",
-                    "Mode 2 [Screen]: Inverse-multiplies light (1 - (1-Bg)*(1-Glow)). Soft, gentler neon bloom.",
-                    "Mode 3 [Dark Shadow Aura]: Alpha-blends a dark shadow matte behind the particles without light emission.",
-                    "Mode 4 [Classic White-Hot Rim]: Overlapping particles on the rim self-ignite into a pure White-Hot Core.",
-                    "Mode 5 [Modern 3D Translucent Silk]: Translucent Silk 3D accumulation + Shadow slider + Deep Primary Outer Glow."
-                };
-                int combo_glow_idx = std::clamp(u_glow_mode - 1, 0, 4);
-                if (ImGui::Combo("Glow Engine", &combo_glow_idx, glow_modes, IM_ARRAYSIZE(glow_modes))) {
-                    u_glow_mode = combo_glow_idx + 1;
+                EnsureActiveFormLayerValid();
+                FormLayer& activeL = g_FormLayers[active_form_layer_idx];
+                DrawWrappedHintText(T.textSecondary,
+                    Tr("Optical Glow는 이제 각 레이어의 [Effect Controls]에서 독립적으로 제어됩니다(기본 반경 40px). 여러 레이어 전체에 동일한 글로우를 걸려면 상단에 Adjustment Layer를 추가해 Optical Glow를 적용하세요.",
+                       "Optical Glow is now independent per layer in [Effect Controls] (default radius 40px). To apply glow globally across multiple layers, add an Adjustment Layer above them with Optical Glow."));
+                ImGui::Spacing();
+
+                int foundGlowIdx = -1;
+                for (int fi = 0; fi < (int)activeL.effects.size(); ++fi) {
+                    if (activeL.effects[fi].type == FX_GLOW) { foundGlowIdx = fi; break; }
+                }
+
+                bool canAddLayerFx = (activeL.layerType != LAYER_NULL) && ((int)activeL.effects.size() < MAX_LAYER_EFFECTS);
+                float btnW2 = std::max(110.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
+                if (foundGlowIdx < 0) {
+                    if (DrawStudioButton(Tr("+ 활성 레이어에 Optical Glow 추가##QuickAddGlow", "+ Add Optical Glow to Layer##QuickAddGlow"),
+                        false, ImVec2(btnW2, 26.0f), BTN_TRANSPORT,
+                        Tr("현재 선택된 레이어의 Effect Controls에 Optical Glow(Modes 1~5, 기본 반경 40px)를 추가합니다.",
+                           "Add Optical Glow (Modes 1~5, default 40px radius) to the active layer's Effect Controls."), canAddLayerFx)) {
+                        LayerEffect nf;
+                        nf.effectId = g_NextEffectId++;
+                        nf.type = FX_GLOW;
+                        nf.enabled = true;
+                        nf.expanded = true;
+                        ResetLayerEffectParams(nf);
+                        activeL.effects.push_back(nf);
+                        activeL.selectedEffectIdx = (int)activeL.effects.size() - 1;
+                        SyncActiveEffectMirrorsFromLayer(activeL);
+                        SyncActiveCompFromGlobals();
+                        RecordUndoHistoryIfChanged();
+                    }
+                }
+                else {
+                    if (DrawStudioButton(Tr("활성 레이어 Effect Controls 열기##JumpFxGlow", "Open Layer Effect Controls##JumpFxGlow"),
+                        true, ImVec2(btnW2, 26.0f), BTN_ACTION,
+                        Tr("활성 레이어의 Optical Glow 이펙트 카드를 선택하고 Tab 0으로 이동합니다.",
+                           "Select this layer's Optical Glow card and jump to Tab 0."))) {
+                        activeL.selectedEffectIdx = foundGlowIdx;
+                        activeL.effects[foundGlowIdx].expanded = true;
+                        SyncActiveEffectMirrorsFromLayer(activeL);
+                        u_inspector_tab = 0;
+                    }
+                }
+                ImGui::SameLine(0, 6.0f);
+                bool canAddAdj = ((int)g_FormLayers.size() < MAX_FORM_LAYERS);
+                if (DrawStudioButton(Tr("+ 전역 Adjustment Glow 생성##QuickAdjGlow", "+ Global Adjustment Glow##QuickAdjGlow"),
+                    false, ImVec2(btnW2, 26.0f), BTN_ACTION,
+                    Tr("스택 최상단에 Adjustment Layer를 만들고 Optical Glow(40px)를 연결해 아래 모든 레이어에 일괄 적용합니다.",
+                       "Create a top Adjustment Layer with Optical Glow (40px) to glow all layers beneath it."), canAddAdj)) {
+                    AddNewSceneLayer(LAYER_ADJUSTMENT);
+                    EnsureActiveFormLayerValid();
+                    FormLayer& adjL = g_FormLayers[active_form_layer_idx];
+                    adjL.name = "Global Optical Glow";
+                    LayerEffect nf;
+                    nf.effectId = g_NextEffectId++;
+                    nf.type = FX_GLOW;
+                    nf.enabled = true;
+                    nf.expanded = true;
+                    ResetLayerEffectParams(nf);
+                    adjL.effects.push_back(nf);
+                    adjL.selectedEffectIdx = 0;
+                    SyncActiveEffectMirrorsFromLayer(adjL);
+                    SyncActiveCompFromGlobals();
                     RecordUndoHistoryIfChanged();
                 }
-                SetHoverHint(glow_mode_descriptions[combo_glow_idx]);
-                ImGui::PushStyleColor(ImGuiCol_Text, ColU32ToVec4(T.textSecondary));
-                ImGui::TextWrapped("%s", glow_mode_descriptions[combo_glow_idx]);
-                ImGui::PopStyleColor();
 
-                if (ImGui::SliderInt("Glow Radius (px)", &u_glow_rad, 0, 100, "%d", GetParamSliderFlags())) {
-                    u_glow_rad = u_advanced_mode ? std::max(0, u_glow_rad) : std::clamp(u_glow_rad, 0, 100);
+                // 활성 레이어에 Optical Glow가 있으면 Tab 2에서도 즉시 편집 가능하도록 인라인 빠른 컨트롤 제공
+                EnsureActiveFormLayerValid();
+                FormLayer& curL = g_FormLayers[active_form_layer_idx];
+                int inlineGlowIdx = -1;
+                for (int fi = 0; fi < (int)curL.effects.size(); ++fi) {
+                    if (curL.effects[fi].type == FX_GLOW) { inlineGlowIdx = fi; break; }
                 }
-                DrawGlossySliderGrabInt("Glow Radius (px)", u_glow_rad, 0, 100, "%d");
-                HandleAltClickResetInt(&u_glow_rad, 35);
-                if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
-                SliderFloatAuto("Glow Intensity", &u_glow_int, 0.0f, 10.0f, 0.0f, "%.2f");
-                SliderFloatAuto("Shadow Opacity", &u_shadow_opacity, 0.0f, 2.0f, 0.0f, "%.2f");
-
-                if (u_glow_mode == 4) {
-                    SliderFloatAuto("White-Hot Core Intensity", &u_white_hot_mix, 0.1f, 2.5f, 1.0f, "%.2f", "Controls White-Hot Core ignition intensity on dense particle rims.");
-                }
-                if (u_glow_mode == 4 || u_glow_mode == 5) {
-                    SliderFloatAuto("Chromatic Shift (1=None, 20=Max)", &u_chroma_shift, 1.0f, 20.0f, 5.5f, "%.2f", "1.0 = No color shift. Higher values up to 20.0 shift outer glow into a deep primary hue.");
+                if (inlineGlowIdx >= 0) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::TextColored(ColU32ToVec4(T.accent), Tr("빠른 편집: [%s] Optical Glow", "Quick Edit: [%s] Optical Glow"), curL.name.c_str());
+                    if (curL.selectedEffectIdx != inlineGlowIdx) {
+                        curL.selectedEffectIdx = inlineGlowIdx;
+                        SyncActiveEffectMirrorsFromLayer(curL);
+                    }
+                    LayerEffect& fx = curL.effects[inlineGlowIdx];
+                    bool fxEn = fx.enabled;
+                    if (ImGui::Checkbox(Tr("글로우 활성화 (Enable Optical Glow)##Tab2GlowEn", "Enable Optical Glow##Tab2GlowEn"), &fxEn)) {
+                        fx.enabled = fxEn;
+                        SyncActiveCompFromGlobals();
+                        RecordUndoHistoryIfChanged();
+                    }
+                    const char* glowModes[] = {
+                        "1: Additive (Linear)",
+                        "2: Screen (Soft Neon)",
+                        "3: Dark Shadow Aura",
+                        "4: White-Hot Rim",
+                        "5: 3D Translucent Silk"
+                    };
+                    int gmIdx = std::clamp(fx.glowOpticalMode - 1, 0, 4);
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::Combo(Tr("글로우 모드##Tab2GlowMode", "Glow Mode##Tab2GlowMode"), &gmIdx, glowModes, 5)) {
+                        fx.glowOpticalMode = gmIdx + 1;
+                        fx.glowBlendMode = (fx.glowOpticalMode == 2) ? 1 : 0;
+                        SyncActiveCompFromGlobals();
+                        RecordUndoHistoryIfChanged();
+                    }
+                    SliderFloatAuto("FX Glow Radius", &u_fx_glow_radius, 0.0f, 120.0f, 40.0f, "%.1f px");
+                    SliderFloatAuto("FX Glow Intensity", &u_fx_glow_intensity, 0.0f, 10.0f, 1.5f, "%.2f");
+                    SliderFloatAuto("FX Glow Threshold", &u_fx_glow_threshold, 0.0f, 1.5f, 0.0f, "%.2f");
+                    if (fx.glowOpticalMode == 3 || fx.glowOpticalMode == 5) {
+                        SliderFloatAuto("FX Glow Shadow", &u_fx_glow_shadow_op, 0.0f, 2.0f, 0.0f, "%.2f");
+                    }
+                    if (fx.glowOpticalMode == 4) {
+                        SliderFloatAuto("FX Glow White-Hot", &u_fx_glow_white_hot, 0.1f, 2.5f, 1.0f, "%.2f");
+                    }
+                    if (fx.glowOpticalMode == 4 || fx.glowOpticalMode == 5) {
+                        SliderFloatAuto("FX Glow Chroma Shift", &u_fx_glow_chroma, 1.0f, 20.0f, 5.5f, "%.2f");
+                    }
+                    if (ImGui::ColorEdit3(Tr("글로우 틴트##Tab2GlowTint", "Glow Tint##Tab2GlowTint"), fx.glowTint)) {
+                        SyncActiveCompFromGlobals();
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
+                    SyncActiveEffectMirrorsToLayer(curL);
                 }
                 EndInspectorDepthSection(secGlow);
             }
@@ -2749,6 +2849,12 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             bool  effAlphaEn = false;
             GLuint spriteTex = 0;
             bool  hasSprite = false;
+            GLuint slotTex[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+            int    slotActive[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+            int    slotAxis[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+            int    slotInvert[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+            float  slotUvScale[MAX_LMAP_SLOTS] = { 1.0f, 1.0f, 1.0f };
+            float  slotUvOff[MAX_LMAP_SLOTS * 2] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
         };
         PreparedLayerPass preparedLayers[MAX_FORM_LAYERS];
         int preparedForLayer[MAX_FORM_LAYERS];
@@ -2991,6 +3097,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             glUniform1i(g_CompLoc.u_form_strings_axis, L.formStringsAxis);
             glUniform1i(g_CompLoc.u_obj_vert_count, lCache.objVertexCount);
             glUniform1f(g_CompLoc.u_obj_scale, L.objScale);
+            glUniform1i(g_CompLoc.u_obj_solid_base_en, (L.baseFormType == FORM_OBJ_MODEL && L.objSolidBaseEnabled && lCache.objSolidVertCount > 0) ? 1 : 0);
+            glUniform1f(g_CompLoc.u_obj_solid_dissolve_thresh, L.objSolidDissolveThresh);
             glUniform1f(g_CompLoc.u_sph_radius, L.sphericalFields[0].radius);
             glUniform1f(g_CompLoc.u_sph_feather, L.sphericalFields[0].feather);
             glUniform1f(g_CompLoc.u_frac_displace, L.fracDisplace);
@@ -3063,6 +3171,15 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             }
             pl.spriteTex = (effSpriteTex != 0) ? effSpriteTex : dummyWhiteTex;
             pl.hasSprite = (effSpriteTex != 0);
+            for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+                pl.slotTex[s] = slotTex[s];
+                pl.slotActive[s] = slotActive[s];
+                pl.slotAxis[s] = slotAxis[s];
+                pl.slotInvert[s] = slotInvert[s];
+                pl.slotUvScale[s] = slotUvScale[s];
+                pl.slotUvOff[s * 2 + 0] = slotUvOff[s * 2 + 0];
+                pl.slotUvOff[s * 2 + 1] = slotUvOff[s * 2 + 1];
+            }
         }
         if (preparedCount > 0) {
             glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -3269,7 +3386,91 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             int pi = preparedForLayer[li];
             if (pi < 0) return false;
             const PreparedLayerPass& pl = preparedLayers[pi];
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, g_CompLayerGpu[compIdx][pl.layerIdx].particleSSBO);
+            const FormLayerGpuCache& formCache = g_CompLayerGpu[compIdx][pl.layerIdx];
+
+            // Part B-2: .OBJ 고체(Solid) -> 가루 분해 하이브리드 베이스 패스 (Disperse=0일 때 빈틈없는 고체 메쉬, 상승 시 3D 노이즈 디졸브 + 고밀도 입자 크로스페이드)
+            if (L.baseFormType == FORM_OBJ_MODEL && L.objSolidBaseEnabled &&
+                formCache.objSolidVAO != 0 && formCache.objSolidVertCount > 0 && objSolidMeshProgram != 0)
+            {
+                glDepthMask(GL_TRUE);
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(GL_LESS);
+                applyLayerBlendMode(LAYER_BLEND_ALPHA);
+                glUseProgram(objSolidMeshProgram);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_layer_world_matrix, 1, GL_FALSE, layerModelMats[li].m);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_view, 1, GL_FALSE, camViewMat.m);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_proj, 1, GL_FALSE, camProjMat.m);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
+                glUniform1f(g_ObjSolidLoc.u_ortho_blend, effOrthoBlend);
+                glUniform1f(g_ObjSolidLoc.u_obj_scale, L.objScale);
+                glUniform4f(g_ObjSolidLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
+                glUniform1f(g_ObjSolidLoc.u_layer_opacity, 1.0f);
+                glUniform1f(g_ObjSolidLoc.u_layer_glow_weight, L.glowWeight);
+                glUniform3f(g_ObjSolidLoc.u_cam_pos, camEyeVec.x, camEyeVec.y, camEyeVec.z);
+
+                glUniform1f(g_ObjSolidLoc.u_disperse_amount, L.disperseAmount);
+                glUniform1f(g_ObjSolidLoc.u_disperse_seed, L.disperseSeed);
+                glUniform1f(g_ObjSolidLoc.u_disperse_lmap_strength, L.disperseLmapStrength);
+                glUniform1f(g_ObjSolidLoc.u_frac_displace, L.fracDisplace);
+                glUniform1f(g_ObjSolidLoc.u_react_frac, L.reactFrac);
+                glUniform1f(g_ObjSolidLoc.u_current_bass, local_bass_render);
+                glUniform1f(g_ObjSolidLoc.u_solid_dissolve_thresh, L.objSolidDissolveThresh);
+
+                glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, pl.slotTex[0] ? pl.slotTex[0] : dummyWhiteTex);
+                glUniform1i(g_ObjSolidLoc.u_layer_map_tex, 1);
+                glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, pl.slotTex[1] ? pl.slotTex[1] : dummyWhiteTex);
+                glUniform1i(g_ObjSolidLoc.u_layer_map_tex_b, 6);
+                glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D, pl.slotTex[2] ? pl.slotTex[2] : dummyWhiteTex);
+                glUniform1i(g_ObjSolidLoc.u_layer_map_tex_c, 7);
+                glUniform1iv(g_ObjSolidLoc.u_lmap_slot_active, MAX_LMAP_SLOTS, pl.slotActive);
+                glUniform1iv(g_ObjSolidLoc.u_lmap_slot_axis, MAX_LMAP_SLOTS, pl.slotAxis);
+                glUniform1iv(g_ObjSolidLoc.u_lmap_slot_invert, MAX_LMAP_SLOTS, pl.slotInvert);
+                glUniform1fv(g_ObjSolidLoc.u_lmap_slot_uv_scale, MAX_LMAP_SLOTS, pl.slotUvScale);
+                glUniform2fv(g_ObjSolidLoc.u_lmap_slot_uv_offset, MAX_LMAP_SLOTS, pl.slotUvOff);
+                glUniform1i(g_ObjSolidLoc.u_lmap_color_en, L.lmapColorEn ? 1 : 0);
+                glUniform1f(g_ObjSolidLoc.u_lmap_color_mix, std::clamp(L.lmapColorStrength / 100.0f, 0.0f, 1.0f));
+                glUniform1i(g_ObjSolidLoc.u_lmap_color_slot, std::clamp(L.lmapColorSlotIdx, 0, MAX_LMAP_SLOTS - 1));
+                glUniform1i(g_ObjSolidLoc.u_lmap_opacity_en, L.lmapOpacityEn ? 1 : 0);
+                glUniform1f(g_ObjSolidLoc.u_lmap_opacity_strength, L.lmapOpacityStrength);
+                glUniform1i(g_ObjSolidLoc.u_lmap_opacity_invert, L.lmapOpacityInvert ? 1 : 0);
+                glUniform1i(g_ObjSolidLoc.u_lmap_opacity_slot, std::clamp(L.lmapOpacitySlotIdx, 0, MAX_LMAP_SLOTS - 1));
+                glUniform1i(g_ObjSolidLoc.u_lmap_disperse_slot, std::clamp(L.lmapDisperseSlotIdx, 0, MAX_LMAP_SLOTS - 1));
+
+                glUniform1i(g_ObjSolidLoc.u_lights_active, anyLightActive ? 1 : 0);
+                glUniform3fv(g_ObjSolidLoc.u_ambient_color, 1, u_ambient_color);
+                glUniform1f(g_ObjSolidLoc.u_ambient_intensity, u_ambient_intensity);
+                glUniform1iv(g_ObjSolidLoc.u_light_enabled, 4, ltEn);
+                glUniform1iv(g_ObjSolidLoc.u_light_type, 4, ltType);
+                glUniform3fv(g_ObjSolidLoc.u_light_pos, 4, ltPos);
+                glUniform3fv(g_ObjSolidLoc.u_light_target, 4, ltTgt);
+                glUniform3fv(g_ObjSolidLoc.u_light_color, 4, ltCol);
+                glUniform1fv(g_ObjSolidLoc.u_light_intensity, 4, ltInt);
+                glUniform1fv(g_ObjSolidLoc.u_light_falloff, 4, ltFall);
+                glUniform1fv(g_ObjSolidLoc.u_light_cone, 4, ltCone);
+                glUniform1fv(g_ObjSolidLoc.u_light_feather, 4, ltFea);
+                glUniform1i(g_ObjSolidLoc.u_shadowlets_enabled, u_shadowlets_enabled ? 1 : 0);
+                glUniform1f(g_ObjSolidLoc.u_shadowlets_opacity, u_shadowlets_opacity);
+                glUniform1f(g_ObjSolidLoc.u_shadowlets_radius, u_shadowlets_radius);
+                glUniform3fv(g_ObjSolidLoc.u_shadowlets_color, 1, u_shadowlets_color);
+                glUniform1i(g_ObjSolidLoc.u_shadow_map_tex, 5);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_light_view_proj, 4, GL_FALSE, lightViewProjFloats);
+                glUniform1i(g_ObjSolidLoc.u_shadow_light_mask, shadowLightMask);
+                glUniform1i(g_ObjSolidLoc.u_shadow_map_ready, shadowMapReadyNow ? 1 : 0);
+
+                glUniform1i(g_ObjSolidLoc.u_vis_enabled, u_vis_enabled ? 1 : 0);
+                glUniform1f(g_ObjSolidLoc.u_vis_near_vanish, u_vis_near_vanish);
+                glUniform1f(g_ObjSolidLoc.u_vis_near_fade, u_vis_near_fade);
+                glUniform1f(g_ObjSolidLoc.u_vis_far_fade, u_vis_far_fade);
+                glUniform1f(g_ObjSolidLoc.u_vis_far_vanish, u_vis_far_vanish);
+                glUniform1i(g_ObjSolidLoc.u_vis_far_color_fog, u_vis_far_color_fog ? 1 : 0);
+                glUniform3fv(g_ObjSolidLoc.u_vis_fog_color, 1, u_vis_fog_color);
+
+                glBindVertexArray(formCache.objSolidVAO);
+                glDrawArrays(GL_TRIANGLES, 0, formCache.objSolidVertCount);
+                glDepthMask(GL_FALSE);
+            }
+
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, formCache.particleSSBO);
             applyLayerBlendMode(effBlend);
 
             if (L.particleType == PARTICLE_TEXTURED_POLYGON_3D) {
@@ -3643,7 +3844,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     glUniform1i(g_FxGaussLoc.u_horizontal, 0);
                     glDrawArrays(GL_TRIANGLES, 0, 6);
 
-                    // Pass 4: Glow Composite -> fxPingFBO[writeIdx]
+                    // Pass 4: Optical Glow (Modes 1~5) Composite -> fxPingFBO[writeIdx]
                     glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
                     glDrawBuffers(2, dstAtt);
                     glUseProgram(fxGlowCompositeProgram);
@@ -3652,6 +3853,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, fxGlowTempTex[0]); glUniform1i(g_FxGlowCompLoc.u_glow_tex, 2);
                     glUniform1f(g_FxGlowCompLoc.u_intensity, fx.glowIntensity);
                     glUniform1i(g_FxGlowCompLoc.u_blend_mode, fx.glowBlendMode);
+                    glUniform1i(g_FxGlowCompLoc.u_glow_mode, std::clamp(fx.glowOpticalMode, 1, 5));
+                    glUniform1f(g_FxGlowCompLoc.u_shadow_opacity, fx.glowShadowOpacity);
+                    glUniform1f(g_FxGlowCompLoc.u_white_hot_mix, fx.glowWhiteHotMix);
+                    glUniform1f(g_FxGlowCompLoc.u_chroma_shift, fx.glowChromaShift);
                     glUniform3f(g_FxGlowCompLoc.u_tint, fx.glowTint[0], fx.glowTint[1], fx.glowTint[2]);
                     glDrawArrays(GL_TRIANGLES, 0, 6);
                     ioReadIdx = writeIdx;

@@ -3470,6 +3470,107 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         return SnapTimelineTime(rawSec, false);
     };
 
+    // Part A-3: 전문 타임라인 Paint [B] 브러시 연속 페인팅 / 우클릭 드래그 연속 지우개 상태
+    static bool paintDragActive = false;
+    static int  paintStartTrack = 0;
+    static float paintAnchorSec = 0.0f;
+    static float paintStepSec = 4.0f;
+    static PlaylistClip paintBrushClip;
+    static std::vector<int> paintPlacedClipIds;
+
+    static bool paintEraseActive = false;
+    static bool paintErasedAny = false;
+    static float paintErasePrevSec = 0.0f;
+    static int   paintErasePrevTrack = -1;
+
+    if (paintDragActive) {
+        if (ImGui::IsMouseDown(0) && u_playlist_tool == 1) {
+            float curSec = std::max(0.0f, screenXToTime(mpos.x));
+            int curTrk = io.KeyShift ? paintStartTrack : std::clamp(hoveredTrackIdx >= 0 ? hoveredTrackIdx : paintStartTrack, 0, std::max(0, (int)g_PlaylistTracks.size() - 1));
+            float step = std::max(0.05f, paintStepSec);
+            int desiredCount = 1;
+            if (curSec >= paintAnchorSec) {
+                desiredCount = std::clamp(1 + (int)std::floor((curSec - paintAnchorSec) / step), 1, 256);
+            }
+            // 뒤로 되돌아오면 마지막 배치 클립 취소
+            while ((int)paintPlacedClipIds.size() > desiredCount && paintPlacedClipIds.size() > 1) {
+                int popId = paintPlacedClipIds.back();
+                paintPlacedClipIds.pop_back();
+                g_PlaylistClips.erase(std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
+                    [&](const PlaylistClip& c) { return c.id == popId; }), g_PlaylistClips.end());
+            }
+            // 앞으로 드래그하면 durationSec 간격으로 빈틈없이 연속 생성
+            while ((int)paintPlacedClipIds.size() < desiredCount) {
+                int idx = (int)paintPlacedClipIds.size();
+                float placeSec = paintAnchorSec + (float)idx * step;
+                bool dupExists = false;
+                for (const auto& ec : g_PlaylistClips) {
+                    if (ec.trackIdx == curTrk && std::abs(ec.startTimeSec - placeSec) < 0.01f) {
+                        dupExists = true;
+                        break;
+                    }
+                }
+                if (!dupExists) {
+                    PlaylistClip nc = paintBrushClip;
+                    nc.id = g_NextClipId++;
+                    nc.trackIdx = curTrk;
+                    nc.startTimeSec = placeSec;
+                    g_PlaylistClips.push_back(nc);
+                    paintPlacedClipIds.push_back(nc.id);
+                }
+                else {
+                    paintPlacedClipIds.push_back(-1);
+                }
+            }
+        }
+        else {
+            paintDragActive = false;
+            paintPlacedClipIds.clear();
+            SyncAudioPlaybackSpans();
+            RecordUndoHistoryIfChanged();
+        }
+    }
+
+    if (paintEraseActive) {
+        if (ImGui::IsMouseDown(1) && u_playlist_tool == 1) {
+            float curSec = std::max(0.0f, screenXToTime(mpos.x));
+            float segMin = std::min(paintErasePrevSec, curSec);
+            float segMax = std::max(paintErasePrevSec, curSec);
+            int trA = (paintErasePrevTrack >= 0) ? paintErasePrevTrack : hoveredTrackIdx;
+            int trB = (hoveredTrackIdx >= 0) ? hoveredTrackIdx : trA;
+            int trMin = std::min(trA, trB);
+            int trMax = std::max(trA, trB);
+            if (trMin >= 0) {
+                size_t beforeCnt = g_PlaylistClips.size();
+                g_PlaylistClips.erase(std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
+                    [&](const PlaylistClip& c) {
+                        if (c.trackIdx < trMin || c.trackIdx > trMax) return false;
+                        bool overlap = (c.startTimeSec <= segMax && (c.startTimeSec + c.durationSec) >= segMin);
+                        if (overlap) {
+                            g_SelectedTimelineClipIds.erase(
+                                std::remove(g_SelectedTimelineClipIds.begin(), g_SelectedTimelineClipIds.end(), c.id),
+                                g_SelectedTimelineClipIds.end());
+                            if (g_SelectedTimelineClipId == c.id) {
+                                g_SelectedTimelineClipId = g_SelectedTimelineClipIds.empty() ? -1 : g_SelectedTimelineClipIds.back();
+                            }
+                        }
+                        return overlap;
+                    }), g_PlaylistClips.end());
+                if (g_PlaylistClips.size() != beforeCnt) paintErasedAny = true;
+            }
+            paintErasePrevSec = curSec;
+            paintErasePrevTrack = hoveredTrackIdx;
+        }
+        else {
+            paintEraseActive = false;
+            if (paintErasedAny) {
+                paintErasedAny = false;
+                SyncAudioPlaybackSpans();
+                RecordUndoHistoryIfChanged();
+            }
+        }
+    }
+
     if (bodyHovered && !wantSliceMode && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) {
         float clickSec = screenXToTime(mpos.x);
 
@@ -3580,6 +3681,23 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
 
         if (hitClip != -1) {
             PlaylistClip& clip = g_PlaylistClips[hitClip];
+            RememberPaintBrushClip(clip);
+            if (ImGui::IsMouseClicked(1) && u_playlist_tool == 1) {
+                // Paint [B] 도구 우클릭 + 드래그 연속 삭제 시작
+                int delId = clip.id;
+                g_PlaylistClips.erase(g_PlaylistClips.begin() + hitClip);
+                g_SelectedTimelineClipIds.erase(
+                    std::remove(g_SelectedTimelineClipIds.begin(), g_SelectedTimelineClipIds.end(), delId),
+                    g_SelectedTimelineClipIds.end());
+                if (g_SelectedTimelineClipId == delId) {
+                    g_SelectedTimelineClipId = g_SelectedTimelineClipIds.empty() ? -1 : g_SelectedTimelineClipIds.back();
+                }
+                paintEraseActive = true;
+                paintErasedAny = true;
+                paintErasePrevSec = clickSec;
+                paintErasePrevTrack = hoveredTrackIdx;
+            }
+            else {
             if (ImGui::IsMouseClicked(0) && io.KeyShift) {
                 ToggleClipSelection(clip.id);
             }
@@ -3654,27 +3772,62 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                     }
                 }
             }
+            } // end else (not Paint right-click erase)
         }
         else if (ImGui::IsMouseClicked(0)) {
             // 빈 트랙 공간 좌클릭 시 선택 해제만 수행 (재생 헤드 이동은 오직 상단 눈금자에서만 동작)
             ClearClipSelection();
             if (u_playlist_tool == 1 && hoveredTrackIdx >= 0) {
-                for (int cIdx = (int)g_PlaylistClips.size() - 1; cIdx >= 0; --cIdx) {
-                    if (g_PlaylistClips[cIdx].trackIdx == hoveredTrackIdx) {
-                        PlaylistClip dup = g_PlaylistClips[cIdx];
-                        dup.id = g_NextClipId++;
-                        dup.startTimeSec = SnapTimelineTime(clickSec, io.KeyAlt);
-                        g_PlaylistClips.push_back(dup);
-                        SyncAudioPlaybackSpans();
-                        RecordUndoHistoryIfChanged();
-                        break;
+                // Part A-3: Paint [B] 연속 페인팅 시작 (기억된 브러시 클립 -> 현재 트랙 마지막 클립 -> 전체 마지막 클립)
+                bool hasSrc = false;
+                PlaylistClip srcBrush;
+                if (g_HasPaintBrushTemplate) {
+                    srcBrush = g_PaintBrushClipTemplate;
+                    hasSrc = true;
+                }
+                if (!hasSrc) {
+                    for (int cIdx = (int)g_PlaylistClips.size() - 1; cIdx >= 0; --cIdx) {
+                        if (g_PlaylistClips[cIdx].trackIdx == hoveredTrackIdx) {
+                            srcBrush = g_PlaylistClips[cIdx];
+                            hasSrc = true;
+                            break;
+                        }
                     }
+                }
+                if (!hasSrc && !g_PlaylistClips.empty()) {
+                    srcBrush = g_PlaylistClips.back();
+                    hasSrc = true;
+                }
+                if (hasSrc) {
+                    float placeSec = SnapTimelineTime(clickSec, io.KeyAlt);
+                    PlaylistClip firstC = srcBrush;
+                    firstC.id = g_NextClipId++;
+                    firstC.trackIdx = hoveredTrackIdx;
+                    firstC.startTimeSec = placeSec;
+                    g_PlaylistClips.push_back(firstC);
+                    RememberPaintBrushClip(firstC);
+                    paintDragActive = true;
+                    paintStartTrack = hoveredTrackIdx;
+                    paintAnchorSec = placeSec;
+                    paintStepSec = std::max(0.05f, firstC.durationSec);
+                    paintBrushClip = firstC;
+                    paintPlacedClipIds.clear();
+                    paintPlacedClipIds.push_back(firstC.id);
                 }
             }
         }
         else if (ImGui::IsMouseClicked(1) && hoveredTrackIdx >= 0) {
-            addMediaTrackTarget = hoveredTrackIdx;
-            ImGui::OpenPopup("EmptyTrackSpacePopup");
+            if (u_playlist_tool == 1) {
+                // Paint [B] 빈 공간 우클릭 드래그 지우개 스위프 시작
+                paintEraseActive = true;
+                paintErasedAny = false;
+                paintErasePrevSec = clickSec;
+                paintErasePrevTrack = hoveredTrackIdx;
+            }
+            else {
+                addMediaTrackTarget = hoveredTrackIdx;
+                ImGui::OpenPopup("EmptyTrackSpacePopup");
+            }
         }
         } // end else (not priAutoPt / priAutoTensionPt / clickEdgeHit)
         } // end else (not Ctrl+Marquee)
@@ -4548,9 +4701,15 @@ inline void DrawPerformanceHudOverlay(ImDrawList* draw, ImVec2 previewMin, ImVec
 
     int targetFps = GetTargetFpsFromLimitIdx(u_preview_fps_limit);
     float budgetMs = (targetFps == 30) ? 36.0f : ((targetFps == 120) ? 10.5f : 19.0f);
-    ImU32 fpsCol = g_IdleThrottledNow
-        ? T.accent
-        : ((g_PerfDisplayFrameMs <= budgetMs) ? T.semPlay : ((g_PerfDisplayFrameMs <= budgetMs * 1.5f) ? T.semState : T.semStopMute));
+    // Part A-2: 4단계 성능 스펙트럼 (최적: 파랑 -> 양호: 초록 -> 주의: 노랑/주황 -> 심각: 빨강 · 유휴 절전: 보조 텍스트)
+    ImU32 colOptimalBlue = T.isLight ? IM_COL32(28, 118, 232, 255) : IM_COL32(77, 166, 255, 255);
+    ImU32 fpsCol = T.textSecondary;
+    if (!g_IdleThrottledNow) {
+        if (g_PerfDisplayFrameMs <= budgetMs * 1.05f)      fpsCol = colOptimalBlue;
+        else if (g_PerfDisplayFrameMs <= budgetMs * 1.35f) fpsCol = T.semPlay;
+        else if (g_PerfDisplayFrameMs <= budgetMs * 1.85f) fpsCol = T.semState;
+        else                                               fpsCol = T.semStopMute;
+    }
 
     draw->PushClipRect(hMin, hMax, true);
     float tx = hMin.x + padX;
@@ -4955,6 +5114,18 @@ inline void DrawInspectorBaseFormSection() {
 
         SliderFloatAuto("OBJ Model Scale", &u_obj_scale, 20.0f, 1500.0f, 260.0f, "%.1f",
             Tr("정규화된 3D .obj 모델의 공간 크기 배율 (우클릭 오토메이션 / Alt+클릭 리셋)", "Scale multiplier for the normalized 3D .obj model."));
+
+        ImGui::Separator();
+        if (ImGui::Checkbox(Tr("고체 메쉬 베이스 (Solid Mesh Base · Pre-Disperse)##ObjSolidBase", "Solid Mesh Base (Pre-Disperse)##ObjSolidBase"), &u_obj_solid_base_enabled)) {
+            RecordUndoHistoryIfChanged();
+        }
+        SetHoverHint(Tr("Disperse가 0일 때는 빈틈없는 완전한 고체(Solid) 3D 모델로 렌더링하고, Disperse나 Slot B 그라데이션 맵이 커지면 노이즈 디졸브와 함께 고밀도 가루 파티클로 자연스럽게 분해됩니다.",
+            "Renders a gapless solid 3D mesh at Disperse = 0 and crossfades via 3D dissolve into high-density dispersing particles as Disperse or a Layer Map rises."));
+        if (u_obj_solid_base_enabled) {
+            SliderFloatAuto("OBJ Solid Dissolve Threshold", &u_obj_solid_dissolve_thresh, 0.01f, 1.0f, 0.12f, "%.2f",
+                Tr("고체 메쉬가 가루 입자로 완전히 분해되는 분산 임계 구간 (낮을수록 빠르게 분해, 높을수록 완만한 전환).",
+                   "Dissolve transition threshold from solid mesh into dispersing particles (lower = faster breakup, higher = gradual crossfade)."));
+        }
     }
     EndInspectorDepthSection(sec);
 }
@@ -8116,7 +8287,7 @@ inline const char* GetLayerEffectDisplayName(int fxType) {
     case FX_COLOR_CORRECTION:     return Tr("색상 보정 (Color Correction)", "Color Correction");
     case FX_GAUSSIAN_BLUR:        return Tr("가우시안 블러 (Gaussian Blur)", "Gaussian Blur");
     case FX_DIR_RADIAL_BLUR:      return Tr("방향/방사형 블러 (Dir / Radial Blur)", "Directional / Radial Blur");
-    case FX_GLOW:                 return Tr("글로우 (Glow / Bloom)", "Glow (Bloom)");
+    case FX_GLOW:                 return Tr("광학 글로우 (Optical Glow · Modes 1~5)", "Optical Glow (Modes 1~5)");
     case FX_CHROMATIC_ABERRATION: return Tr("색수차 (Chromatic Aberration)", "Chromatic Aberration");
     case FX_TURBULENT_DISPLACE:   return Tr("터뷸런트 왜곡 / 글리치 (Turbulent / Glitch)", "Turbulent Displace / Glitch");
     case FX_DISPLACEMENT_MAP:     return Tr("디스플레이스먼트 맵 (Displacement Map)", "Displacement Map");
@@ -8401,16 +8572,45 @@ inline void DrawInspectorEffectControlsSection() {
                 if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
             }
             else if (fx.type == FX_GLOW) {
-                fxSlider("FX Glow Threshold", &u_fx_glow_threshold, &fx.glowThreshold, 0.0f, 2.0f, 0.55f, "%.2f",
-                    Tr("발광 추출 휘도 임계값.", "Luminance threshold for glow extraction."));
-                fxSlider("FX Glow Radius", &u_fx_glow_radius, &fx.glowRadius, 0.0f, 120.0f, 22.0f, "%.1f px",
-                    Tr("글로우 확산 반경(px).", "Glow blur spread radius in pixels."));
-                fxSlider("FX Glow Intensity", &u_fx_glow_intensity, &fx.glowIntensity, 0.0f, 5.0f, 1.25f, "%.2f",
-                    Tr("글로우 합성 세기.", "Glow composite intensity."));
-                const char* glowBlends[] = { "Additive", "Screen" };
-                if (ImGui::Combo(Tr("합성 방식##FxGlowBlend", "Composite##FxGlowBlend"), &fx.glowBlendMode, glowBlends, 2)) {
+                const char* optModesKo[] = {
+                    "1: Additive (선형 광학 발광)",
+                    "2: Screen (소프트 네온)",
+                    "3: Dark Shadow Aura (다크 그림자 오라)",
+                    "4: Classic White-Hot Rim (과노출 코어)",
+                    "5: 3D Translucent Silk (반투명 실크 광학)"
+                };
+                const char* optModesEn[] = {
+                    "1: Additive (Pure Linear Glow)",
+                    "2: Screen (Soft Neon)",
+                    "3: Dark Shadow Aura (Alpha Matte)",
+                    "4: Classic White-Hot Rim (Overexposed Core)",
+                    "5: 3D Translucent Silk (Chromatic Optical)"
+                };
+                int modeIdx = std::clamp(fx.glowOpticalMode - 1, 0, 4);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::Combo(Tr("광학 모드##FxOptGlowMode", "Glow Mode##FxOptGlowMode"), &modeIdx,
+                    (u_app_language == 0) ? optModesKo : optModesEn, 5)) {
+                    fx.glowOpticalMode = modeIdx + 1;
+                    fx.glowBlendMode = (fx.glowOpticalMode == 2) ? 1 : 0;
                     SyncActiveCompFromGlobals();
                     RecordUndoHistoryIfChanged();
+                }
+                fxSlider("FX Glow Radius", &u_fx_glow_radius, &fx.glowRadius, 0.0f, 120.0f, 40.0f, "%.1f px",
+                    Tr("광학 글로우 확산 반경 (기본 40px, Alt+클릭 시 40px 리셋).", "Optical glow blur spread radius in pixels (default 40px)."));
+                fxSlider("FX Glow Intensity", &u_fx_glow_intensity, &fx.glowIntensity, 0.0f, 10.0f, 1.5f, "%.2f",
+                    Tr("광학 글로우 발광 세기.", "Optical glow emission intensity."));
+                fxSlider("FX Glow Threshold", &u_fx_glow_threshold, &fx.glowThreshold, 0.0f, 2.0f, 0.0f, "%.2f",
+                    Tr("발광 추출 휘도 임계값 (0.0 = 레이어 전체 발광, 높일수록 밝은 하이라이트만 발광).",
+                       "Luminance extraction threshold (0.0 = full layer emission, higher = highlights only)."));
+                fxSlider("FX Glow Shadow Opacity", &u_fx_glow_shadow_op, &fx.glowShadowOpacity, 0.0f, 2.0f, 0.0f, "%.2f",
+                    Tr("레이어 뒤편에 깔리는 다크 섀도우 오라 불투명도.", "Dark shadow aura opacity behind the glowing layer."));
+                if (fx.glowOpticalMode == 4) {
+                    fxSlider("FX Glow White-Hot", &u_fx_glow_white_hot, &fx.glowWhiteHotMix, 0.1f, 2.5f, 1.0f, "%.2f",
+                        Tr("밀집 영역의 과노출 화이트-핫 코어 점화 세기.", "White-Hot Core overexposure ignition strength."));
+                }
+                if (fx.glowOpticalMode == 4 || fx.glowOpticalMode == 5) {
+                    fxSlider("FX Glow Chromatic Shift", &u_fx_glow_chroma, &fx.glowChromaShift, 1.0f, 20.0f, 5.5f, "%.2f",
+                        Tr("외곽 블룸 색채 심화 편이 (1.0 = 원본 색 유지 ~ 20.0 = 깊은 원색).", "Outer bloom chromatic hue shift (1.0 = none to 20.0 = deep primary)."));
                 }
                 if (ImGui::ColorEdit3(Tr("글로우 틴트##FxGlowTint", "Glow Tint##FxGlowTint"), fx.glowTint)) {
                     SyncActiveCompFromGlobals();

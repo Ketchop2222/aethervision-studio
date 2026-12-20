@@ -23,6 +23,7 @@
 #include <sstream>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <cmath>
 #include <algorithm>
 #include <functional>
@@ -110,7 +111,7 @@ enum BaseFormType {
 	FORM_OBJ_MODEL = 3
 };
 
-inline constexpr int MAX_TOTAL_PARTICLES = 250000;
+inline constexpr int MAX_TOTAL_PARTICLES = 300000;
 inline int u_base_form_type = FORM_BOX_GRID;
 
 inline float u_form_size_x = 400.0f;
@@ -136,6 +137,8 @@ inline int   u_obj_surface_count = 30000;
 inline bool  u_obj_sequence_enabled = false;
 inline float u_obj_sequence_fps = 24.0f;
 inline bool  u_obj_sequence_loop = true;
+inline bool  u_obj_solid_base_enabled = false;
+inline float u_obj_solid_dissolve_thresh = 0.12f;
 inline int   g_ObjSequenceCount = 0;
 inline int   g_ObjSequenceCurFrame = 0;
 
@@ -529,7 +532,7 @@ struct QuickMapState {
 inline QuickMapState g_QuickMap;
 inline float u_qmap_color_strength = 1.0f;      // 0.0 ~ 1.0 (오토메이션/모듈레이션 연동)
 
-inline int u_glow_rad = 35;
+inline int u_glow_rad = 40;
 inline float u_glow_int = 0.0f;
 inline float u_noise_scale = 0.006f;
 inline float u_flow_speed = 3.0f;
@@ -986,11 +989,15 @@ struct LayerEffect {
 	float dirBlurCenterY = 0.5f;   // 0.0 ~ 1.0
 	int   dirBlurSamples = 16;     // 8 ~ 32
 
-	// 4) Per-Layer Glow (Bloom)
-	float glowThreshold = 0.35f;   // 0.0 ~ 2.0
-	float glowRadius = 20.0f;      // 1.0 ~ 80.0 px
-	float glowIntensity = 1.2f;    // 0.0 ~ 4.0
-	int   glowBlendMode = 0;       // 0: Additive, 1: Screen
+	// 4) Per-Layer Optical Glow (Modes 1~5 통합, 기본 반경 40px)
+	float glowThreshold = 0.0f;    // 0.0 ~ 2.0 (0 = 전체 발광 / >0 = 하이라이트 추출)
+	float glowRadius = 40.0f;      // 0.0 ~ 120.0 px (기본 40px)
+	float glowIntensity = 1.5f;    // 0.0 ~ 10.0
+	int   glowBlendMode = 0;       // 레거시 호환 (0: Additive, 1: Screen)
+	int   glowOpticalMode = 5;     // 1:Additive, 2:Screen, 3:Dark Shadow Aura, 4:White-Hot Rim, 5:3D Translucent Silk
+	float glowShadowOpacity = 0.0f;// 0.0 ~ 2.0
+	float glowWhiteHotMix = 1.0f;  // 0.1 ~ 2.5
+	float glowChromaShift = 5.5f;  // 1.0 ~ 20.0
 	float glowTint[3] = { 1.0f, 1.0f, 1.0f };
 
 	// 5) Chromatic Aberration
@@ -1034,9 +1041,12 @@ inline float u_fx_cc_hue = 0.0f;
 inline float u_fx_blur_radius = 12.0f;
 inline float u_fx_dirblur_amount = 18.0f;
 inline float u_fx_dirblur_angle = 0.0f;
-inline float u_fx_glow_threshold = 0.35f;
-inline float u_fx_glow_radius = 20.0f;
-inline float u_fx_glow_intensity = 1.2f;
+inline float u_fx_glow_threshold = 0.0f;
+inline float u_fx_glow_radius = 40.0f;
+inline float u_fx_glow_intensity = 1.5f;
+inline float u_fx_glow_shadow_op = 0.0f;
+inline float u_fx_glow_white_hot = 1.0f;
+inline float u_fx_glow_chroma = 5.5f;
 inline float u_fx_chroma_amount = 8.0f;
 inline float u_fx_turb_amount = 24.0f;
 inline float u_fx_turb_evolution = 0.0f;
@@ -1136,6 +1146,8 @@ struct FormLayer {
 	bool  objSequenceEnabled = false;
 	float objSequenceFps = 24.0f;
 	bool  objSequenceLoop = true;
+	bool  objSolidBaseEnabled = false;
+	float objSolidDissolveThresh = 0.12f;
 
 	// Particle Type & Shape (+ 7단계 3D Textured Polygon 회전/조명 + 3단계 Animated Sprite)
 	float ptSize = 2.0f;
@@ -1277,6 +1289,9 @@ struct FormLayerGpuCache {
 	int    ssboCapacity = 0;
 	GLuint objVertexSSBO = 0;
 	int    objVertexCount = 0;
+	GLuint objSolidVAO = 0;
+	GLuint objSolidVBO = 0;
+	int    objSolidVertCount = 0;
 	std::string loadedObjPath = "";
 	int    loadedObjSampleMode = -1;
 	int    loadedObjSurfaceCount = -1;
@@ -1286,6 +1301,7 @@ struct FormLayerGpuCache {
 	bool   objSeqHasNormBounds = false;
 	float  objSeqNormCx = 0.0f, objSeqNormCy = 0.0f, objSeqNormCz = 0.0f, objSeqNormInvE = 1.0f;
 	std::unordered_map<int, std::vector<float>> objSeqFrameCache;
+	std::unordered_map<int, std::vector<float>> objSeqSolidCache;
 	std::vector<int> objSeqCacheOrder;
 	GLuint lmapTex = 0;
 	int    lmapW = 0, lmapH = 0;
@@ -1674,6 +1690,37 @@ struct VideoStreamDecoderState {
 	double revChunkStartSec = -1.0;
 	double revChunkStepSec = 0.0;
 
+	// Part A-1: 메인 렌더 스레드 무블로킹(Non-blocking) 비동기 디코더 워커 스레드 & 더블 버퍼
+	std::thread workerThread;
+	std::mutex  workerMutex;
+	std::condition_variable workerCv;
+	bool   workerStop = false;
+	bool   workerRunning = false;
+	bool   workerReqValid = false;
+	double workerReqTargetSec = 0.0;
+	bool   workerReqReverse = false;
+	bool   workerReqLoop = true;
+	bool   workerFlipV = true;
+	bool   workerScaleToDim = false;
+	std::vector<uint8_t> asyncReadyBuf;
+	std::atomic<bool> asyncFrameReady{ false };
+	double asyncReadySec = -999.0;
+
+	void StopWorker() {
+		if (workerThread.joinable()) {
+			{
+				std::lock_guard<std::mutex> lk(workerMutex);
+				workerStop = true;
+			}
+			workerCv.notify_all();
+			workerThread.join();
+		}
+		workerRunning = false;
+		workerStop = false;
+		workerReqValid = false;
+		asyncFrameReady.store(false, std::memory_order_release);
+	}
+
 	void ClosePipe() {
 		if (hProc) {
 			TerminateProcess(hProc, 0);
@@ -1688,17 +1735,20 @@ struct VideoStreamDecoderState {
 	}
 
 	void DestroyAll() {
+		StopWorker();
 		ClosePipe();
 		if (tex != 0) {
 			glDeleteTextures(1, &tex);
 			tex = 0;
 		}
 		frameBuf.clear();
+		asyncReadyBuf.clear();
 		revChunkFrames.clear();
 		revChunkStartSec = -1.0;
 		revChunkStepSec = 0.0;
 		hasUploadedFrame = false;
 		lastTargetSec = -999.0;
+		asyncReadySec = -999.0;
 	}
 
 	~VideoStreamDecoderState() {
@@ -2383,6 +2433,22 @@ inline int g_NextClipId = 100;
 inline float g_ClipboardParamValue = 0.5f;
 inline bool g_HasClipboardParamValue = false;
 
+// Part A-3: 전문 타임라인 Paint [B] 브러시 템플릿 기억 상태
+inline PlaylistClip g_PaintBrushClipTemplate;
+inline bool g_HasPaintBrushTemplate = false;
+inline int g_LastFocusedClipId = -1;
+inline void RememberPaintBrushClip(const PlaylistClip& clip) {
+	g_PaintBrushClipTemplate = clip;
+	g_HasPaintBrushTemplate = true;
+	g_LastFocusedClipId = clip.id;
+}
+
+// Part A-1: 오디오 스팬 Dirty-Flag 동기화 (재생 중 매 프레임 audioMutex 경합 완전 제거)
+inline std::atomic<bool> g_AudioSpansDirty{ true };
+inline void MarkAudioSpansDirty() {
+	g_AudioSpansDirty.store(true, std::memory_order_release);
+}
+
 // 고해상도 양방향 오디오 파형 피크 및 다단계 LOD 캐시 데이터
 struct WaveformPeak {
 	float minVal = 0.0f;
@@ -2477,10 +2543,27 @@ inline GLFWwindow* g_Window = nullptr;
 inline WNDPROC g_OrigWndProc = nullptr;
 inline int window_width = 1600, window_height = 900;
 inline int win_x = 100, win_y = 100, win_w = 1600, win_h = 900;
-inline GLuint computeProgram = 0, particleProgram = 0, particleQuadProgram = 0, particleMotionBlurProgram = 0, shadowMapProgram = 0, solidPlaneProgram = 0, adjustmentProgram = 0, maskMatteCompositeProgram = 0, blurProgram = 0, compositeProgram = 0;
+inline GLuint computeProgram = 0, particleProgram = 0, particleQuadProgram = 0, particleMotionBlurProgram = 0, shadowMapProgram = 0, solidPlaneProgram = 0, objSolidMeshProgram = 0, adjustmentProgram = 0, maskMatteCompositeProgram = 0, blurProgram = 0, compositeProgram = 0;
 inline GLuint fxColorCorrectionProgram = 0, fxGaussianBlurProgram = 0, fxDirRadialBlurProgram = 0, fxGlowExtractProgram = 0, fxGlowCompositeProgram = 0, fxChromaticAberrationProgram = 0, fxTurbulentDisplaceProgram = 0, fxDisplacementMapProgram = 0;
 inline GLuint quadVAO = 0, quadVBO = 0, particleVAO = 0, unitQuadVAO = 0, unitQuadVBO = 0;
 inline GLuint hdrFBO = 0, colorBuffers[2] = { 0,0 }, pingpongFBO[2] = { 0,0 }, pingpongColorbuffers[2] = { 0,0 };
+
+// Part A-1: 적응형 해상도 스케일 전환 시 FBO 재할당 스톨(0.1~0.2s) 완전 제거용 4슬롯 GPU FBO 캐시 풀
+struct FboPoolSlot {
+	int w = 0, h = 0;
+	GLuint hdrFBO = 0, colorBuffers[2] = { 0, 0 }, depthRBO = 0;
+	GLuint exportFBO = 0, exportTex = 0;
+	uint64_t lastUsedTick = 0;
+};
+struct BlurPoolSlot {
+	int w = 0, h = 0;
+	GLuint pingpongFBO[2] = { 0, 0 }, pingpongColorbuffers[2] = { 0, 0 };
+	uint64_t lastUsedTick = 0;
+};
+inline constexpr int FBO_POOL_CAPACITY = 4;
+inline FboPoolSlot g_MainFboPool[FBO_POOL_CAPACITY];
+inline BlurPoolSlot g_BlurFboPool[FBO_POOL_CAPACITY];
+inline uint64_t g_FboPoolTick = 1;
 inline GLuint adjScratchFBO = 0, adjScratchColorTex[2] = { 0, 0 };
 inline int current_adj_w = 0, current_adj_h = 0;
 inline GLuint layerTempFBO = 0, layerTempColorTex[2] = { 0, 0 }, layerTempDepthRbo = 0;

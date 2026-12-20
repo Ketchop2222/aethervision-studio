@@ -450,6 +450,24 @@
    - 단일 512x512 Shadow Map을 **2x2 Atlas (`1024x1024`, 사분면당 `512x512` = Light 0..3)**로 확장해 추가 텍스처 유닛 소비 없이(`GL_TEXTURE5` 단일 유지) 활성화된 모든 3D 조명(최대 4개)의 그림자를 `GL_SCISSOR_TEST`로 독립 렌더링(비활성 광원 사분면 완전 스킵).
    - `particleProgram`, `particleQuadProgram`, `particleMotionBlurProgram` 모두에서 `u_light_view_proj[4]`와 `u_shadow_light_mask`를 받아 각 광원 사분면 내부로 엄격히 클램핑된 3x3 PCF Volumetric Shadowlets 감쇠를 동시 평가.
 
+### AB. 0.2초 주기 프레임 끊김(Hitching) 완전 제거, HUD FPS 색상 재정비, 타임라인 Paint 브러시, 레이어별 독립 Optical Glow(40px) & `.OBJ` 고체→가루 하이브리드 렌더링
+1. **Part A-1 — 0.2초 주기 프레임 끊김 근본 원인 제거 및 실시간 파이프라인 최적화 (`AppState.h`, `AudioEngine.h`, `main.cpp`):**
+   - **비동기 비디오 디코더 워커 스레드:** `VideoStreamDecoderState`에 백그라운드 워커 스레드 + 비차단(`try_lock` + `atomic`) 더블 버퍼를 도입해, 다중 `LAYER_MEDIA` 및 비디오 스프라이트 실시간 프리뷰 시 FFmpeg 파이프 읽기·탐색(Seek)·재시작으로 메인 렌더링 스레드가 블로킹되는 현상 완전 제거(오프라인 Export는 프레임 정확한 동기 디코딩 유지).
+   - **4슬롯 GPU FBO 캐시 풀 + 적응형 해상도 히스테리시스:** `ResizeFBO()`를 4슬롯 LRU GPU FBO 캐시 풀(`g_MainFboPool[4]`, `g_BlurFboPool[4]`)로 전환하고 `Adaptive Resolution`에 연속 초과 프레임(8프레임) 및 2.0초 쿨다운/1.8초 복구 히스테리시스를 적용해 `Full ↔ Half ↔ Quarter` 전환 시 `glDeleteTextures`/`glTexImage2D` 재할당 스톨 원천 차단.
+   - **Dirty-Flag 기반 오디오 스팬 동기화:** `RenderSingleFrame()`에서 매 프레임 `audioMutex`를 잠그던 무조건 `SyncAudioPlaybackSpans()` 호출을 `SyncAudioPlaybackSpansIfDirty()`로 교체하고 타임라인 변경 시에만 동기화하도록 최적화.
+2. **Part A-2 — 성능 HUD FPS 색상 4단계 스펙트럼 재정비 (`GuiPanels.h`):**
+   - `DrawPerformanceHudOverlay()`의 FPS/프레임시간 색상을 성능이 좋을수록 파란색, 저하될수록 빨간색이 되도록 4단계 스펙트럼으로 개편: 최적(`<= budget*1.05`: 파랑 `#4DA6FF` / 라이트 블루) → 양호(`<= budget*1.35`: 초록) → 주의(`<= budget*1.85`: 노랑/주황) → 심각(`> budget*1.85`: 빨강), 유휴 절전(`[IDLE]`)은 보조 텍스트 색(`T.textSecondary`)으로 분리.
+3. **Part A-3 — 전문 플레이리스트 방식 `Paint [B]` 브러시 도구 완전 재구현 (`AppState.h`, `GuiPanels.h`):**
+   - 클립 클릭·선택 시 활성 브러시 템플릿(`g_PaintBrushClipTemplate` / `g_LastFocusedClipId`)을 자동 기억(이력 없을 시 대상 트랙의 마지막 클립 폴백).
+   - **좌클릭 + 드래그 연속 페인팅:** Snap 단위(`Alt` 임시 해제)로 시작 배치 후 드래그 거리에 따라 `durationSec` 간격으로 빈틈없이 연속 생성, 반대 방향 드래그 시 끝단 생성 클립 자동 취소, 세로 트랙 이동 추종 및 `Shift` 수평 행 잠금(Row Lock) 지원.
+   - **우클릭 + 드래그 연속 삭제(Erase Sweep):** 스쳐 지나가는 모든 클립을 즉시 연속 삭제하며, 드래그 종료 시 단일 Undo 스냅샷 기록 + `SyncAudioPlaybackSpans()` 1회 갱신.
+4. **Part B-1 — Optical Glow 레이어별 독립화(기본 반경 40px) 및 Adjustment Layer 전역 적용 (`AppState.h`, `Shaders.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `LayerEffect`의 `FX_GLOW`를 5가지 광학 글로우 엔진(`1: Additive`, `2: Screen`, `3: Dark Shadow Aura`, `4: White-Hot Rim`, `5: 3D Translucent Silk`, 기본 반경 **`40.0f` px**, `Alt+클릭` 리셋 `40.0f` px, Intensity/Threshold/Shadow Opacity/White-Hot/Chromatic Shift/Tint)으로 완전 업그레이드해 각 레이어가 독립적인 Optical Glow를 소유(`FXOG_<i>` `.avproj` 직렬화 + Undo/Redo + 오토메이션/모듈레이션/표현식 완비).
+   - 전역 강제 Glow를 비활성화하고, 여러 레이어에 공통 글로우가 필요할 때 상단 `Adjustment Layer`에 `FX_GLOW`를 부착해 하위 스택 전체에 적용하는 표준 컴포지팅 워크플로우로 일원화(Tab 2에 활성 레이어 인라인 빠른 편집 및 `+ Global Adjustment Glow` 원클릭 생성 버튼 제공, 구버전 `.avproj` 전역 Glow 값은 1번 Form 레이어 `FX_GLOW`로 자동 마이그레이션).
+5. **Part B-2 — `.OBJ` 저불일치 R2 고밀도 표면 샘플링(최대 300,000) & 고체(Solid)→가루 분해(Disperse) 하이브리드 렌더링 (`AppState.h`, `Shaders.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `.OBJ` Surface 샘플링에 결정론적 2D 저불일치 R2 준난수 시퀀스 기반 무게중심 좌표를 적용하고 `MAX_TOTAL_PARTICLES` 상한을 `300,000`으로 확장해 뭉침·빈틈 없는 초균일 표면 분포 구현.
+   - `FORM_OBJ_MODEL`에 `Solid Mesh Base (Pre-Disperse)`(`u_obj_solid_base_enabled`) 및 `OBJ Solid Dissolve Threshold`(`u_obj_solid_dissolve_thresh`) 추가: 면적 가중 스무스 법선 `GL_TRIANGLES` VBO와 `objSolidMeshProgram`을 통해 `Disperse == 0` 영역은 3D 조명·2x2 Shadow Atlas·3슬롯 Layer Map이 적용된 매끈한 고체 3D 모델로 표시(내부 파티클 숨김)하고, `Disperse`나 `Slot B` 그라데이션 맵이 상승하면 3D 노이즈 디졸브와 함께 고밀도 가루 입자로 완벽히 크로스페이드 분해.
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)

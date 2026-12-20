@@ -83,6 +83,8 @@ uniform float u_form_strings_density;
 uniform int u_form_strings_axis;
 uniform int u_obj_vert_count;
 uniform float u_obj_scale;
+uniform bool  u_obj_solid_base_en;
+uniform float u_obj_solid_dissolve_thresh;
 
 uniform float u_size_y; uniform float u_sph_radius; uniform float u_sph_feather;
 uniform float u_frac_displace; uniform float u_react_frac; uniform float u_react_sph;
@@ -643,6 +645,18 @@ void main() {
     vec3 frameVel = u_reset_velocity ? vec3(0.0) : (p - prevP);
     float velLen = length(frameVel);
     if (velLen > 250.0) frameVel *= (250.0 / velLen);
+
+    // Part B-2: .OBJ Solid Mesh Base -> Disperse 하이브리드 크로스페이드
+    // 고체 영역(effDisp == 0)에서는 파티클을 숨겨 번짐/겹침을 방지하고, 분해 경계부터 자연스럽게 가루 입자 등장
+    if (u_base_form_type == 3 && u_obj_solid_base_en) {
+        float fracActive = max(u_frac_displace + effBass * u_react_frac, 0.0) * fractalMask;
+        float effDisp = totalDisperse + fracActive * 0.35;
+        float dissolveSpan = max(u_obj_solid_dissolve_thresh * 120.0, 0.5);
+        float dissolveT = clamp(effDisp / dissolveSpan, 0.0, 1.0);
+        float reveal = smoothstep(0.004, 0.32, dissolveT);
+        sizeScale *= reveal;
+        mapColor.a *= reveal;
+    }
 
     particles[idx].pos = vec4(p, sizeScale);
     particles[idx].colorMod = mapColor;
@@ -2965,11 +2979,16 @@ void main() {
         FragColor = vec4(0.0);
         return;
     }
-    vec3 straight = sc.rgb / sc.a;
+    vec3 straight = clamp(sc.rgb / sc.a, 0.0, 4.0);
+    float thresh = max(u_threshold, 0.0);
+    if (thresh <= 0.001) {
+        // 임계값 0: 레이어 전체 에너지를 100% 광학 글로우 소스로 추출
+        FragColor = vec4(straight * u_tint * sc.a, sc.a);
+        return;
+    }
     float lum = max(max(straight.r, straight.g), straight.b) * 0.65
               + dot(straight, vec3(0.2126, 0.7152, 0.0722)) * 0.35;
     float softKnee = 0.18;
-    float thresh = max(u_threshold, 0.0);
     float contrib = smoothstep(max(thresh - softKnee, 0.0), thresh + softKnee + 0.001, lum);
     float boost = max(lum - thresh * 0.5, 0.0) / max(lum, 0.0001);
     vec3 extracted = straight * (contrib * max(boost, 0.35)) * u_tint;
@@ -2987,28 +3006,404 @@ uniform sampler2D u_src_scene;
 uniform sampler2D u_src_bright;
 uniform sampler2D u_glow_tex;
 uniform float u_intensity;
-uniform int   u_blend_mode; // 0: Additive, 1: Screen
+uniform int   u_blend_mode;      // 레거시 호환
+uniform int   u_glow_mode;       // 1:Additive, 2:Screen, 3:Dark Shadow Aura, 4:White-Hot Rim, 5:3D Translucent Silk
+uniform float u_shadow_opacity;
+uniform float u_white_hot_mix;
+uniform float u_chroma_shift;
 uniform vec3  u_tint;
 
 void main() {
     vec4 sc = texture(u_src_scene, TexCoords);
-    vec4 br = texture(u_src_bright, TexCoords);
     vec4 gl = texture(u_glow_tex, TexCoords);
 
-    vec3 glowRgb = max(gl.rgb * max(u_intensity, 0.0) * u_tint, vec3(0.0));
-    float glowVisA = clamp(max(max(glowRgb.r, glowRgb.g), glowRgb.b), 0.0, 1.0);
+    float scA = clamp(sc.a, 0.0, 1.0);
+    vec3 straightSc = (sc.a > 0.0001) ? clamp(sc.rgb / sc.a, 0.0, 2.0) : vec3(0.0);
+    vec3 straightGl = (gl.a > 0.0001) ? clamp((gl.rgb / gl.a) * u_tint, 0.0, 2.0) : vec3(0.0);
 
-    vec3 outRgb = sc.rgb;
-    if (u_blend_mode == 1) {
-        vec3 clampedGlow = clamp(glowRgb, vec3(0.0), vec3(1.0));
-        outRgb = sc.rgb + glowRgb - sc.rgb * clampedGlow;
-    } else {
-        outRgb = sc.rgb + glowRgb;
+    int mode = (u_glow_mode >= 1 && u_glow_mode <= 5) ? u_glow_mode : ((u_blend_mode == 1) ? 2 : 1);
+    float blurOpacity = (mode == 4) ? (1.0 - exp(-gl.a * 0.85)) : clamp(gl.a, 0.0, 1.0);
+    float glowEnergy = blurOpacity * max(u_intensity, 0.0);
+    float shadowA = clamp(blurOpacity * max(u_shadow_opacity, 0.0), 0.0, 0.96);
+
+    vec3 outPremul = sc.rgb;
+    float outA = scA;
+
+    if (mode == 1) {
+        // Mode 1: Additive (Linear Optical Glow)
+        vec3 glow = straightGl * glowEnergy;
+        float glowVisA = clamp(max(max(glow.r, glow.g), glow.b), 0.0, 1.0);
+        outPremul = sc.rgb + glow;
+        outA = clamp(max(scA, shadowA) + glowVisA * (1.0 - max(scA, shadowA)), 0.0, 1.0);
     }
-    float outA = clamp(sc.a + glowVisA * (1.0 - sc.a), 0.0, 1.0);
+    else if (mode == 2) {
+        // Mode 2: Screen (Soft Neon)
+        vec3 glow = clamp(straightGl * glowEnergy, 0.0, 1.0);
+        float glowVisA = clamp(max(max(glow.r, glow.g), glow.b), 0.0, 1.0);
+        outPremul = sc.rgb + glow - clamp(sc.rgb, 0.0, 1.0) * glow;
+        outA = clamp(max(scA, shadowA) + glowVisA * (1.0 - max(scA, shadowA)), 0.0, 1.0);
+    }
+    else if (mode == 3) {
+        // Mode 3: Dark Shadow Aura (Alpha Matte behind layer)
+        outPremul = sc.rgb;
+        outA = clamp(shadowA + scA * (1.0 - shadowA), 0.0, 1.0);
+    }
+    else if (mode == 4) {
+        // Mode 4: Classic White-Hot Rim
+        vec3 deepPrimaryCol = pow(max(straightGl, 0.0), vec3(max(u_chroma_shift, 1.0)));
+        float maxOrig = max(straightGl.r, max(straightGl.g, straightGl.b));
+        float maxDeep = max(deepPrimaryCol.r, max(deepPrimaryCol.g, deepPrimaryCol.b));
+        if (maxDeep > 0.0001) deepPrimaryCol *= (maxOrig / maxDeep);
 
-    FragColor = vec4(outRgb, outA);
-    BrightColor = vec4(br.rgb + glowRgb * 0.55, clamp(br.a + glowVisA * (1.0 - br.a) * 0.65, 0.0, 1.0));
+        vec3 neonBloom = clamp(deepPrimaryCol * glowEnergy * 0.95 + straightGl * pow(glowEnergy, 1.35) * 0.45, 0.0, 1.0);
+        float localHotness = (sc.a * 0.55 + gl.a * 0.35) * (0.35 + max(u_intensity, 0.0) * 0.55) * max(u_white_hot_mix, 0.0);
+        float hotFactor = clamp(pow(max(0.0, localHotness - 0.65), 1.45) * 0.75, 0.0, 1.0);
+
+        vec3 overexposedPt = mix(straightSc, pow(max(straightSc, 0.001), vec3(0.30)), clamp(hotFactor * 1.4, 0.0, 1.0));
+        overexposedPt = mix(overexposedPt, vec3(1.0), clamp((hotFactor - 0.25) * 1.3, 0.0, 1.0) * maxOrig);
+        float rimHotHalo = clamp(pow(max(0.0, gl.a * max(u_intensity, 0.0) * 0.5 * max(u_white_hot_mix, 0.0) - 0.75), 1.8) * 0.45, 0.0, 0.85) * maxOrig;
+
+        vec3 haloRgb = clamp(neonBloom + mix(straightGl, vec3(1.0), 0.65) * rimHotHalo, 0.0, 1.0);
+        float glowVisA = clamp(max(haloRgb.r, max(haloRgb.g, haloRgb.b)), 0.0, 1.0);
+        vec3 corePremul = overexposedPt * scA;
+        outPremul = corePremul + haloRgb * (1.0 - scA * 0.35);
+        float baseA = max(shadowA, glowVisA);
+        outA = clamp(baseA + scA * (1.0 - baseA), 0.0, 1.0);
+    }
+    else {
+        // Mode 5: Modern 3D Translucent Silk Optical
+        float shiftVal = max(u_chroma_shift, 1.0);
+        vec3 deepPrimaryCol = pow(max(straightGl, 0.0), vec3(shiftVal));
+        float maxOrig = max(straightGl.r, max(straightGl.g, straightGl.b));
+        float maxDeep = max(deepPrimaryCol.r, max(deepPrimaryCol.g, deepPrimaryCol.b));
+        if (maxDeep > 0.0001) deepPrimaryCol *= (maxOrig / maxDeep);
+
+        float chromaMix = clamp((shiftVal - 1.0) / 3.0, 0.0, 1.0);
+        vec3 spatialEnergyRGB = straightGl * glowEnergy * 1.25;
+        vec3 ePow = pow(max(spatialEnergyRGB, 0.0), vec3(mix(1.0, 2.6, chromaMix)));
+        vec3 perChannelShiftedGlow = ePow / (ePow + vec3(0.35));
+
+        vec3 opticalGlow = clamp(deepPrimaryCol * (1.0 - exp(-glowEnergy * 1.5)) * 0.85 + perChannelShiftedGlow * 0.55, 0.0, 1.0);
+        float glowVisA = clamp(max(opticalGlow.r, max(opticalGlow.g, opticalGlow.b)), 0.0, 1.0);
+
+        float silkMix = clamp(glowEnergy * 0.35, 0.0, 0.45);
+        vec3 silkCoreRgb = mix(straightSc, mix(deepPrimaryCol, straightSc, 0.72), silkMix);
+        vec3 basePremul = silkCoreRgb * scA;
+        outPremul = basePremul + opticalGlow - clamp(basePremul, 0.0, 1.0) * opticalGlow;
+        float baseA = max(shadowA, glowVisA);
+        outA = clamp(baseA + scA * (1.0 - baseA), 0.0, 1.0);
+    }
+
+    FragColor = vec4(max(outPremul, vec3(0.0)), clamp(outA, 0.0, 1.0));
+    // 레이어 자체에서 Optical Glow 합성이 완료되었으므로 다운스트림 중복 글로우/색왜곡을 차단
+    BrightColor = vec4(0.0);
+}
+)";
+
+// ====================================================================================
+// --- Part B-2: .OBJ 고체(Solid) 3D 메쉬 -> 가루 분해(Disperse) 하이브리드 셰이더 ---
+// ====================================================================================
+inline const char* objSolidVertexShaderSrc = R"(
+#version 430 core
+layout (location = 0) in vec3 aPos;
+layout (location = 1) in vec3 aNormal;
+
+uniform mat4  u_layer_world_matrix;
+uniform mat4  u_view;
+uniform mat4  u_proj;
+uniform mat4  u_ortho_proj;
+uniform float u_ortho_blend;
+uniform float u_obj_scale;
+
+out vec3  vLocalNormPos;
+out vec3  vWorldPos;
+out vec3  vWorldNormal;
+out float vViewDepth;
+
+void main() {
+    vLocalNormPos = aPos;
+    vec3 localScaled = aPos * max(u_obj_scale, 1.0);
+    vec3 worldP = (u_layer_world_matrix * vec4(localScaled, 1.0)).xyz;
+    vec3 mRx = normalize(u_layer_world_matrix[0].xyz + vec3(1e-6, 0.0, 0.0));
+    vec3 mRy = normalize(u_layer_world_matrix[1].xyz + vec3(0.0, 1e-6, 0.0));
+    vec3 mRz = normalize(u_layer_world_matrix[2].xyz + vec3(0.0, 0.0, 1e-6));
+    vWorldNormal = normalize(mat3(mRx, mRy, mRz) * normalize(aNormal + vec3(0.0, 0.0, 1e-6)));
+    vWorldPos = worldP;
+
+    vec4 vp = u_view * vec4(worldP, 1.0);
+    vViewDepth = -vp.z;
+    vec4 perspClip = u_proj * vp;
+    if (u_ortho_blend <= 0.0001) {
+        gl_Position = perspClip;
+    } else {
+        vec4 orthoClip = u_ortho_proj * vp;
+        vec3 perspNdc = perspClip.xyz / max(perspClip.w, 0.0001);
+        gl_Position = vec4(mix(perspNdc, orthoClip.xyz, u_ortho_blend), 1.0);
+    }
+}
+)";
+
+inline const char* objSolidFragmentShaderSrc = R"(
+#version 430 core
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec4 BrightColor;
+
+in vec3  vLocalNormPos;
+in vec3  vWorldPos;
+in vec3  vWorldNormal;
+in float vViewDepth;
+
+uniform vec4  u_color;
+uniform float u_layer_opacity;
+uniform float u_layer_glow_weight;
+uniform float u_obj_scale;
+uniform vec3  u_cam_pos;
+
+// Disperse & Fractal Dissolve 크로스페이드
+uniform float u_disperse_amount;
+uniform float u_disperse_seed;
+uniform float u_disperse_lmap_strength;
+uniform float u_frac_displace;
+uniform float u_react_frac;
+uniform float u_current_bass;
+uniform float u_solid_dissolve_thresh;
+
+// 3슬롯 Layer Map (Color & Alpha / Opacity / Disperse Mask)
+uniform sampler2D u_layer_map_tex;
+uniform sampler2D u_layer_map_tex_b;
+uniform sampler2D u_layer_map_tex_c;
+uniform int   u_lmap_slot_active[3];
+uniform int   u_lmap_slot_axis[3];
+uniform int   u_lmap_slot_invert[3];
+uniform float u_lmap_slot_uv_scale[3];
+uniform vec2  u_lmap_slot_uv_offset[3];
+uniform bool  u_lmap_color_en;
+uniform float u_lmap_color_mix;
+uniform int   u_lmap_color_slot;
+uniform bool  u_lmap_opacity_en;
+uniform float u_lmap_opacity_strength;
+uniform bool  u_lmap_opacity_invert;
+uniform int   u_lmap_opacity_slot;
+uniform int   u_lmap_disperse_slot;
+
+// 3D Lighting + 2x2 Shadow Map Atlas
+uniform bool  u_lights_active;
+uniform vec3  u_ambient_color;
+uniform float u_ambient_intensity;
+uniform int   u_light_enabled[4];
+uniform int   u_light_type[4];
+uniform vec3  u_light_pos[4];
+uniform vec3  u_light_target[4];
+uniform vec3  u_light_color[4];
+uniform float u_light_intensity[4];
+uniform float u_light_falloff[4];
+uniform float u_light_cone[4];
+uniform float u_light_feather[4];
+uniform bool  u_shadowlets_enabled;
+uniform float u_shadowlets_opacity;
+uniform float u_shadowlets_radius;
+uniform vec3  u_shadowlets_color;
+uniform sampler2D u_shadow_map_tex;
+uniform mat4  u_light_view_proj[4];
+uniform int   u_shadow_light_mask;
+uniform bool  u_shadow_map_ready;
+
+// Near/Far Visibility & Fog
+uniform bool  u_vis_enabled;
+uniform float u_vis_near_vanish;
+uniform float u_vis_near_fade;
+uniform float u_vis_far_fade;
+uniform float u_vis_far_vanish;
+uniform bool  u_vis_far_color_fog;
+uniform vec3  u_vis_fog_color;
+
+float hash31s(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float dissolveNoise3D(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31s(i + vec3(0,0,0)); float n100 = hash31s(i + vec3(1,0,0));
+    float n010 = hash31s(i + vec3(0,1,0)); float n110 = hash31s(i + vec3(1,1,0));
+    float n001 = hash31s(i + vec3(0,0,1)); float n101 = hash31s(i + vec3(1,0,1));
+    float n011 = hash31s(i + vec3(0,1,1)); float n111 = hash31s(i + vec3(1,1,1));
+    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+               mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+}
+
+vec4 sampleLmapSlotS(int slotIdx, vec3 normPos) {
+    vec2 uv = vec2(0.5);
+    int ax = u_lmap_slot_axis[slotIdx];
+    if (ax == 0) uv = normPos.xy + vec2(0.5);
+    else if (ax == 1) uv = vec2(normPos.x, normPos.z) + vec2(0.5);
+    else if (ax == 2) uv = vec2(normPos.z, normPos.y) + vec2(0.5);
+    else if (ax == 3) {
+        vec3 d = normalize(normPos + vec3(0.0, 0.0, 1e-5));
+        uv = vec2(atan(d.x, d.z) / 6.2831853 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.14159265 + 0.5);
+    } else {
+        float ang = atan(normPos.x, normPos.z) / 6.2831853 + 0.5;
+        uv = vec2(ang, normPos.y + 0.5);
+    }
+    uv = (uv - vec2(0.5)) / max(u_lmap_slot_uv_scale[slotIdx], 0.05) + vec2(0.5) + u_lmap_slot_uv_offset[slotIdx];
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return vec4(0.0);
+    if (slotIdx == 1) return texture(u_layer_map_tex_b, uv);
+    if (slotIdx == 2) return texture(u_layer_map_tex_c, uv);
+    return texture(u_layer_map_tex, uv);
+}
+
+float evalSlotLumaS(int slotIdx, vec4 tex) {
+    float l = dot(tex.rgb, vec3(0.2126, 0.7152, 0.0722)) * tex.a;
+    return (u_lmap_slot_invert[slotIdx] != 0) ? (1.0 - l) : l;
+}
+
+float sampleShadowAtlasS(vec3 worldPos, float shadowRadius, int lightIdx) {
+    vec4 lsClip = u_light_view_proj[lightIdx] * vec4(worldPos, 1.0);
+    if (lsClip.w <= 0.001) return 0.0;
+    vec3 proj = (lsClip.xyz / lsClip.w) * 0.5 + 0.5;
+    if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 0.0;
+    vec2 atlasDim = max(vec2(textureSize(u_shadow_map_tex, 0)), vec2(2.0));
+    vec2 quadOff = vec2(float(lightIdx & 1) * 0.5, float(lightIdx >> 1) * 0.5);
+    vec2 halfTexel = 0.5 / atlasDim;
+    vec2 uvMin = quadOff + halfTexel;
+    vec2 uvMax = quadOff + vec2(0.5) - halfTexel;
+    vec2 baseUv = clamp(quadOff + proj.xy * 0.5, uvMin, uvMax);
+    vec2 texelSize = (1.0 / atlasDim) * clamp(shadowRadius / 180.0, 0.75, 3.0);
+    float bias = 0.0024;
+    float occSum = 0.0;
+    for (int ox = -1; ox <= 1; ++ox) {
+        for (int oy = -1; oy <= 1; ++oy) {
+            vec2 suv = clamp(baseUv + vec2(ox, oy) * texelSize, uvMin, uvMax);
+            float mapD = texture(u_shadow_map_tex, suv).r;
+            float diff = proj.z - mapD;
+            if (diff > bias) occSum += smoothstep(bias, bias + 0.025, diff);
+        }
+    }
+    return clamp((occSum / 9.0) * u_shadowlets_opacity, 0.0, 0.96);
+}
+
+void main() {
+    // 1) 유효 분산 강도(Disperse + Fractal) 기반 실시간 노이즈 디졸브 크로스페이드
+    int dpSlot = clamp(u_lmap_disperse_slot, 0, 2);
+    float disperseMask = 1.0;
+    if (u_lmap_slot_active[dpSlot] != 0) {
+        vec4 dpTex = sampleLmapSlotS(dpSlot, vLocalNormPos);
+        disperseMask = mix(1.0, evalSlotLumaS(dpSlot, dpTex), clamp(u_disperse_lmap_strength, 0.0, 1.0));
+    }
+    float totalDisp = u_disperse_amount * disperseMask;
+    float fracActive = max(u_frac_displace + u_react_frac * u_current_bass, 0.0);
+    float effDisp = totalDisp + fracActive * 0.35;
+    float dissolveSpan = max(u_solid_dissolve_thresh * 120.0, 0.5);
+    float dissolveT = clamp(effDisp / dissolveSpan, 0.0, 1.0);
+
+    float edgeGlow = 0.0;
+    if (dissolveT >= 0.995) discard;
+    if (dissolveT > 0.001) {
+        float n1 = dissolveNoise3D(vLocalNormPos * 26.0 + vec3(u_disperse_seed * 7.3));
+        float n2 = dissolveNoise3D(vLocalNormPos * 62.0 + vec3(19.1, -11.7, u_disperse_seed * 3.1));
+        float n = n1 * 0.65 + n2 * 0.35;
+        if (n < dissolveT) discard;
+        edgeGlow = 1.0 - smoothstep(dissolveT, dissolveT + 0.08, n);
+    }
+
+    // 2) 베이스 컬러 + Layer Map Color & Opacity
+    vec3 baseRgb = u_color.rgb;
+    float alpha = clamp(u_color.a * u_layer_opacity, 0.0, 1.0);
+    if (u_lmap_color_en) {
+        int cSlot = clamp(u_lmap_color_slot, 0, 2);
+        if (u_lmap_slot_active[cSlot] != 0) {
+            vec4 cTex = sampleLmapSlotS(cSlot, vLocalNormPos);
+            float cMix = clamp(u_lmap_color_mix, 0.0, 1.0);
+            baseRgb = mix(baseRgb, cTex.rgb, cMix);
+            alpha *= mix(1.0, cTex.a, cMix);
+        }
+    }
+    if (u_lmap_opacity_en) {
+        int oSlot = clamp(u_lmap_opacity_slot, 0, 2);
+        if (u_lmap_slot_active[oSlot] != 0) {
+            vec4 oTex = sampleLmapSlotS(oSlot, vLocalNormPos);
+            float oLuma = evalSlotLumaS(oSlot, oTex);
+            if (u_lmap_opacity_invert) oLuma = 1.0 - oLuma;
+            alpha *= mix(1.0, clamp(oLuma, 0.0, 1.0), clamp(u_lmap_opacity_strength, 0.0, 1.0));
+        }
+    }
+    if (alpha <= 0.001) discard;
+
+    // 3) 3D 셰이딩 (3D 조명 활성 시 4광원 + 2x2 Shadow Atlas, 미활성 시 은은한 스튜디오 키라이트 음영)
+    vec3 N = normalize(vWorldNormal);
+    vec3 V = normalize(u_cam_pos - vWorldPos + vec3(0.0, 0.0, 0.0001));
+    vec3 faceN = (dot(N, V) < 0.0) ? -N : N;
+    vec3 litRgb = baseRgb;
+
+    if (u_lights_active) {
+        vec3 litAccum = u_ambient_color * max(u_ambient_intensity, 0.0);
+        vec3 specAccum = vec3(0.0);
+        float maxShadowOcc = 0.0;
+        float shRad = max(u_shadowlets_radius, 20.0);
+        for (int li = 0; li < 4; ++li) {
+            if (u_light_enabled[li] == 0) continue;
+            vec3 toLight = u_light_pos[li] - vWorldPos;
+            float dist = length(toLight);
+            vec3 L = toLight / max(dist, 0.001);
+            float falloff = max(u_light_falloff[li], 20.0);
+            float nd = clamp(dist / falloff, 0.0, 1.0);
+            float smoothFall = (1.0 - nd * nd); smoothFall *= smoothFall;
+            float invSq = 1.0 / (1.0 + (dist * dist) / (falloff * falloff * 0.36));
+            float atten = mix(invSq, smoothFall, 0.52);
+            if (u_light_type[li] == 1) {
+                vec3 spotDir = normalize(u_light_target[li] - u_light_pos[li] + vec3(0.0, 0.0, -0.0001));
+                float cosAng = dot(spotDir, -L);
+                float outerRad = radians(clamp(u_light_cone[li], 4.0, 175.0) * 0.5);
+                float innerRad = outerRad * clamp(1.0 - u_light_feather[li], 0.02, 0.99);
+                atten *= smoothstep(cos(outerRad), cos(innerRad), cosAng);
+            }
+            float occ = 0.0;
+            if (u_shadowlets_enabled && u_shadowlets_opacity > 0.001 && u_shadow_map_ready && ((u_shadow_light_mask & (1 << li)) != 0)) {
+                occ = sampleShadowAtlasS(vWorldPos, shRad, li);
+                maxShadowOcc = max(maxShadowOcc, occ * atten);
+            }
+            float ndl = max(dot(faceN, L), 0.0);
+            float energy = max(u_light_intensity[li], 0.0) * atten * (1.0 - occ);
+            litAccum += u_light_color[li] * (energy * (0.14 + 0.86 * ndl));
+            if (ndl > 0.001) {
+                vec3 H = normalize(L + V);
+                specAccum += u_light_color[li] * (energy * pow(max(dot(faceN, H), 0.0), 32.0) * 0.42);
+            }
+        }
+        litRgb = baseRgb * litAccum + specAccum;
+        if (u_shadowlets_enabled && maxShadowOcc > 0.001) {
+            litRgb = mix(litRgb, litRgb * (0.25 + 0.75 * u_shadowlets_color), clamp(maxShadowOcc * 0.65, 0.0, 0.85));
+        }
+    } else {
+        // 조명이 꺼진 상태에서도 3D 고체 입체감이 명확히 드러나는 중립 스튜디오 3점 키/림 셰이딩
+        vec3 keyDir = normalize(vec3(0.45, 0.65, 0.62));
+        vec3 fillDir = normalize(vec3(-0.6, -0.25, 0.5));
+        float keyDiff = max(dot(faceN, keyDir), 0.0);
+        float fillDiff = max(dot(faceN, fillDir), 0.0);
+        float rim = pow(1.0 - max(dot(faceN, V), 0.0), 3.0) * 0.18;
+        float shade = 0.28 + keyDiff * 0.62 + fillDiff * 0.18 + rim;
+        litRgb = baseRgb * shade;
+    }
+
+    // 디졸브 분해 경계선에 은은한 가루 엣지 하이라이트
+    litRgb += baseRgb * (edgeGlow * 0.45);
+
+    if (u_vis_enabled) {
+        float nearFadeSafe = max(u_vis_near_fade, u_vis_near_vanish + 0.001);
+        float nearVis = smoothstep(u_vis_near_vanish, nearFadeSafe, vViewDepth);
+        float farFadeSafe = max(u_vis_far_fade, nearFadeSafe);
+        float farVanSafe = max(u_vis_far_vanish, farFadeSafe + 0.001);
+        float farT = smoothstep(farFadeSafe, farVanSafe, vViewDepth);
+        if (u_vis_far_color_fog) litRgb = mix(litRgb, u_vis_fog_color, clamp(farT, 0.0, 1.0));
+        alpha *= nearVis * (1.0 - farT);
+        if (alpha <= 0.001) discard;
+    }
+
+    FragColor = vec4(litRgb * alpha, alpha);
+    BrightColor = vec4(litRgb * alpha * max(u_layer_glow_weight, 0.0), alpha * clamp(u_layer_glow_weight, 0.0, 1.0));
 }
 )";
 
@@ -3210,7 +3605,7 @@ struct ComputeUniformLocs {
     GLint u_base_form_type = -1, u_form_size_x = -1, u_form_size_y = -1, u_form_size_z = -1;
     GLint u_grid_x = -1, u_grid_y = -1, u_grid_z = -1;
     GLint u_form_sphere_radius = -1, u_form_sphere_hollow = -1, u_form_strings_density = -1, u_form_strings_axis = -1;
-    GLint u_obj_vert_count = -1, u_obj_scale = -1;
+    GLint u_obj_vert_count = -1, u_obj_scale = -1, u_obj_solid_base_en = -1, u_obj_solid_dissolve_thresh = -1;
     GLint u_sph_radius = -1, u_sph_feather = -1, u_frac_displace = -1, u_react_frac = -1, u_react_sph = -1;
     GLint u_noise_scale = -1, u_flow_x = -1, u_flow_y = -1, u_flow_z = -1;
     GLint u_qmap_lut_tex = -1, u_qmap_any_active = -1, u_qmap_color_axis = -1, u_qmap_color_strength = -1;
@@ -3389,6 +3784,7 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
     g_CompLoc.u_form_sphere_radius = gc("u_form_sphere_radius"); g_CompLoc.u_form_sphere_hollow = gc("u_form_sphere_hollow");
     g_CompLoc.u_form_strings_density = gc("u_form_strings_density"); g_CompLoc.u_form_strings_axis = gc("u_form_strings_axis");
     g_CompLoc.u_obj_vert_count = gc("u_obj_vert_count"); g_CompLoc.u_obj_scale = gc("u_obj_scale");
+    g_CompLoc.u_obj_solid_base_en = gc("u_obj_solid_base_en"); g_CompLoc.u_obj_solid_dissolve_thresh = gc("u_obj_solid_dissolve_thresh");
     g_CompLoc.u_sph_radius = gc("u_sph_radius"); g_CompLoc.u_sph_feather = gc("u_sph_feather");
     g_CompLoc.u_frac_displace = gc("u_frac_displace"); g_CompLoc.u_react_frac = gc("u_react_frac"); g_CompLoc.u_react_sph = gc("u_react_sph");
     g_CompLoc.u_noise_scale = gc("u_noise_scale"); g_CompLoc.u_flow_x = gc("u_flow_x"); g_CompLoc.u_flow_y = gc("u_flow_y"); g_CompLoc.u_flow_z = gc("u_flow_z");
@@ -3590,8 +3986,29 @@ struct FxGlowExtLocs {
 };
 struct FxGlowCompLocs {
     GLint u_src_scene = -1, u_src_bright = -1, u_glow_tex = -1;
-    GLint u_intensity = -1, u_blend_mode = -1, u_tint = -1;
+    GLint u_intensity = -1, u_blend_mode = -1, u_glow_mode = -1;
+    GLint u_shadow_opacity = -1, u_white_hot_mix = -1, u_chroma_shift = -1, u_tint = -1;
 };
+
+struct ObjSolidMeshLocs {
+    GLint u_layer_world_matrix = -1, u_view = -1, u_proj = -1, u_ortho_proj = -1, u_ortho_blend = -1, u_obj_scale = -1;
+    GLint u_color = -1, u_layer_opacity = -1, u_layer_glow_weight = -1, u_cam_pos = -1;
+    GLint u_disperse_amount = -1, u_disperse_seed = -1, u_disperse_lmap_strength = -1;
+    GLint u_frac_displace = -1, u_react_frac = -1, u_current_bass = -1, u_solid_dissolve_thresh = -1;
+    GLint u_layer_map_tex = -1, u_layer_map_tex_b = -1, u_layer_map_tex_c = -1;
+    GLint u_lmap_slot_active = -1, u_lmap_slot_axis = -1, u_lmap_slot_invert = -1, u_lmap_slot_uv_scale = -1, u_lmap_slot_uv_offset = -1;
+    GLint u_lmap_color_en = -1, u_lmap_color_mix = -1, u_lmap_color_slot = -1;
+    GLint u_lmap_opacity_en = -1, u_lmap_opacity_strength = -1, u_lmap_opacity_invert = -1, u_lmap_opacity_slot = -1;
+    GLint u_lmap_disperse_slot = -1;
+    GLint u_lights_active = -1, u_ambient_color = -1, u_ambient_intensity = -1;
+    GLint u_light_enabled = -1, u_light_type = -1, u_light_pos = -1, u_light_target = -1;
+    GLint u_light_color = -1, u_light_intensity = -1, u_light_falloff = -1, u_light_cone = -1, u_light_feather = -1;
+    GLint u_shadowlets_enabled = -1, u_shadowlets_opacity = -1, u_shadowlets_radius = -1, u_shadowlets_color = -1;
+    GLint u_shadow_map_tex = -1, u_light_view_proj = -1, u_shadow_light_mask = -1, u_shadow_map_ready = -1;
+    GLint u_vis_enabled = -1, u_vis_near_vanish = -1, u_vis_near_fade = -1, u_vis_far_fade = -1, u_vis_far_vanish = -1;
+    GLint u_vis_far_color_fog = -1, u_vis_fog_color = -1;
+};
+inline ObjSolidMeshLocs g_ObjSolidLoc;
 struct FxChromaLocs {
     GLint u_src_scene = -1, u_src_bright = -1, u_resolution = -1;
     GLint u_amount = -1, u_mode = -1, u_angle_rad = -1;
@@ -3645,7 +4062,9 @@ inline void CacheStage11FxUniformLocations(
     auto ggc = [&](const char* n) { return glGetUniformLocation(glowCompProg, n); };
     g_FxGlowCompLoc.u_src_scene = ggc("u_src_scene"); g_FxGlowCompLoc.u_src_bright = ggc("u_src_bright");
     g_FxGlowCompLoc.u_glow_tex = ggc("u_glow_tex"); g_FxGlowCompLoc.u_intensity = ggc("u_intensity");
-    g_FxGlowCompLoc.u_blend_mode = ggc("u_blend_mode"); g_FxGlowCompLoc.u_tint = ggc("u_tint");
+    g_FxGlowCompLoc.u_blend_mode = ggc("u_blend_mode"); g_FxGlowCompLoc.u_glow_mode = ggc("u_glow_mode");
+    g_FxGlowCompLoc.u_shadow_opacity = ggc("u_shadow_opacity"); g_FxGlowCompLoc.u_white_hot_mix = ggc("u_white_hot_mix");
+    g_FxGlowCompLoc.u_chroma_shift = ggc("u_chroma_shift"); g_FxGlowCompLoc.u_tint = ggc("u_tint");
 
     auto gch = [&](const char* n) { return glGetUniformLocation(chromaProg, n); };
     g_FxChromaLoc.u_src_scene = gch("u_src_scene"); g_FxChromaLoc.u_src_bright = gch("u_src_bright");
@@ -3664,4 +4083,41 @@ inline void CacheStage11FxUniformLocations(
     g_FxDmapLoc.u_disp_map = gdm("u_disp_map"); g_FxDmapLoc.u_has_disp_map = gdm("u_has_disp_map");
     g_FxDmapLoc.u_resolution = gdm("u_resolution"); g_FxDmapLoc.u_channel_mode = gdm("u_channel_mode");
     g_FxDmapLoc.u_max_h = gdm("u_max_h"); g_FxDmapLoc.u_max_v = gdm("u_max_v");
+}
+
+inline void CacheObjSolidMeshUniformLocations(GLuint prog) {
+    auto go = [&](const char* n) { return glGetUniformLocation(prog, n); };
+    g_ObjSolidLoc.u_layer_world_matrix = go("u_layer_world_matrix"); g_ObjSolidLoc.u_view = go("u_view");
+    g_ObjSolidLoc.u_proj = go("u_proj"); g_ObjSolidLoc.u_ortho_proj = go("u_ortho_proj");
+    g_ObjSolidLoc.u_ortho_blend = go("u_ortho_blend"); g_ObjSolidLoc.u_obj_scale = go("u_obj_scale");
+    g_ObjSolidLoc.u_color = go("u_color"); g_ObjSolidLoc.u_layer_opacity = go("u_layer_opacity");
+    g_ObjSolidLoc.u_layer_glow_weight = go("u_layer_glow_weight"); g_ObjSolidLoc.u_cam_pos = go("u_cam_pos");
+    g_ObjSolidLoc.u_disperse_amount = go("u_disperse_amount"); g_ObjSolidLoc.u_disperse_seed = go("u_disperse_seed");
+    g_ObjSolidLoc.u_disperse_lmap_strength = go("u_disperse_lmap_strength");
+    g_ObjSolidLoc.u_frac_displace = go("u_frac_displace"); g_ObjSolidLoc.u_react_frac = go("u_react_frac");
+    g_ObjSolidLoc.u_current_bass = go("u_current_bass"); g_ObjSolidLoc.u_solid_dissolve_thresh = go("u_solid_dissolve_thresh");
+    g_ObjSolidLoc.u_layer_map_tex = go("u_layer_map_tex"); g_ObjSolidLoc.u_layer_map_tex_b = go("u_layer_map_tex_b");
+    g_ObjSolidLoc.u_layer_map_tex_c = go("u_layer_map_tex_c");
+    g_ObjSolidLoc.u_lmap_slot_active = go("u_lmap_slot_active"); g_ObjSolidLoc.u_lmap_slot_axis = go("u_lmap_slot_axis");
+    g_ObjSolidLoc.u_lmap_slot_invert = go("u_lmap_slot_invert"); g_ObjSolidLoc.u_lmap_slot_uv_scale = go("u_lmap_slot_uv_scale");
+    g_ObjSolidLoc.u_lmap_slot_uv_offset = go("u_lmap_slot_uv_offset");
+    g_ObjSolidLoc.u_lmap_color_en = go("u_lmap_color_en"); g_ObjSolidLoc.u_lmap_color_mix = go("u_lmap_color_mix");
+    g_ObjSolidLoc.u_lmap_color_slot = go("u_lmap_color_slot");
+    g_ObjSolidLoc.u_lmap_opacity_en = go("u_lmap_opacity_en"); g_ObjSolidLoc.u_lmap_opacity_strength = go("u_lmap_opacity_strength");
+    g_ObjSolidLoc.u_lmap_opacity_invert = go("u_lmap_opacity_invert"); g_ObjSolidLoc.u_lmap_opacity_slot = go("u_lmap_opacity_slot");
+    g_ObjSolidLoc.u_lmap_disperse_slot = go("u_lmap_disperse_slot");
+    g_ObjSolidLoc.u_lights_active = go("u_lights_active"); g_ObjSolidLoc.u_ambient_color = go("u_ambient_color");
+    g_ObjSolidLoc.u_ambient_intensity = go("u_ambient_intensity"); g_ObjSolidLoc.u_light_enabled = go("u_light_enabled");
+    g_ObjSolidLoc.u_light_type = go("u_light_type"); g_ObjSolidLoc.u_light_pos = go("u_light_pos");
+    g_ObjSolidLoc.u_light_target = go("u_light_target"); g_ObjSolidLoc.u_light_color = go("u_light_color");
+    g_ObjSolidLoc.u_light_intensity = go("u_light_intensity"); g_ObjSolidLoc.u_light_falloff = go("u_light_falloff");
+    g_ObjSolidLoc.u_light_cone = go("u_light_cone"); g_ObjSolidLoc.u_light_feather = go("u_light_feather");
+    g_ObjSolidLoc.u_shadowlets_enabled = go("u_shadowlets_enabled"); g_ObjSolidLoc.u_shadowlets_opacity = go("u_shadowlets_opacity");
+    g_ObjSolidLoc.u_shadowlets_radius = go("u_shadowlets_radius"); g_ObjSolidLoc.u_shadowlets_color = go("u_shadowlets_color");
+    g_ObjSolidLoc.u_shadow_map_tex = go("u_shadow_map_tex"); g_ObjSolidLoc.u_light_view_proj = go("u_light_view_proj");
+    g_ObjSolidLoc.u_shadow_light_mask = go("u_shadow_light_mask"); g_ObjSolidLoc.u_shadow_map_ready = go("u_shadow_map_ready");
+    g_ObjSolidLoc.u_vis_enabled = go("u_vis_enabled"); g_ObjSolidLoc.u_vis_near_vanish = go("u_vis_near_vanish");
+    g_ObjSolidLoc.u_vis_near_fade = go("u_vis_near_fade"); g_ObjSolidLoc.u_vis_far_fade = go("u_vis_far_fade");
+    g_ObjSolidLoc.u_vis_far_vanish = go("u_vis_far_vanish"); g_ObjSolidLoc.u_vis_far_color_fog = go("u_vis_far_color_fog");
+    g_ObjSolidLoc.u_vis_fog_color = go("u_vis_fog_color");
 }

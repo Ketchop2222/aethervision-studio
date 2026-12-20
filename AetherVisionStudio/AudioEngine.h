@@ -258,6 +258,13 @@ inline void SyncAudioPlaybackSpans() {
     g_AudioPlaybackSpans.swap(spans);
     g_HasAnyAudioClipsSnap = hasAudio;
     g_AudioTimelineEndFrames = maxEndFrame;
+    g_AudioSpansDirty.store(false, std::memory_order_release);
+}
+
+inline void SyncAudioPlaybackSpansIfDirty() {
+    if (g_AudioSpansDirty.load(std::memory_order_acquire)) {
+        SyncAudioPlaybackSpans();
+    }
 }
 
 // Part A-1: 다중 오디오 클립 실시간 합산(Mixing) 엔진 (실시간 재생 콜백 & 오프라인 영상 내보내기 공용)
@@ -395,11 +402,13 @@ inline bool InferIsLayerScopedParamPtr(float* ptr) {
             ptr == &u_fx_cc_exposure || ptr == &u_fx_cc_brightness || ptr == &u_fx_cc_contrast || ptr == &u_fx_cc_saturation || ptr == &u_fx_cc_hue ||
             ptr == &u_fx_blur_radius || ptr == &u_fx_dirblur_amount || ptr == &u_fx_dirblur_angle ||
             ptr == &u_fx_glow_threshold || ptr == &u_fx_glow_radius || ptr == &u_fx_glow_intensity ||
+            ptr == &u_fx_glow_shadow_op || ptr == &u_fx_glow_white_hot || ptr == &u_fx_glow_chroma ||
             ptr == &u_fx_chroma_amount || ptr == &u_fx_turb_amount || ptr == &u_fx_turb_evolution ||
             ptr == &u_fx_glitch_amount || ptr == &u_fx_dmap_h || ptr == &u_fx_dmap_v ||
             ptr == &u_form_size_x || ptr == &u_form_size_y || ptr == &u_form_size_z ||
             ptr == &u_form_sphere_radius || ptr == &u_form_sphere_hollow || ptr == &u_form_strings_density ||
-            ptr == &u_string_taper_size || ptr == &u_string_taper_opacity || ptr == &u_string_taper_curve || ptr == &u_obj_scale ||
+            ptr == &u_string_taper_size || ptr == &u_string_taper_opacity || ptr == &u_string_taper_curve ||
+            ptr == &u_obj_scale || ptr == &u_obj_sequence_fps || ptr == &u_obj_solid_dissolve_thresh || ptr == &u_sprite_anim_fps ||
             ptr == &u_pt_size || ptr == &u_core_ratio || ptr == &u_particle_feather ||
             ptr == &u_particle_size_random || ptr == &u_particle_opacity_random || ptr == &u_particle_rotation || ptr == &u_particle_rot_random ||
             ptr == &u_pt_rot_x || ptr == &u_pt_rot_y || ptr == &u_pt_rot_z ||
@@ -641,6 +650,9 @@ inline float* ResolveLayerFieldPtr(FormLayer& L, const std::string& baseName) {
     if (baseName == "FX Glow Threshold") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowThreshold);
     if (baseName == "FX Glow Radius") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowRadius);
     if (baseName == "FX Glow Intensity") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowIntensity);
+    if (baseName == "FX Glow Shadow Opacity") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowShadowOpacity);
+    if (baseName == "FX Glow White-Hot") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowWhiteHotMix);
+    if (baseName == "FX Glow Chromatic Shift") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowChromaShift);
     if (baseName == "FX Chromatic Aberration" || baseName == "FX Chroma Amount") return ResolveLayerEffectFieldPtr(L, FX_CHROMATIC_ABERRATION, &LayerEffect::chromaAmount);
     if (baseName == "FX Turbulent Amount" || baseName == "FX Turb Amount") return ResolveLayerEffectFieldPtr(L, FX_TURBULENT_DISPLACE, &LayerEffect::turbAmount);
     if (baseName == "FX Turbulent Evolution" || baseName == "FX Turb Evolution") return ResolveLayerEffectFieldPtr(L, FX_TURBULENT_DISPLACE, &LayerEffect::turbEvolution);
@@ -658,6 +670,7 @@ inline float* ResolveLayerFieldPtr(FormLayer& L, const std::string& baseName) {
     if (baseName == "String Taper Curve") return &L.stringTaperCurve;
     if (baseName == "OBJ Model Scale") return &L.objScale;
     if (baseName == "OBJ Sequence FPS") return &L.objSequenceFps;
+    if (baseName == "OBJ Solid Dissolve Threshold") return &L.objSolidDissolveThresh;
     if (baseName == "Sprite Anim FPS") return &L.spriteAnimFps;
     if (baseName == "Particle Size") return &L.ptSize;
     if (baseName == "Core Sharpness") return &L.coreRatio;
@@ -1712,9 +1725,11 @@ inline std::vector<std::string> DiscoverObjSequencePaths(const std::string& firs
 
 inline bool ParseAndSampleObjMesh(const std::string& path, int sampleMode, int targetSurfaceCount,
     bool useExternalNorm, float& ioCx, float& ioCy, float& ioCz, float& ioInvE,
-    std::vector<float>& outVerts4, size_t* outRawVertCount = nullptr, size_t* outTriCount = nullptr)
+    std::vector<float>& outVerts4, size_t* outRawVertCount = nullptr, size_t* outTriCount = nullptr,
+    std::vector<float>* outSolidMesh6 = nullptr)
 {
     outVerts4.clear();
+    if (outSolidMesh6) outSolidMesh6->clear();
     if (outRawVertCount) *outRawVertCount = 0;
     if (outTriCount) *outTriCount = 0;
     if (path.empty()) return false;
@@ -1728,7 +1743,7 @@ inline bool ParseAndSampleObjMesh(const std::string& path, int sampleMode, int t
     rawVerts.reserve(16384);
     struct ObjTri { uint32_t a, b, c; };
     std::vector<ObjTri> tris;
-    bool needFaces = (sampleMode == OBJ_SAMPLE_EDGES || sampleMode == OBJ_SAMPLE_SURFACE);
+    bool needFaces = (outSolidMesh6 != nullptr || sampleMode == OBJ_SAMPLE_EDGES || sampleMode == OBJ_SAMPLE_SURFACE);
     if (needFaces) tris.reserve(32768);
 
     std::vector<uint32_t> faceIdxBuf;
@@ -1792,6 +1807,44 @@ inline bool ParseAndSampleObjMesh(const std::string& path, int sampleMode, int t
         ioInvE = 1.0f / maxExtent;
     }
 
+    // Part B-2: Solid Mesh Base용 면적 가중 부드러운 법선 + 정규화 삼각형 VBO 데이터 구축 (pos.xyz, norm.xyz)
+    if (outSolidMesh6 && !tris.empty()) {
+        std::vector<Vec3f> smoothN(rawVerts.size(), { 0.0f, 0.0f, 0.0f });
+        for (const auto& t : tris) {
+            const Vec3f& a = rawVerts[t.a];
+            const Vec3f& b = rawVerts[t.b];
+            const Vec3f& c = rawVerts[t.c];
+            Vec3f e1 = { b.x - a.x, b.y - a.y, b.z - a.z };
+            Vec3f e2 = { c.x - a.x, c.y - a.y, c.z - a.z };
+            Vec3f fn = { e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x };
+            smoothN[t.a].x += fn.x; smoothN[t.a].y += fn.y; smoothN[t.a].z += fn.z;
+            smoothN[t.b].x += fn.x; smoothN[t.b].y += fn.y; smoothN[t.b].z += fn.z;
+            smoothN[t.c].x += fn.x; smoothN[t.c].y += fn.y; smoothN[t.c].z += fn.z;
+        }
+        for (auto& n : smoothN) {
+            float l = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+            if (l > 1e-6f) { n.x /= l; n.y /= l; n.z /= l; }
+            else { n = { 0.0f, 0.0f, 1.0f }; }
+        }
+        // 안전 상한: 최대 500,000 삼각형 (초대형 모델에서도 VRAM 보호)
+        size_t maxTris = std::min<size_t>(tris.size(), 500000);
+        outSolidMesh6->resize(maxTris * 3 * 6);
+        float* dst = outSolidMesh6->data();
+        for (size_t ti = 0; ti < maxTris; ++ti) {
+            uint32_t idx3[3] = { tris[ti].a, tris[ti].b, tris[ti].c };
+            for (int k = 0; k < 3; ++k) {
+                const Vec3f& v = rawVerts[idx3[k]];
+                const Vec3f& n = smoothN[idx3[k]];
+                *dst++ = (v.x - ioCx) * ioInvE;
+                *dst++ = (v.y - ioCy) * ioInvE;
+                *dst++ = (v.z - ioCz) * ioInvE;
+                *dst++ = n.x;
+                *dst++ = n.y;
+                *dst++ = n.z;
+            }
+        }
+    }
+
     auto xorshiftFloat = [](uint32_t& state) -> float {
         state ^= state << 13;
         state ^= state >> 17;
@@ -1818,20 +1871,30 @@ inline bool ParseAndSampleObjMesh(const std::string& path, int sampleMode, int t
         }
         if (totalArea > 1e-12) {
             outVerts4.resize((size_t)safeCount * 4);
-            uint32_t rng = 0x9E3779B9u;
+            // Part B-2: 결정론적 저불일치 시퀀스(R2 Quasirandom 2D) + 면적 계층(Stratified) 무게중심 샘플링
+            // 뭉침/빈틈 없이 삼각형 표면 전체를 극도로 균일하게 채움
+            constexpr double kR2A1 = 0.75487766624669276005;
+            constexpr double kR2A2 = 0.56984029099805326591;
+            constexpr double kGolden = 0.61803398874989484820;
+            std::vector<int> triSampleCounter(tris.size(), 0);
             for (int i = 0; i < safeCount; ++i) {
-                double u = ((double)i + (double)xorshiftFloat(rng)) / (double)safeCount * totalArea;
-                auto it = std::lower_bound(areaCdf.begin(), areaCdf.end(), u);
+                double uStrat = ((double)i + std::fmod(0.5 + (double)(i + 1) * kGolden, 1.0)) / (double)safeCount;
+                double uArea = std::clamp(uStrat, 0.0, 0.999999999) * totalArea;
+                auto it = std::lower_bound(areaCdf.begin(), areaCdf.end(), uArea);
                 size_t ti = (it == areaCdf.end()) ? (tris.size() - 1) : (size_t)(it - areaCdf.begin());
+                int localIdx = ++triSampleCounter[ti];
+                double r1 = std::fmod(0.5 + (double)localIdx * kR2A1, 1.0);
+                double r2 = std::fmod(0.5 + (double)localIdx * kR2A2, 1.0);
+                if (r1 + r2 > 1.0) {
+                    r1 = 1.0 - r1;
+                    r2 = 1.0 - r2;
+                }
+                float w1 = (float)r1;
+                float w2 = (float)r2;
+                float w0 = 1.0f - w1 - w2;
                 const Vec3f& v0 = rawVerts[tris[ti].a];
                 const Vec3f& v1 = rawVerts[tris[ti].b];
                 const Vec3f& v2 = rawVerts[tris[ti].c];
-                float r1 = xorshiftFloat(rng);
-                float r2 = xorshiftFloat(rng);
-                float s1 = std::sqrt(r1);
-                float w0 = 1.0f - s1;
-                float w1 = s1 * (1.0f - r2);
-                float w2 = s1 * r2;
                 float px = v0.x * w0 + v1.x * w1 + v2.x * w2;
                 float py = v0.y * w0 + v1.y * w1 + v2.y * w2;
                 float pz = v0.z * w0 + v1.z * w1 + v2.z * w2;
@@ -1970,6 +2033,29 @@ inline void ApplyVsyncSetting() {
     }
 }
 
+inline void CleanupFboPool() {
+    for (int i = 0; i < FBO_POOL_CAPACITY; ++i) {
+        FboPoolSlot& s = g_MainFboPool[i];
+        if (s.hdrFBO) glDeleteFramebuffers(1, &s.hdrFBO);
+        if (s.colorBuffers[0]) glDeleteTextures(2, s.colorBuffers);
+        if (s.depthRBO) glDeleteRenderbuffers(1, &s.depthRBO);
+        if (s.exportFBO) glDeleteFramebuffers(1, &s.exportFBO);
+        if (s.exportTex) glDeleteTextures(1, &s.exportTex);
+        s = FboPoolSlot{};
+        BlurPoolSlot& b = g_BlurFboPool[i];
+        if (b.pingpongFBO[0]) glDeleteFramebuffers(2, b.pingpongFBO);
+        if (b.pingpongColorbuffers[0]) glDeleteTextures(2, b.pingpongColorbuffers);
+        b = BlurPoolSlot{};
+    }
+    hdrFBO = 0; colorBuffers[0] = colorBuffers[1] = 0; depthRBO = 0;
+    exportFBO = 0; exportTex = 0;
+    pingpongFBO[0] = pingpongFBO[1] = 0;
+    pingpongColorbuffers[0] = pingpongColorbuffers[1] = 0;
+    current_fbo_w = current_fbo_h = 0;
+    current_blur_w = current_blur_h = 0;
+}
+
+// Part A-1: 4슬롯 GPU FBO 캐시 풀 — 적응형 해상도 Full<->Half<->Quarter 전환 시 재할당 스톨(0.1~0.2초) 완전 제거
 inline void ResizeFBO(int w, int h, int blurW = 0, int blurH = 0) {
     if (blurW <= 0) blurW = w;
     if (blurH <= 0) blurH = h;
@@ -1977,44 +2063,107 @@ inline void ResizeFBO(int w, int h, int blurW = 0, int blurH = 0) {
     bool blurChanged = (blurW != current_blur_w || blurH != current_blur_h || pingpongFBO[0] == 0);
     if (!mainChanged && !blurChanged) return;
 
+    ++g_FboPoolTick;
+
     if (mainChanged) {
-        current_fbo_w = w; current_fbo_h = h;
-        if (hdrFBO) glDeleteFramebuffers(1, &hdrFBO); if (colorBuffers[0]) glDeleteTextures(2, colorBuffers);
-        if (depthRBO) glDeleteRenderbuffers(1, &depthRBO);
-        if (exportFBO) glDeleteFramebuffers(1, &exportFBO); if (exportTex) glDeleteTextures(1, &exportTex);
-
-        glGenFramebuffers(1, &hdrFBO); glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
-        glGenTextures(2, colorBuffers);
-        for (int i = 0; i < 2; i++) {
-            glBindTexture(GL_TEXTURE_2D, colorBuffers[i]);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, NULL);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, colorBuffers[i], 0);
+        int hitIdx = -1;
+        int evictIdx = 0;
+        uint64_t oldestTick = UINT64_MAX;
+        for (int i = 0; i < FBO_POOL_CAPACITY; ++i) {
+            if (g_MainFboPool[i].hdrFBO != 0 && g_MainFboPool[i].w == w && g_MainFboPool[i].h == h) {
+                hitIdx = i;
+                break;
+            }
+            if (g_MainFboPool[i].hdrFBO == 0) {
+                evictIdx = i;
+                oldestTick = 0;
+            }
+            else if (g_MainFboPool[i].lastUsedTick < oldestTick) {
+                oldestTick = g_MainFboPool[i].lastUsedTick;
+                evictIdx = i;
+            }
         }
-        glGenRenderbuffers(1, &depthRBO); glBindRenderbuffer(GL_RENDERBUFFER, depthRBO);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRBO);
-        unsigned int attachments[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 }; glDrawBuffers(2, attachments);
+        int useIdx = (hitIdx >= 0) ? hitIdx : evictIdx;
+        FboPoolSlot& s = g_MainFboPool[useIdx];
+        if (hitIdx < 0) {
+            if (s.hdrFBO) glDeleteFramebuffers(1, &s.hdrFBO);
+            if (s.colorBuffers[0]) glDeleteTextures(2, s.colorBuffers);
+            if (s.depthRBO) glDeleteRenderbuffers(1, &s.depthRBO);
+            if (s.exportFBO) glDeleteFramebuffers(1, &s.exportFBO);
+            if (s.exportTex) glDeleteTextures(1, &s.exportTex);
+            s = FboPoolSlot{};
+            s.w = w; s.h = h;
 
-        glGenFramebuffers(1, &exportFBO); glBindFramebuffer(GL_FRAMEBUFFER, exportFBO); glGenTextures(1, &exportTex);
-        glBindTexture(GL_TEXTURE_2D, exportTex); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, exportTex, 0);
+            glGenFramebuffers(1, &s.hdrFBO); glBindFramebuffer(GL_FRAMEBUFFER, s.hdrFBO);
+            glGenTextures(2, s.colorBuffers);
+            for (int i = 0; i < 2; i++) {
+                glBindTexture(GL_TEXTURE_2D, s.colorBuffers[i]);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, NULL);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, s.colorBuffers[i], 0);
+            }
+            glGenRenderbuffers(1, &s.depthRBO); glBindRenderbuffer(GL_RENDERBUFFER, s.depthRBO);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s.depthRBO);
+            unsigned int attachments[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 }; glDrawBuffers(2, attachments);
+
+            glGenFramebuffers(1, &s.exportFBO); glBindFramebuffer(GL_FRAMEBUFFER, s.exportFBO); glGenTextures(1, &s.exportTex);
+            glBindTexture(GL_TEXTURE_2D, s.exportTex); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.exportTex, 0);
+        }
+        s.lastUsedTick = g_FboPoolTick;
+        current_fbo_w = w; current_fbo_h = h;
+        hdrFBO = s.hdrFBO;
+        colorBuffers[0] = s.colorBuffers[0];
+        colorBuffers[1] = s.colorBuffers[1];
+        depthRBO = s.depthRBO;
+        exportFBO = s.exportFBO;
+        exportTex = s.exportTex;
     }
 
     if (blurChanged) {
-        current_blur_w = blurW; current_blur_h = blurH;
-        if (pingpongFBO[0]) glDeleteFramebuffers(2, pingpongFBO); if (pingpongColorbuffers[0]) glDeleteTextures(2, pingpongColorbuffers);
-
-        glGenFramebuffers(2, pingpongFBO); glGenTextures(2, pingpongColorbuffers);
-        for (int i = 0; i < 2; i++) {
-            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[i]); glBindTexture(GL_TEXTURE_2D, pingpongColorbuffers[i]);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, blurW, blurH, 0, GL_RGBA, GL_FLOAT, NULL);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pingpongColorbuffers[i], 0);
+        int hitIdx = -1;
+        int evictIdx = 0;
+        uint64_t oldestTick = UINT64_MAX;
+        for (int i = 0; i < FBO_POOL_CAPACITY; ++i) {
+            if (g_BlurFboPool[i].pingpongFBO[0] != 0 && g_BlurFboPool[i].w == blurW && g_BlurFboPool[i].h == blurH) {
+                hitIdx = i;
+                break;
+            }
+            if (g_BlurFboPool[i].pingpongFBO[0] == 0) {
+                evictIdx = i;
+                oldestTick = 0;
+            }
+            else if (g_BlurFboPool[i].lastUsedTick < oldestTick) {
+                oldestTick = g_BlurFboPool[i].lastUsedTick;
+                evictIdx = i;
+            }
         }
+        int useIdx = (hitIdx >= 0) ? hitIdx : evictIdx;
+        BlurPoolSlot& b = g_BlurFboPool[useIdx];
+        if (hitIdx < 0) {
+            if (b.pingpongFBO[0]) glDeleteFramebuffers(2, b.pingpongFBO);
+            if (b.pingpongColorbuffers[0]) glDeleteTextures(2, b.pingpongColorbuffers);
+            b = BlurPoolSlot{};
+            b.w = blurW; b.h = blurH;
+
+            glGenFramebuffers(2, b.pingpongFBO); glGenTextures(2, b.pingpongColorbuffers);
+            for (int i = 0; i < 2; i++) {
+                glBindFramebuffer(GL_FRAMEBUFFER, b.pingpongFBO[i]); glBindTexture(GL_TEXTURE_2D, b.pingpongColorbuffers[i]);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, blurW, blurH, 0, GL_RGBA, GL_FLOAT, NULL);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b.pingpongColorbuffers[i], 0);
+            }
+        }
+        b.lastUsedTick = g_FboPoolTick;
+        current_blur_w = blurW; current_blur_h = blurH;
+        pingpongFBO[0] = b.pingpongFBO[0];
+        pingpongFBO[1] = b.pingpongFBO[1];
+        pingpongColorbuffers[0] = b.pingpongColorbuffers[0];
+        pingpongColorbuffers[1] = b.pingpongColorbuffers[1];
     }
 }
 
@@ -2362,6 +2511,206 @@ inline bool ProbeVideoFileMetadata(const std::string& path, VideoMetaInfo& outMe
     return true;
 }
 
+// Part A-1: 비디오 프레임 디코딩 내부 헬퍼 (백그라운드 워커 스레드 & 오프라인 Export 공용 — 메인 스레드 블로킹 제로)
+inline bool DecodeVideoFrameToBuffer(VideoStreamDecoderState& dec, double targetSec, bool reverseMode, bool loopMode, bool isOfflineExport, std::vector<uint8_t>& outRgb) {
+    size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
+    if (fBytes == 0 || dec.path.empty()) return false;
+    if (outRgb.size() != fBytes) outRgb.resize(fBytes);
+    double frameStepSec = 1.0 / std::clamp(dec.fps, 1.0, 120.0);
+
+    char vfOpt[128] = "";
+    if (dec.workerScaleToDim && dec.workerFlipV) snprintf(vfOpt, sizeof(vfOpt), "-vf \"scale=%d:%d,vflip\"", dec.width, dec.height);
+    else if (dec.workerScaleToDim) snprintf(vfOpt, sizeof(vfOpt), "-vf \"scale=%d:%d\"", dec.width, dec.height);
+    else if (dec.workerFlipV) snprintf(vfOpt, sizeof(vfOpt), "-vf vflip");
+
+    if (reverseMode) {
+        dec.ClosePipe();
+        double chunkEnd = dec.revChunkStartSec + (double)(dec.revChunkFrames.empty() ? 0 : (dec.revChunkFrames.size() - 1)) * std::max(1e-4, dec.revChunkStepSec);
+        bool inChunk = (!dec.revChunkFrames.empty() && targetSec >= dec.revChunkStartSec - frameStepSec * 0.55 && targetSec <= chunkEnd + frameStepSec * 0.55);
+        if (!inChunk) {
+            size_t memCapFrames = std::max<size_t>(4, (size_t)(64 * 1024 * 1024) / std::max<size_t>(1, fBytes));
+            int chunkFrames = (int)std::min<size_t>(36, memCapFrames);
+            double chunkStart = std::max(0.0, targetSec - (double)(chunkFrames - 1) * frameStepSec);
+            dec.revChunkFrames.clear();
+            dec.revChunkStartSec = chunkStart;
+            dec.revChunkStepSec = frameStepSec;
+
+            char cmd[2048];
+            snprintf(cmd, sizeof(cmd),
+                "ffmpeg -v error -ss %.4f -i \"%s\" -frames:v %d %s -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -an -",
+                chunkStart, dec.path.c_str(), chunkFrames, vfOpt);
+            HANDLE hTmp = NULL;
+            FILE* tmpPipe = OpenHiddenPipe(cmd, "rb", &hTmp);
+            if (tmpPipe) {
+                dec.revChunkFrames.reserve((size_t)chunkFrames);
+                for (int fi = 0; fi < chunkFrames; ++fi) {
+                    std::vector<uint8_t> fb(fBytes);
+                    size_t got = fread(fb.data(), 1, fBytes, tmpPipe);
+                    if (got == fBytes) dec.revChunkFrames.push_back(std::move(fb));
+                    else break;
+                }
+                if (hTmp) { TerminateProcess(hTmp, 0); CloseHandle(hTmp); }
+                fclose(tmpPipe);
+            }
+        }
+        if (!dec.revChunkFrames.empty()) {
+            int idx = (int)std::llround((targetSec - dec.revChunkStartSec) / std::max(1e-4, dec.revChunkStepSec));
+            idx = std::clamp(idx, 0, (int)dec.revChunkFrames.size() - 1);
+            std::memcpy(outRgb.data(), dec.revChunkFrames[idx].data(), fBytes);
+            return true;
+        }
+        return false;
+    }
+
+    if (!dec.revChunkFrames.empty()) {
+        dec.revChunkFrames.clear();
+        dec.revChunkStartSec = -1.0;
+    }
+
+    auto openAndReadFirst = [&](double seekSec) -> bool {
+        dec.ClosePipe();
+        char cmd[2048];
+        snprintf(cmd, sizeof(cmd),
+            "ffmpeg -v error -ss %.4f -i \"%s\" %s -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -an -",
+            std::max(0.0, seekSec), dec.path.c_str(), vfOpt);
+        dec.pipe = OpenHiddenPipe(cmd, "rb", &dec.hProc);
+        if (!dec.pipe) return false;
+        size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
+        if (got == fBytes) {
+            dec.pipeCurrentSec = seekSec;
+            std::memcpy(outRgb.data(), dec.frameBuf.data(), fBytes);
+            return true;
+        }
+        dec.ClosePipe();
+        return false;
+    };
+
+    double maxForwardJump = isOfflineExport ? 0.35 : 0.75;
+    bool needSeek = (!dec.pipe) || (dec.pipeCurrentSec < -0.5)
+        || (targetSec < dec.pipeCurrentSec - frameStepSec * 1.25)
+        || (targetSec > dec.pipeCurrentSec + maxForwardJump);
+
+    if (needSeek) {
+        return openAndReadFirst(targetSec);
+    }
+
+    if (targetSec >= dec.pipeCurrentSec + frameStepSec * 0.55) {
+        int maxReads = isOfflineExport ? 24 : 10;
+        int reads = 0;
+        bool gotNew = false;
+        while (reads < maxReads && dec.pipe && dec.pipeCurrentSec + frameStepSec * 0.55 <= targetSec) {
+            size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
+            if (got == fBytes) {
+                dec.pipeCurrentSec += frameStepSec;
+                gotNew = true;
+                ++reads;
+            }
+            else {
+                dec.ClosePipe();
+                if (loopMode) {
+                    return openAndReadFirst(targetSec);
+                }
+                break;
+            }
+        }
+        if (gotNew) {
+            std::memcpy(outRgb.data(), dec.frameBuf.data(), fBytes);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void EnsureAsyncVideoWorkerRunning(VideoStreamDecoderState& dec) {
+    if (dec.workerRunning && dec.workerThread.joinable()) return;
+    dec.workerStop = false;
+    dec.workerRunning = true;
+    dec.workerThread = std::thread([&dec]() {
+        std::vector<uint8_t> workBuf;
+        double lastDecodedSec = -999.0;
+        bool lastDecodedRev = false;
+        while (true) {
+            double reqSec = 0.0;
+            bool reqRev = false;
+            bool reqLoop = true;
+            {
+                std::unique_lock<std::mutex> lk(dec.workerMutex);
+                dec.workerCv.wait(lk, [&]() {
+                    return dec.workerStop || dec.workerReqValid;
+                });
+                if (dec.workerStop) break;
+                reqSec = dec.workerReqTargetSec;
+                reqRev = dec.workerReqReverse;
+                reqLoop = dec.workerReqLoop;
+                dec.workerReqValid = false;
+            }
+            double stepSec = 1.0 / std::clamp(dec.fps, 1.0, 120.0);
+            if (lastDecodedSec >= -0.5 && reqRev == lastDecodedRev && std::abs(reqSec - lastDecodedSec) < stepSec * 0.25) {
+                continue;
+            }
+            if (DecodeVideoFrameToBuffer(dec, reqSec, reqRev, reqLoop, false, workBuf)) {
+                lastDecodedSec = reqSec;
+                lastDecodedRev = reqRev;
+                std::lock_guard<std::mutex> lk(dec.workerMutex);
+                dec.asyncReadyBuf.swap(workBuf);
+                dec.asyncReadySec = reqSec;
+                dec.asyncFrameReady.store(true, std::memory_order_release);
+            }
+        }
+        dec.ClosePipe();
+    });
+}
+
+inline void PumpAsyncOrSyncVideoTexture(VideoStreamDecoderState& dec, double targetSec, bool reverseMode, bool loopMode, bool isOfflineExport) {
+    size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
+    if (fBytes == 0) return;
+    double frameStepSec = 1.0 / std::clamp(dec.fps, 1.0, 120.0);
+
+    if (isOfflineExport) {
+        // 오프라인 Export: 워커 정지 후 100% 프레임 정확 동기 디코딩
+        if (dec.workerRunning) dec.StopWorker();
+        if (!dec.hasUploadedFrame || std::abs(targetSec - dec.lastTargetSec) > frameStepSec * 0.20) {
+            static std::vector<uint8_t> s_SyncBuf;
+            if (DecodeVideoFrameToBuffer(dec, targetSec, reverseMode, loopMode, true, s_SyncBuf) && s_SyncBuf.size() == fBytes) {
+                glBindTexture(GL_TEXTURE_2D, dec.tex);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, s_SyncBuf.data());
+                dec.hasUploadedFrame = true;
+            }
+        }
+        dec.lastTargetSec = targetSec;
+        return;
+    }
+
+    // 실시간 프리뷰: 백그라운드 워커에 요청만 전달하고, 준비된 최신 프레임만 Non-blocking 업로드 (0.2초 멈춤 제로!)
+    EnsureAsyncVideoWorkerRunning(dec);
+    if (dec.asyncFrameReady.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lk(dec.workerMutex, std::try_to_lock);
+        if (lk.owns_lock() && dec.asyncFrameReady.exchange(false, std::memory_order_acq_rel)) {
+            if (dec.asyncReadyBuf.size() == fBytes) {
+                glBindTexture(GL_TEXTURE_2D, dec.tex);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.asyncReadyBuf.data());
+                dec.hasUploadedFrame = true;
+            }
+        }
+    }
+
+    bool shouldNotify = (!dec.hasUploadedFrame) || (std::abs(targetSec - dec.lastTargetSec) >= frameStepSec * 0.25);
+    if (shouldNotify) {
+        std::unique_lock<std::mutex> lk(dec.workerMutex, std::try_to_lock);
+        if (lk.owns_lock()) {
+            dec.workerReqTargetSec = targetSec;
+            dec.workerReqReverse = reverseMode;
+            dec.workerReqLoop = loopMode;
+            dec.workerReqValid = true;
+            dec.lastTargetSec = targetSec;
+            lk.unlock();
+            dec.workerCv.notify_one();
+        }
+    }
+}
+
 inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaTimeSec, bool isOfflineExport, int& outW, int& outH) {
     outW = 0; outH = 0;
     if (layer.mediaPath.empty()) return 0;
@@ -2376,6 +2725,8 @@ inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaT
     if (dec.path != layer.mediaPath || dec.width <= 0 || dec.height <= 0 || dec.tex == 0) {
         dec.DestroyAll();
         dec.path = layer.mediaPath;
+        dec.workerFlipV = true;
+        dec.workerScaleToDim = false;
         VideoMetaInfo meta;
         if (!ProbeVideoFileMetadata(layer.mediaPath, meta)) return 0;
         dec.width = meta.width;
@@ -2408,120 +2759,11 @@ inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaT
         }
     }
 
-    size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
-    if (layer.mediaReverse) {
-        // 역재생 전용 바운디드 GOP 청크 캐시 (실시간 60fps & 오프라인 Export 모두 부드럽고 프레임 정확)
-        dec.ClosePipe();
-        double chunkEnd = dec.revChunkStartSec + (double)(dec.revChunkFrames.empty() ? 0 : (dec.revChunkFrames.size() - 1)) * std::max(1e-4, dec.revChunkStepSec);
-        bool inChunk = (!dec.revChunkFrames.empty() && targetSec >= dec.revChunkStartSec - frameStepSec * 0.55 && targetSec <= chunkEnd + frameStepSec * 0.55);
-        if (!inChunk) {
-            size_t memCapFrames = std::max<size_t>(4, (size_t)(64 * 1024 * 1024) / std::max<size_t>(1, fBytes));
-            int chunkFrames = (int)std::min<size_t>(36, memCapFrames);
-            double chunkStart = std::max(0.0, targetSec - (double)(chunkFrames - 1) * frameStepSec);
-            dec.revChunkFrames.clear();
-            dec.revChunkStartSec = chunkStart;
-            dec.revChunkStepSec = frameStepSec;
-
-            char cmd[2048];
-            snprintf(cmd, sizeof(cmd),
-                "ffmpeg -v error -ss %.4f -i \"%s\" -frames:v %d -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -vf vflip -an -",
-                chunkStart, dec.path.c_str(), chunkFrames);
-            HANDLE hTmp = NULL;
-            FILE* tmpPipe = OpenHiddenPipe(cmd, "rb", &hTmp);
-            if (tmpPipe) {
-                dec.revChunkFrames.reserve((size_t)chunkFrames);
-                for (int fi = 0; fi < chunkFrames; ++fi) {
-                    std::vector<uint8_t> fb(fBytes);
-                    size_t got = fread(fb.data(), 1, fBytes, tmpPipe);
-                    if (got == fBytes) dec.revChunkFrames.push_back(std::move(fb));
-                    else break;
-                }
-                if (hTmp) { TerminateProcess(hTmp, 0); CloseHandle(hTmp); }
-                fclose(tmpPipe);
-            }
-        }
-        if (!dec.revChunkFrames.empty()) {
-            int idx = (int)std::llround((targetSec - dec.revChunkStartSec) / std::max(1e-4, dec.revChunkStepSec));
-            idx = std::clamp(idx, 0, (int)dec.revChunkFrames.size() - 1);
-            if (!dec.hasUploadedFrame || std::abs(targetSec - dec.lastTargetSec) > frameStepSec * 0.25) {
-                glBindTexture(GL_TEXTURE_2D, dec.tex);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.revChunkFrames[idx].data());
-                dec.hasUploadedFrame = true;
-            }
-        }
-        dec.lastTargetSec = targetSec;
-        return dec.tex;
-    }
-    if (!dec.revChunkFrames.empty()) {
-        dec.revChunkFrames.clear();
-        dec.revChunkStartSec = -1.0;
-    }
-
-    auto openAndReadFirstFrame = [&](double seekSec) -> bool {
-        dec.ClosePipe();
-        char cmd[2048];
-        snprintf(cmd, sizeof(cmd),
-            "ffmpeg -v error -ss %.4f -i \"%s\" -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -vf vflip -an -",
-            std::max(0.0, seekSec), dec.path.c_str());
-        dec.pipe = OpenHiddenPipe(cmd, "rb", &dec.hProc);
-        if (!dec.pipe) return false;
-        size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
-        if (got == fBytes) {
-            dec.pipeCurrentSec = seekSec;
-            dec.hasUploadedFrame = true;
-            glBindTexture(GL_TEXTURE_2D, dec.tex);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
-            return true;
-        }
-        dec.ClosePipe();
-        return false;
-    };
-
-    double maxForwardJump = isOfflineExport ? 0.35 : 0.65;
-    bool needSeek = (!dec.pipe) || (!dec.hasUploadedFrame)
-        || (targetSec < dec.pipeCurrentSec - frameStepSec * 1.25)
-        || (targetSec > dec.pipeCurrentSec + maxForwardJump);
-
-    if (needSeek) {
-        openAndReadFirstFrame(targetSec);
-        dec.lastTargetSec = targetSec;
-        return dec.tex;
-    }
-
-    if (targetSec >= dec.pipeCurrentSec + frameStepSec * 0.55) {
-        int maxReads = isOfflineExport ? 24 : 8;
-        int reads = 0;
-        bool gotNew = false;
-        while (reads < maxReads && dec.pipe && dec.pipeCurrentSec + frameStepSec * 0.55 <= targetSec) {
-            size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
-            if (got == fBytes) {
-                dec.pipeCurrentSec += frameStepSec;
-                gotNew = true;
-                ++reads;
-            }
-            else {
-                dec.ClosePipe();
-                if (layer.mediaLoop) {
-                    openAndReadFirstFrame(targetSec);
-                    gotNew = false;
-                }
-                break;
-            }
-        }
-        if (gotNew) {
-            dec.hasUploadedFrame = true;
-            glBindTexture(GL_TEXTURE_2D, dec.tex);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
-        }
-    }
-    dec.lastTargetSec = targetSec;
+    PumpAsyncOrSyncVideoTexture(dec, targetSec, layer.mediaReverse, layer.mediaLoop, isOfflineExport);
     return dec.tex;
 }
 
-// 3단계-B1: Animated Video Sprite 전용 레이어별 독립 비디오 텍스처 업데이터 (정방향 Top-Down UV)
+// 3단계-B1: Animated Video Sprite 전용 레이어별 독립 비동기 비디오 텍스처 업데이터 (정방향 Top-Down UV)
 inline GLuint UpdateAndGetSpriteVideoTexture(const FormLayer& layer, float timeSec, bool isOfflineExport, int& outW, int& outH) {
     outW = 0; outH = 0;
     if (!layer.spriteIsVideo || layer.spriteFilePath.empty()) return 0;
@@ -2534,9 +2776,10 @@ inline GLuint UpdateAndGetSpriteVideoTexture(const FormLayer& layer, float timeS
     if (dec.path != layer.spriteFilePath || dec.width <= 0 || dec.height <= 0 || dec.tex == 0) {
         dec.DestroyAll();
         dec.path = layer.spriteFilePath;
+        dec.workerFlipV = false;
+        dec.workerScaleToDim = true;
         VideoMetaInfo meta;
         if (!ProbeVideoFileMetadata(layer.spriteFilePath, meta)) return 0;
-        // 스프라이트용이므로 초고해상도 영상은 최대 512px로 안전 리스케일해 실시간 성능 보호
         int tw = meta.width, th = meta.height;
         if (tw > 512 || th > 512) {
             double sc = 512.0 / (double)std::max(tw, th);
@@ -2560,61 +2803,13 @@ inline GLuint UpdateAndGetSpriteVideoTexture(const FormLayer& layer, float timeS
     }
 
     outW = dec.width; outH = dec.height;
-    double frameStepSec = 1.0 / std::clamp(dec.fps, 1.0, 120.0);
     double targetSec = std::max(0.0, (double)timeSec);
     if (dec.durationSec > 0.05) {
         targetSec = std::fmod(targetSec, dec.durationSec);
         if (targetSec < 0.0) targetSec += dec.durationSec;
     }
 
-    size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
-    auto openSpritePipe = [&](double seekSec) -> bool {
-        dec.ClosePipe();
-        char cmd[2048];
-        snprintf(cmd, sizeof(cmd),
-            "ffmpeg -v error -ss %.4f -i \"%s\" -vf \"scale=%d:%d\" -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -an -",
-            std::max(0.0, seekSec), dec.path.c_str(), dec.width, dec.height);
-        dec.pipe = OpenHiddenPipe(cmd, "rb", &dec.hProc);
-        if (!dec.pipe) return false;
-        size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
-        if (got == fBytes) {
-            dec.pipeCurrentSec = seekSec;
-            dec.hasUploadedFrame = true;
-            glBindTexture(GL_TEXTURE_2D, dec.tex);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
-            return true;
-        }
-        dec.ClosePipe();
-        return false;
-    };
-
-    double maxJump = isOfflineExport ? 0.35 : 0.65;
-    bool needSeek = (!dec.pipe) || (!dec.hasUploadedFrame)
-        || (targetSec < dec.pipeCurrentSec - frameStepSec * 1.25)
-        || (targetSec > dec.pipeCurrentSec + maxJump);
-    if (needSeek) {
-        openSpritePipe(targetSec);
-        dec.lastTargetSec = targetSec;
-        return dec.tex;
-    }
-    if (targetSec >= dec.pipeCurrentSec + frameStepSec * 0.55) {
-        int maxReads = isOfflineExport ? 24 : 8;
-        int reads = 0;
-        bool gotNew = false;
-        while (reads < maxReads && dec.pipe && dec.pipeCurrentSec + frameStepSec * 0.55 <= targetSec) {
-            size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
-            if (got == fBytes) { dec.pipeCurrentSec += frameStepSec; gotNew = true; ++reads; }
-            else { dec.ClosePipe(); openSpritePipe(targetSec); gotNew = false; break; }
-        }
-        if (gotNew) {
-            dec.hasUploadedFrame = true;
-            glBindTexture(GL_TEXTURE_2D, dec.tex);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
-        }
-    }
-    dec.lastTargetSec = targetSec;
+    PumpAsyncOrSyncVideoTexture(dec, targetSec, false, true, isOfflineExport);
     return dec.tex;
 }
 
@@ -3271,7 +3466,10 @@ inline void SyncActiveEffectMirrorsFromLayer(const FormLayer& L) {
     }
     else if (fx.type == FX_GAUSSIAN_BLUR) { u_fx_blur_radius = fx.blurRadius; }
     else if (fx.type == FX_DIR_RADIAL_BLUR) { u_fx_dirblur_amount = fx.dirBlurAmount; u_fx_dirblur_angle = fx.dirBlurAngle; }
-    else if (fx.type == FX_GLOW) { u_fx_glow_threshold = fx.glowThreshold; u_fx_glow_radius = fx.glowRadius; u_fx_glow_intensity = fx.glowIntensity; }
+    else if (fx.type == FX_GLOW) {
+        u_fx_glow_threshold = fx.glowThreshold; u_fx_glow_radius = fx.glowRadius; u_fx_glow_intensity = fx.glowIntensity;
+        u_fx_glow_shadow_op = fx.glowShadowOpacity; u_fx_glow_white_hot = fx.glowWhiteHotMix; u_fx_glow_chroma = fx.glowChromaShift;
+    }
     else if (fx.type == FX_CHROMATIC_ABERRATION) { u_fx_chroma_amount = fx.chromaAmount; }
     else if (fx.type == FX_TURBULENT_DISPLACE) { u_fx_turb_amount = fx.turbAmount; u_fx_turb_evolution = fx.turbEvolution; u_fx_glitch_amount = fx.glitchAmount; }
     else if (fx.type == FX_DISPLACEMENT_MAP) { u_fx_dmap_h = fx.dmapMaxH; u_fx_dmap_v = fx.dmapMaxV; }
@@ -3287,7 +3485,10 @@ inline void SyncActiveEffectMirrorsToLayer(FormLayer& L) {
     }
     else if (fx.type == FX_GAUSSIAN_BLUR) { fx.blurRadius = u_fx_blur_radius; }
     else if (fx.type == FX_DIR_RADIAL_BLUR) { fx.dirBlurAmount = u_fx_dirblur_amount; fx.dirBlurAngle = u_fx_dirblur_angle; }
-    else if (fx.type == FX_GLOW) { fx.glowThreshold = u_fx_glow_threshold; fx.glowRadius = u_fx_glow_radius; fx.glowIntensity = u_fx_glow_intensity; }
+    else if (fx.type == FX_GLOW) {
+        fx.glowThreshold = u_fx_glow_threshold; fx.glowRadius = u_fx_glow_radius; fx.glowIntensity = u_fx_glow_intensity;
+        fx.glowShadowOpacity = u_fx_glow_shadow_op; fx.glowWhiteHotMix = u_fx_glow_white_hot; fx.glowChromaShift = u_fx_glow_chroma;
+    }
     else if (fx.type == FX_CHROMATIC_ABERRATION) { fx.chromaAmount = u_fx_chroma_amount; }
     else if (fx.type == FX_TURBULENT_DISPLACE) { fx.turbAmount = u_fx_turb_amount; fx.turbEvolution = u_fx_turb_evolution; fx.glitchAmount = u_fx_glitch_amount; }
     else if (fx.type == FX_DISPLACEMENT_MAP) { fx.dmapMaxH = u_fx_dmap_h; fx.dmapMaxV = u_fx_dmap_v; }
@@ -3363,6 +3564,8 @@ inline void SyncGlobalsToFormLayer(FormLayer& L) {
     L.objSequenceEnabled = u_obj_sequence_enabled;
     L.objSequenceFps = u_obj_sequence_fps;
     L.objSequenceLoop = u_obj_sequence_loop;
+    L.objSolidBaseEnabled = u_obj_solid_base_enabled;
+    L.objSolidDissolveThresh = u_obj_solid_dissolve_thresh;
 
     L.ptSize = u_pt_size;
     L.coreRatio = u_core_ratio;
@@ -3565,6 +3768,8 @@ inline void SyncFormLayerToGlobals(const FormLayer& L) {
     u_obj_sequence_enabled = L.objSequenceEnabled;
     u_obj_sequence_fps = L.objSequenceFps;
     u_obj_sequence_loop = L.objSequenceLoop;
+    u_obj_solid_base_enabled = L.objSolidBaseEnabled;
+    u_obj_solid_dissolve_thresh = L.objSolidDissolveThresh;
 
     u_pt_size = L.ptSize;
     u_core_ratio = L.coreRatio;
@@ -3804,8 +4009,12 @@ inline void ComputeEffectiveCameraVectors(Vec3f& outEye, Vec3f& outTgt, Vec3f& o
 inline void CleanupSingleFormLayerGpuCache(FormLayerGpuCache& c) {
     if (c.particleSSBO != 0) { glDeleteBuffers(1, &c.particleSSBO); c.particleSSBO = 0; }
     if (c.objVertexSSBO != 0) { glDeleteBuffers(1, &c.objVertexSSBO); c.objVertexSSBO = 0; }
+    if (c.objSolidVAO != 0) { glDeleteVertexArrays(1, &c.objSolidVAO); c.objSolidVAO = 0; }
+    if (c.objSolidVBO != 0) { glDeleteBuffers(1, &c.objSolidVBO); c.objSolidVBO = 0; }
+    c.objSolidVertCount = 0;
     c.objSeqPaths.clear();
     c.objSeqFrameCache.clear();
+    c.objSeqSolidCache.clear();
     c.objSeqCacheOrder.clear();
     c.objSeqCurFrame = -1;
     c.objSeqHasNormBounds = false;
@@ -4597,10 +4806,12 @@ inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormL
             cache.loadedObjSurfaceCount = reqCount;
             cache.loadedObjSeqEnabled = L.objSequenceEnabled;
             cache.objSeqFrameCache.clear();
+            cache.objSeqSolidCache.clear();
             cache.objSeqCacheOrder.clear();
             cache.objSeqCurFrame = -1;
             cache.objSeqHasNormBounds = false;
             cache.objVertexCount = 0;
+            cache.objSolidVertCount = 0;
             cache.objSeqPaths = L.objSequenceEnabled ? DiscoverObjSequencePaths(L.objFilePath) : std::vector<std::string>{ L.objFilePath };
             if (cache.objSeqPaths.empty()) cache.objSeqPaths.push_back(L.objFilePath);
         }
@@ -4624,28 +4835,32 @@ inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormL
             if (itF == cache.objSeqFrameCache.end()) {
                 // 첫 프레임 정규화 경계를 캐시해 시퀀스 프레임 간 스케일/중심 흔들림 방지
                 if (!cache.objSeqHasNormBounds && targetFrameIdx != 0 && !cache.objSeqPaths.empty()) {
-                    std::vector<float> f0Verts;
+                    std::vector<float> f0Verts, f0Solid;
                     if (ParseAndSampleObjMesh(cache.objSeqPaths[0], reqMode, reqCount, false,
-                        cache.objSeqNormCx, cache.objSeqNormCy, cache.objSeqNormCz, cache.objSeqNormInvE, f0Verts)) {
+                        cache.objSeqNormCx, cache.objSeqNormCy, cache.objSeqNormCz, cache.objSeqNormInvE, f0Verts, nullptr, nullptr, &f0Solid)) {
                         cache.objSeqHasNormBounds = true;
                         cache.objSeqFrameCache[0] = std::move(f0Verts);
+                        cache.objSeqSolidCache[0] = std::move(f0Solid);
                         cache.objSeqCacheOrder.push_back(0);
                     }
                 }
-                std::vector<float> sampled;
+                std::vector<float> sampled, solidMesh;
                 bool ok = ParseAndSampleObjMesh(cache.objSeqPaths[targetFrameIdx], reqMode, reqCount,
                     cache.objSeqHasNormBounds,
-                    cache.objSeqNormCx, cache.objSeqNormCy, cache.objSeqNormCz, cache.objSeqNormInvE, sampled);
+                    cache.objSeqNormCx, cache.objSeqNormCy, cache.objSeqNormCz, cache.objSeqNormInvE, sampled, nullptr, nullptr, &solidMesh);
                 if (ok && !sampled.empty()) {
                     cache.objSeqHasNormBounds = true;
-                    // 메모리 안전 상한: 최대 64프레임 캐싱 (초과 시 가장 오래된 프레임 축출)
                     constexpr size_t MAX_OBJ_SEQ_CACHE_FRAMES = 64;
                     while (cache.objSeqCacheOrder.size() >= MAX_OBJ_SEQ_CACHE_FRAMES) {
                         int evictIdx = cache.objSeqCacheOrder.front();
                         cache.objSeqCacheOrder.erase(cache.objSeqCacheOrder.begin());
-                        if (evictIdx != targetFrameIdx) cache.objSeqFrameCache.erase(evictIdx);
+                        if (evictIdx != targetFrameIdx) {
+                            cache.objSeqFrameCache.erase(evictIdx);
+                            cache.objSeqSolidCache.erase(evictIdx);
+                        }
                     }
                     cache.objSeqFrameCache[targetFrameIdx] = std::move(sampled);
+                    cache.objSeqSolidCache[targetFrameIdx] = std::move(solidMesh);
                     cache.objSeqCacheOrder.push_back(targetFrameIdx);
                     itF = cache.objSeqFrameCache.find(targetFrameIdx);
                 }
@@ -4656,6 +4871,25 @@ inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormL
                 glBufferData(GL_SHADER_STORAGE_BUFFER, itF->second.size() * sizeof(float), itF->second.data(), GL_DYNAMIC_DRAW);
                 cache.objVertexCount = (int)(itF->second.size() / 4);
                 cache.objSeqCurFrame = targetFrameIdx;
+
+                // Part B-2: .OBJ Solid Triangle Mesh VAO/VBO 갱신 (pos.xyz, norm.xyz = 6 floats/vert)
+                auto itS = cache.objSeqSolidCache.find(targetFrameIdx);
+                if (itS != cache.objSeqSolidCache.end() && !itS->second.empty()) {
+                    if (cache.objSolidVAO == 0) glGenVertexArrays(1, &cache.objSolidVAO);
+                    if (cache.objSolidVBO == 0) glGenBuffers(1, &cache.objSolidVBO);
+                    glBindVertexArray(cache.objSolidVAO);
+                    glBindBuffer(GL_ARRAY_BUFFER, cache.objSolidVBO);
+                    glBufferData(GL_ARRAY_BUFFER, itS->second.size() * sizeof(float), itS->second.data(), GL_DYNAMIC_DRAW);
+                    glEnableVertexAttribArray(0);
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+                    glEnableVertexAttribArray(1);
+                    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
+                    glBindVertexArray(0);
+                    cache.objSolidVertCount = (int)(itS->second.size() / 6);
+                }
+                else {
+                    cache.objSolidVertCount = 0;
+                }
             }
         }
         if (compIdx == g_ActiveCompIdx && slotIdx == active_form_layer_idx) {
@@ -7860,6 +8094,11 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
           << fx.glitchAmount << " " << fx.glitchScanlines << " "
           << fx.dmapSourceMode << " " << fx.dmapPrecompId << " " << fx.dmapChannelMode << " "
           << fx.dmapMaxH << " " << fx.dmapMaxV << "\n";
+        if (fx.type == FX_GLOW) {
+            f << p << "FXOG_" << fi << " = "
+              << fx.glowOpticalMode << " " << fx.glowShadowOpacity << " "
+              << fx.glowWhiteHotMix << " " << fx.glowChromaShift << "\n";
+        }
     }
 
     f << p << "FormType = " << L.baseFormType << "\n";
@@ -7883,6 +8122,8 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "ObjSeqEn = " << (L.objSequenceEnabled ? 1 : 0) << "\n";
     f << p << "ObjSeqFps = " << L.objSequenceFps << "\n";
     f << p << "ObjSeqLoop = " << (L.objSequenceLoop ? 1 : 0) << "\n";
+    f << p << "ObjSolidEn = " << (L.objSolidBaseEnabled ? 1 : 0) << "\n";
+    f << p << "ObjSolidThr = " << L.objSolidDissolveThresh << "\n";
 
     f << p << "PtSize = " << L.ptSize << "\n";
     f << p << "CoreR = " << L.coreRatio << "\n";
@@ -8122,7 +8363,28 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
                 fx.enabled = (enInt != 0);
                 fx.type = std::clamp(fx.type, 0, (int)FX_TYPE_COUNT - 1);
                 fx.expanded = false;
+                // 레거시 FX_GLOW 하위 호환 기본 매핑 (FXOG_ 라인이 뒤이어 나오면 덮어씀)
+                if (fx.type == FX_GLOW) {
+                    fx.glowOpticalMode = (fx.glowBlendMode == 1) ? 2 : 1;
+                }
                 g_NextEffectId = std::max(g_NextEffectId, fx.effectId + 1);
+            }
+        }
+        return;
+    }
+    else if (field.rfind("FXOG_", 0) == 0 && field.size() >= 6) {
+        int fi = std::atoi(field.substr(5).c_str());
+        if (fi >= 0 && fi < MAX_LAYER_EFFECTS) {
+            if (fi >= (int)L.effects.size()) L.effects.resize(fi + 1);
+            LayerEffect& fx = L.effects[fi];
+            std::istringstream iss(valStr);
+            int om = 5;
+            float sh = 0.0f, wh = 1.0f, ch = 5.5f;
+            if (iss >> om >> sh >> wh >> ch) {
+                fx.glowOpticalMode = std::clamp(om, 1, 5);
+                fx.glowShadowOpacity = std::clamp(sh, 0.0f, 2.0f);
+                fx.glowWhiteHotMix = std::clamp(wh, 0.1f, 2.5f);
+                fx.glowChromaShift = std::clamp(ch, 1.0f, 20.0f);
             }
         }
         return;
@@ -8183,6 +8445,8 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "ObjSeqEn") { L.objSequenceEnabled = ((int)value != 0); return; }
     else if (field == "ObjSeqFps") { L.objSequenceFps = std::clamp(value, 1.0f, 120.0f); return; }
     else if (field == "ObjSeqLoop") { L.objSequenceLoop = ((int)value != 0); return; }
+    else if (field == "ObjSolidEn") { L.objSolidBaseEnabled = ((int)value != 0); return; }
+    else if (field == "ObjSolidThr") { L.objSolidDissolveThresh = std::clamp(value, 0.01f, 1.0f); return; }
 
     // Group 2: Particle & 3D Polygon & Quick Maps
     if (field == "PtSize") { L.ptSize = value; return; }
@@ -8423,9 +8687,12 @@ inline void RegisterAllCoreAutomatableParams() {
     R("FX Blur Radius", &u_fx_blur_radius, 0.0f, 100.0f, 12.0f, "%.1f px");
     R("FX Motion/Zoom Blur", &u_fx_dirblur_amount, 0.0f, 120.0f, 18.0f, "%.1f");
     R("FX Blur Angle", &u_fx_dirblur_angle, -180.0f, 180.0f, 0.0f, "%.1f deg");
-    R("FX Glow Threshold", &u_fx_glow_threshold, 0.0f, 2.0f, 0.35f, "%.2f");
-    R("FX Glow Radius", &u_fx_glow_radius, 1.0f, 80.0f, 20.0f, "%.1f px");
-    R("FX Glow Intensity", &u_fx_glow_intensity, 0.0f, 4.0f, 1.2f, "%.2f");
+    R("FX Glow Threshold", &u_fx_glow_threshold, 0.0f, 2.0f, 0.0f, "%.2f");
+    R("FX Glow Radius", &u_fx_glow_radius, 0.0f, 120.0f, 40.0f, "%.1f px");
+    R("FX Glow Intensity", &u_fx_glow_intensity, 0.0f, 10.0f, 1.5f, "%.2f");
+    R("FX Glow Shadow Opacity", &u_fx_glow_shadow_op, 0.0f, 2.0f, 0.0f, "%.2f");
+    R("FX Glow White-Hot", &u_fx_glow_white_hot, 0.1f, 2.5f, 1.0f, "%.2f");
+    R("FX Glow Chromatic Shift", &u_fx_glow_chroma, 1.0f, 20.0f, 5.5f, "%.2f");
     R("FX Chromatic Aberration", &u_fx_chroma_amount, 0.0f, 50.0f, 8.0f, "%.1f px");
     R("FX Turbulent Amount", &u_fx_turb_amount, 0.0f, 150.0f, 24.0f, "%.1f px");
     R("FX Turbulent Evolution", &u_fx_turb_evolution, 0.0f, 3600.0f, 0.0f, "%.1f deg");
@@ -8443,6 +8710,7 @@ inline void RegisterAllCoreAutomatableParams() {
     R("String Taper Curve", &u_string_taper_curve, 0.5f, 4.0f, 1.5f, "%.2f");
     R("OBJ Model Scale", &u_obj_scale, 20.0f, 1500.0f, 260.0f, "%.1f");
     R("OBJ Sequence FPS", &u_obj_sequence_fps, 1.0f, 60.0f, 24.0f, "%.1f fps");
+    R("OBJ Solid Dissolve Threshold", &u_obj_solid_dissolve_thresh, 0.01f, 1.0f, 0.12f, "%.2f");
     R("Sprite Anim FPS", &u_sprite_anim_fps, 1.0f, 60.0f, 24.0f, "%.1f fps");
     R("Particle Size", &u_pt_size, 0.5f, 40.0f, 2.0f, "%.2f px");
     R("Core Sharpness", &u_core_ratio, 0.01f, 1.0f, 0.5f, "%.2f");
@@ -9466,6 +9734,42 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
         u_rot_x = u_rot_y = u_rot_z = 0.0f;
         u_zoom = 1.0f;
         SyncFormLayerToGlobals(g_FormLayers[active_form_layer_idx]);
+    }
+
+    // Part B-1: 구형 .avproj의 전역 Optical Glow 값이 활성화되어 있고 레이어에 FX_GLOW가 없으면 1번 Form 레이어로 자동 마이그레이션
+    if (u_glow_int > 0.001f || u_shadow_opacity > 0.001f) {
+        bool anyLayerHasGlow = false;
+        for (const auto& L : g_FormLayers) {
+            for (const auto& fx : L.effects) {
+                if (fx.type == FX_GLOW) { anyLayerHasGlow = true; break; }
+            }
+            if (anyLayerHasGlow) break;
+        }
+        if (!anyLayerHasGlow && !g_FormLayers.empty()) {
+            int targetIdx = 0;
+            for (int i = 0; i < (int)g_FormLayers.size(); ++i) {
+                if (g_FormLayers[i].layerType == LAYER_FORM) { targetIdx = i; break; }
+            }
+            if ((int)g_FormLayers[targetIdx].effects.size() < MAX_LAYER_EFFECTS) {
+                LayerEffect og;
+                og.effectId = g_NextEffectId++;
+                og.type = FX_GLOW;
+                og.enabled = true;
+                og.expanded = false;
+                og.glowOpticalMode = std::clamp(u_glow_mode, 1, 5);
+                og.glowThreshold = 0.0f;
+                og.glowRadius = (float)std::clamp(u_glow_rad, 0, 120);
+                og.glowIntensity = std::clamp(u_glow_int, 0.0f, 10.0f);
+                og.glowShadowOpacity = std::clamp(u_shadow_opacity, 0.0f, 2.0f);
+                og.glowWhiteHotMix = std::clamp(u_white_hot_mix, 0.1f, 2.5f);
+                og.glowChromaShift = std::clamp(u_chroma_shift, 1.0f, 20.0f);
+                g_FormLayers[targetIdx].effects.push_back(og);
+                g_FormLayers[targetIdx].selectedEffectIdx = (int)g_FormLayers[targetIdx].effects.size() - 1;
+            }
+            u_glow_int = 0.0f;
+            u_shadow_opacity = 0.0f;
+            SyncFormLayerToGlobals(g_FormLayers[active_form_layer_idx]);
+        }
     }
 
     // 10단계: Main Comp + Pre-Compositions 복원 (기존 단일 컴프 .avproj 100% 하위 호환)
