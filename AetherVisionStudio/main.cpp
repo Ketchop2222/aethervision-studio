@@ -409,7 +409,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             }
         }
         else if (act == 11) {
-            if (LoadLayerMapImage(path, true)) {
+            if (LoadLayerMapImage(path, true, slotArg)) {
                 RecordUndoHistoryIfChanged();
             }
         }
@@ -421,6 +421,14 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         else if (act == 13) {
             HandleDroppedFilePath(path, g_TargetTrackForNewMedia);
             g_TargetTrackForNewMedia = -1;
+        }
+        else if (act == 14) {
+            bool isVid = IsVideoFileExtension(path);
+            CreateMediaSceneLayerFromPath(path, isVid, g_TargetTrackForNewMedia, false);
+            g_TargetTrackForNewMedia = -1;
+        }
+        else if (act == 15) {
+            ReplaceActiveMediaLayerFile(path);
         }
     }
 
@@ -1238,31 +1246,100 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::EndPopup();
         }
 
-        // Crop Media 창
-        if (show_crop_window && useBgImage) {
+        // Crop Media 창 (선택된 LAYER_MEDIA의 개별 mediaUvMin/Max 및 Fit Mode 편집; 레거시 bgTexture 폴백 지원)
+        if (show_crop_window) {
+            EnsureActiveFormLayerValid();
+            FormLayer* cropMediaLayer = nullptr;
+            if (!g_FormLayers.empty() && g_FormLayers[active_form_layer_idx].layerType == LAYER_MEDIA && !g_FormLayers[active_form_layer_idx].mediaPath.empty()) {
+                cropMediaLayer = &g_FormLayers[active_form_layer_idx];
+            }
+            else {
+                for (auto& ly : g_FormLayers) {
+                    if (ly.layerType == LAYER_MEDIA && !ly.mediaPath.empty()) { cropMediaLayer = &ly; break; }
+                }
+            }
+
+            GLuint cropTex = 0;
+            int cropTexW = 1, cropTexH = 1;
+            float* cropUvMinPtr = u_bg_uv_min;
+            float* cropUvMaxPtr = u_bg_uv_max;
+            int*   cropFitPtr   = &u_bg_fit_mode;
+            std::string cropTargetTitle = "Legacy Media";
+            if (cropMediaLayer) {
+                float curPhSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
+                float mSec = 0.0f;
+                int curCompIdCrop = g_Compositions[g_ActiveCompIdx].compId;
+                ResolveMediaLayerClipTime(curCompIdCrop, *cropMediaLayer, curPhSec, mSec);
+                cropTex = UpdateAndGetMediaLayerTexture(*cropMediaLayer, mSec, false, cropTexW, cropTexH);
+                cropUvMinPtr = cropMediaLayer->mediaUvMin;
+                cropUvMaxPtr = cropMediaLayer->mediaUvMax;
+                cropFitPtr   = &cropMediaLayer->mediaFitMode;
+                cropTargetTitle = cropMediaLayer->name;
+            }
+            else if (useBgImage && bgTexture != 0) {
+                cropTex = bgTexture;
+                cropTexW = std::max(1, loaded_bg_w);
+                cropTexH = std::max(1, loaded_bg_h);
+            }
+
+            if (cropTex == 0) {
+                show_crop_window = false;
+            }
+            else {
             ImGui::SetNextWindowSizeConstraints(ImVec2(620, 560), ImVec2(2000, 2000));
             ImGui::Begin("Crop Media", &show_crop_window, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
             ApplyMagneticSnap(window_width, window_height);
 
             if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) show_crop_window = false;
 
-            ImGui::Text("Drag edges or corners to crop. Drag center to move.");
+            ImGui::TextColored(ColU32ToVec4(T.accent), "%s: %s (%dx%d)", Tr("편집 중인 미디어 레이어", "Editing Media Layer"), cropTargetTitle.c_str(), cropTexW, cropTexH);
             ImGui::SameLine(ImGui::GetWindowWidth() - 145);
             if (DrawStudioButton("Reset Full Image", false, ImVec2(130, 24), BTN_ACTION)) {
                 crop_aspect_idx = 3;
-                u_bg_uv_min[0] = 0.0f; u_bg_uv_min[1] = 0.0f;
-                u_bg_uv_max[0] = 1.0f; u_bg_uv_max[1] = 1.0f;
+                cropUvMinPtr[0] = 0.0f; cropUvMinPtr[1] = 0.0f;
+                cropUvMaxPtr[0] = 1.0f; cropUvMaxPtr[1] = 1.0f;
+                if (cropMediaLayer && cropMediaLayer == &g_FormLayers[active_form_layer_idx]) SyncFormLayerToGlobals(*cropMediaLayer);
+                SyncActiveCompFromGlobals();
+                RecordUndoHistoryIfChanged();
             }
 
             float comp_aspect = std::max(0.1f, comp_target_w / comp_target_h);
             if (ImGui::Combo("Crop Ratio", &crop_aspect_idx, "16:9\0" "4:3\0" "1:1\0" "Free\0" "Match Composition Ratio\0\0")) {
-                ApplyLockedCropRatioImmediate(crop_aspect_idx, comp_aspect);
+                float target_r = 0.0f;
+                if (crop_aspect_idx == 0) target_r = 16.0f / 9.0f;
+                else if (crop_aspect_idx == 1) target_r = 4.0f / 3.0f;
+                else if (crop_aspect_idx == 2) target_r = 1.0f;
+                else if (crop_aspect_idx == 4) target_r = comp_aspect;
+                if (target_r > 0.0f && cropTexW > 0 && cropTexH > 0) {
+                    float img_r = (float)cropTexW / (float)cropTexH;
+                    float cx = (cropUvMinPtr[0] + cropUvMaxPtr[0]) * 0.5f;
+                    float cy = (cropUvMinPtr[1] + cropUvMaxPtr[1]) * 0.5f;
+                    float w = cropUvMaxPtr[0] - cropUvMinPtr[0];
+                    float h = cropUvMaxPtr[1] - cropUvMinPtr[1];
+                    float uv_ratio = target_r / img_r;
+                    if (w / std::max(0.001f, h) > uv_ratio) w = h * uv_ratio;
+                    else h = w / uv_ratio;
+                    if (w > 1.0f) { w = 1.0f; h = w / uv_ratio; }
+                    if (h > 1.0f) { h = 1.0f; w = h * uv_ratio; }
+                    cropUvMinPtr[0] = std::clamp(cx - w * 0.5f, 0.0f, 1.0f - w);
+                    cropUvMaxPtr[0] = cropUvMinPtr[0] + w;
+                    cropUvMinPtr[1] = std::clamp(cy - h * 0.5f, 0.0f, 1.0f - h);
+                    cropUvMaxPtr[1] = cropUvMinPtr[1] + h;
+                }
+                if (cropMediaLayer && cropMediaLayer == &g_FormLayers[active_form_layer_idx]) SyncFormLayerToGlobals(*cropMediaLayer);
+                SyncActiveCompFromGlobals();
+                RecordUndoHistoryIfChanged();
             }
 
-            ImGui::Combo("Media Fit Mode", &u_bg_fit_mode,
-                "Fill / Cover (Crop to fill screen)\0"
-                "Keep Ratio / Contain (Show full cropped image with bars)\0"
-                "Stretch (Distort to fill screen)\0\0");
+            if (ImGui::Combo("Media Fit Mode", cropFitPtr,
+                "Fill / Cover (Crop to fill viewport)\0"
+                "Keep Ratio / Contain (Fit inside viewport)\0"
+                "Stretch (Fill viewport)\0"
+                "Native Size (1:1 Pixel Dimensions)\0\0")) {
+                if (cropMediaLayer && cropMediaLayer == &g_FormLayers[active_form_layer_idx]) SyncFormLayerToGlobals(*cropMediaLayer);
+                SyncActiveCompFromGlobals();
+                RecordUndoHistoryIfChanged();
+            }
 
             float locked_ratio = 0.0f;
             if (crop_aspect_idx == 0) locked_ratio = 16.0f / 9.0f;
@@ -1270,10 +1347,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             else if (crop_aspect_idx == 2) locked_ratio = 1.0f;
             else if (crop_aspect_idx == 4) locked_ratio = comp_aspect;
 
-            int px = (int)(u_bg_uv_min[0] * loaded_bg_w);
-            int py = (int)(u_bg_uv_min[1] * loaded_bg_h);
-            int pw = (int)((u_bg_uv_max[0] - u_bg_uv_min[0]) * loaded_bg_w);
-            int ph = (int)((u_bg_uv_max[1] - u_bg_uv_min[1]) * loaded_bg_h);
+            int px = (int)(cropUvMinPtr[0] * cropTexW);
+            int py = (int)(cropUvMinPtr[1] * cropTexH);
+            int pw = (int)((cropUvMaxPtr[0] - cropUvMinPtr[0]) * cropTexW);
+            int ph = (int)((cropUvMaxPtr[1] - cropUvMinPtr[1]) * cropTexH);
 
             bool manual_edit = false;
             if (crop_aspect_idx == 3) {
@@ -1289,23 +1366,25 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             }
 
             if (manual_edit) {
-                u_bg_uv_min[0] = std::clamp((float)px / loaded_bg_w, 0.0f, 1.0f);
-                u_bg_uv_min[1] = std::clamp((float)py / loaded_bg_h, 0.0f, 1.0f);
-                u_bg_uv_max[0] = std::clamp((float)(px + pw) / loaded_bg_w, 0.0f, 1.0f);
-                u_bg_uv_max[1] = std::clamp((float)(py + ph) / loaded_bg_h, 0.0f, 1.0f);
+                cropUvMinPtr[0] = std::clamp((float)px / cropTexW, 0.0f, 0.98f);
+                cropUvMinPtr[1] = std::clamp((float)py / cropTexH, 0.0f, 0.98f);
+                cropUvMaxPtr[0] = std::clamp((float)(px + pw) / cropTexW, cropUvMinPtr[0] + 0.02f, 1.0f);
+                cropUvMaxPtr[1] = std::clamp((float)(py + ph) / cropTexH, cropUvMinPtr[1] + 0.02f, 1.0f);
+                if (cropMediaLayer && cropMediaLayer == &g_FormLayers[active_form_layer_idx]) SyncFormLayerToGlobals(*cropMediaLayer);
+                SyncActiveCompFromGlobals();
             }
             ImGui::Spacing();
 
-            float img_aspect = (float)loaded_bg_w / std::max(1.0f, (float)loaded_bg_h);
+            float img_aspect = (float)cropTexW / std::max(1.0f, (float)cropTexH);
             float ui_w = 560.0f, ui_h = ui_w / img_aspect;
             if (ui_h > 420.0f) { ui_h = 420.0f; ui_w = ui_h * img_aspect; }
 
             ImVec2 p_min = ImGui::GetCursorScreenPos();
             ImVec2 p_max = ImVec2(p_min.x + ui_w, p_min.y + ui_h);
-            ImGui::Image((void*)(intptr_t)bgTexture, ImVec2(ui_w, ui_h), ImVec2(0, 1), ImVec2(1, 0));
+            ImGui::Image((void*)(intptr_t)cropTex, ImVec2(ui_w, ui_h), ImVec2(0, 1), ImVec2(1, 0));
 
-            ImVec2 rect_min = ImVec2(p_min.x + u_bg_uv_min[0] * ui_w, p_min.y + (1.0f - u_bg_uv_max[1]) * ui_h);
-            ImVec2 rect_max = ImVec2(p_min.x + u_bg_uv_max[0] * ui_w, p_min.y + (1.0f - u_bg_uv_min[1]) * ui_h);
+            ImVec2 rect_min = ImVec2(p_min.x + cropUvMinPtr[0] * ui_w, p_min.y + (1.0f - cropUvMaxPtr[1]) * ui_h);
+            ImVec2 rect_max = ImVec2(p_min.x + cropUvMaxPtr[0] * ui_w, p_min.y + (1.0f - cropUvMinPtr[1]) * ui_h);
 
             ImGui::SetCursorScreenPos(ImVec2(p_min.x - 20.0f, p_min.y - 20.0f));
             ImGui::InvisibleButton("##CropArea", ImVec2(ui_w + 40.0f, ui_h + 40.0f));
@@ -1328,8 +1407,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
             if (ImGui::IsItemClicked(0) && hovered_handle != -1) {
                 dragging_handle = hovered_handle;
-                drag_start_uv_min = ImVec2(u_bg_uv_min[0], u_bg_uv_min[1]);
-                drag_start_uv_max = ImVec2(u_bg_uv_max[0], u_bg_uv_max[1]);
+                drag_start_uv_min = ImVec2(cropUvMinPtr[0], cropUvMinPtr[1]);
+                drag_start_uv_max = ImVec2(cropUvMaxPtr[0], cropUvMaxPtr[1]);
                 click_mpos = mpos;
             }
 
@@ -1347,7 +1426,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     if (n_max_y > 1.0f) { float d = n_max_y - 1.0f; n_min_y -= d; n_max_y -= d; }
                 }
                 else if (locked_ratio > 0.0f) {
-                    float aspect_uv = locked_ratio * ((float)loaded_bg_h / loaded_bg_w);
+                    float aspect_uv = locked_ratio * ((float)cropTexH / std::max(1.0f, (float)cropTexW));
                     if (dragging_handle == 0 || dragging_handle == 3 || dragging_handle == 7) n_min_x += dx_uv;
                     if (dragging_handle == 1 || dragging_handle == 2 || dragging_handle == 5) n_max_x += dx_uv;
                     if (dragging_handle == 0 || dragging_handle == 1 || dragging_handle == 4) n_max_y += dy_uv;
@@ -1357,7 +1436,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     if (dragging_handle == 4 || dragging_handle == 6) req_w = req_h * aspect_uv;
                     else req_h = req_w / aspect_uv;
 
-                    float min_sz = 20.0f / std::max(loaded_bg_w, loaded_bg_h);
+                    float min_sz = 20.0f / std::max(cropTexW, cropTexH);
                     if (req_w < min_sz) { req_w = min_sz; req_h = req_w / aspect_uv; }
                     if (req_h < min_sz) { req_h = min_sz; req_w = req_h * aspect_uv; }
 
@@ -1372,13 +1451,18 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     if (dragging_handle == 0 || dragging_handle == 1 || dragging_handle == 4) n_max_y += dy_uv;
                     if (dragging_handle == 2 || dragging_handle == 3 || dragging_handle == 6) n_min_y += dy_uv;
                 }
-                u_bg_uv_min[0] = std::clamp(n_min_x, 0.0f, 0.98f); u_bg_uv_max[0] = std::clamp(n_max_x, u_bg_uv_min[0] + 0.02f, 1.0f);
-                u_bg_uv_min[1] = std::clamp(n_min_y, 0.0f, 0.98f); u_bg_uv_max[1] = std::clamp(n_max_y, u_bg_uv_min[1] + 0.02f, 1.0f);
+                cropUvMinPtr[0] = std::clamp(n_min_x, 0.0f, 0.98f); cropUvMaxPtr[0] = std::clamp(n_max_x, cropUvMinPtr[0] + 0.02f, 1.0f);
+                cropUvMinPtr[1] = std::clamp(n_min_y, 0.0f, 0.98f); cropUvMaxPtr[1] = std::clamp(n_max_y, cropUvMinPtr[1] + 0.02f, 1.0f);
+                if (cropMediaLayer && cropMediaLayer == &g_FormLayers[active_form_layer_idx]) SyncFormLayerToGlobals(*cropMediaLayer);
+                SyncActiveCompFromGlobals();
             }
-            else dragging_handle = -1;
+            else if (dragging_handle != -1) {
+                dragging_handle = -1;
+                RecordUndoHistoryIfChanged();
+            }
 
-            rect_min = ImVec2(p_min.x + u_bg_uv_min[0] * ui_w, p_min.y + (1.0f - u_bg_uv_max[1]) * ui_h);
-            rect_max = ImVec2(p_min.x + u_bg_uv_max[0] * ui_w, p_min.y + (1.0f - u_bg_uv_min[1]) * ui_h);
+            rect_min = ImVec2(p_min.x + cropUvMinPtr[0] * ui_w, p_min.y + (1.0f - cropUvMaxPtr[1]) * ui_h);
+            rect_max = ImVec2(p_min.x + cropUvMaxPtr[0] * ui_w, p_min.y + (1.0f - cropUvMinPtr[1]) * ui_h);
 
             ImDrawList* draw = ImGui::GetWindowDrawList();
             draw->AddRectFilled(p_min, ImVec2(p_max.x, rect_min.y), IM_COL32(0, 0, 0, 180));
@@ -1403,6 +1487,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             draw_handle(ImVec2(rect_min.x, (rect_min.y + rect_max.y) * 0.5f)); draw_handle(ImVec2(rect_max.x, (rect_min.y + rect_max.y) * 0.5f));
 
             ImGui::End();
+            }
         }
 
         // ========================================================================================
@@ -1639,31 +1724,61 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 EndInspectorDepthSection(secTone);
             }
 
-            auto secMedia = BeginInspectorDepthSection(Tr("타임라인 미디어 합성 (Timeline Media Compositing)###MediaCompHeader",
-                                                          "Timeline Media Compositing###MediaCompHeader"));
+            auto secMedia = BeginInspectorDepthSection(Tr("3D 미디어 레이어 합성 (3D Media Layers & Compositing)###MediaCompHeader",
+                                                          "3D Media Layers & Compositing###MediaCompHeader"));
             if (secMedia.open) {
-                if (useBgImage) {
-                    ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s %dx%d (%s)",
-                        Tr("활성 타임라인 비주얼 클립:", "Active Timeline Visual Clip:"), loaded_bg_w, loaded_bg_h, useBgVideo ? "Video" : "Image");
-                    SliderFloatAuto("Media Opacity", &u_bg_img_alpha, 0.0f, 1.0f, 1.0f, "%.2f");
-                    if (ImGui::Combo("Media Fit Mode", &u_bg_fit_mode, "Fill / Cover\0Keep Ratio / Contain\0Stretch\0\0")) {
-                        RecordUndoHistoryIfChanged();
+                EnsureActiveFormLayerValid();
+                int activeMediaIdx = -1;
+                if (g_FormLayers[active_form_layer_idx].layerType == LAYER_MEDIA) {
+                    activeMediaIdx = active_form_layer_idx;
+                }
+                else {
+                    for (int mi = (int)g_FormLayers.size() - 1; mi >= 0; --mi) {
+                        if (g_FormLayers[mi].layerType == LAYER_MEDIA) { activeMediaIdx = mi; break; }
                     }
-                    if (ImGui::Combo("Media Blend Mode", &u_bg_blend_mode, "Normal\0Additive\0Screen\0Multiply\0\0")) {
-                        RecordUndoHistoryIfChanged();
+                }
+                if (activeMediaIdx >= 0) {
+                    FormLayer& mL = g_FormLayers[activeMediaIdx];
+                    if (activeMediaIdx != active_form_layer_idx) {
+                        if (DrawStudioButton(Tr("이 미디어 레이어 선택##SelMediaPost", "Select This Media Layer##SelMediaPost"), false, ImVec2(190, 24), BTN_ACTION)) {
+                            SelectFormLayer(activeMediaIdx);
+                        }
                     }
-                    if (DrawStudioButton(Tr("미디어 크롭 편집##CropBtnTab", "Crop Active Media##CropBtnTab"), show_crop_window, ImVec2(165, 26), BTN_TOOL)) {
+                    ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s %s (%s)",
+                        Tr("미디어 레이어:", "Media Layer:"), mL.name.c_str(), mL.mediaIsVideo ? "Video" : "Image");
+                    if (activeMediaIdx == active_form_layer_idx) {
+                        SliderFloatAuto("Layer Opacity", &u_layer_opacity, 0.0f, 100.0f, 100.0f, "%.1f%%");
+                        if (ImGui::Combo("Media Fit Mode", &u_media_fit_mode, "Cover / Fill\0Contain (Keep Ratio)\0Stretch\0Native Size (1:1 px)\0\0")) {
+                            RecordUndoHistoryIfChanged();
+                        }
+                    }
+                    else {
+                        if (ImGui::SliderFloat("Opacity##MedPostOp", &mL.layerOpacity, 0.0f, 100.0f, "%.1f%%")) { SyncActiveCompFromGlobals(); }
+                        if (ImGui::Combo("Media Fit Mode##MedPostFit", &mL.mediaFitMode, "Cover / Fill\0Contain (Keep Ratio)\0Stretch\0Native Size (1:1 px)\0\0")) {
+                            SyncActiveCompFromGlobals(); RecordUndoHistoryIfChanged();
+                        }
+                    }
+                    if (ImGui::Combo("Blend Mode##MedPostBlend", &mL.blendMode, "Additive\0Normal (Alpha)\0Screen\0Multiply\0\0")) {
+                        SyncActiveCompFromGlobals(); RecordUndoHistoryIfChanged();
+                    }
+                    if (DrawStudioButton(Tr("미디어 크롭 편집##CropBtnTab", "Crop Media Layer##CropBtnTab"), show_crop_window, ImVec2(165, 26), BTN_TOOL)) {
+                        if (activeMediaIdx != active_form_layer_idx) SelectFormLayer(activeMediaIdx);
                         show_crop_window = !show_crop_window;
+                    }
+                    ImGui::SameLine(0, 6.0f);
+                    if (DrawStudioButton(Tr("+ 미디어 추가...##AddMediaPostMore", "+ Add Media...##AddMediaPostMore"), false, ImVec2(126, 26), BTN_ACTION, nullptr, !isDialogOpen)) {
+                        g_TargetTrackForNewMedia = -1;
+                        RequestOpenFileAsync(14, "Visual Media (*.png;*.jpg;*.webp;*.mp4;*.mov;*.mkv;*.webm)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
                     }
                 }
                 else {
                     ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
-                        Tr("타임라인에 이미지/비디오 클립을 배치하면 여기에서 합성·크롭을 제어합니다.",
-                           "Place an Image or Video clip on the Timeline to control blending and cropping here."));
-                    if (DrawStudioButton(Tr("+ 타임라인에 미디어 추가...##AddMediaPostTab", "+ Import Media to Timeline...##AddMediaPostTab"), false, ImVec2(220, 26), BTN_ACTION,
-                        Tr("이미지·비디오·오디오 파일을 타임라인 클립으로 가져옵니다.", "Import an Image, Video, or Audio file as a Timeline Media Clip."), !isDialogOpen)) {
+                        Tr("이미지나 비디오를 가져오면 독립 3D 미디어 레이어(LAYER_MEDIA)로 배치되어 여러 개를 동시에 합성·변환·크롭할 수 있습니다.",
+                           "Import images or videos as independent 3D Media Layers (LAYER_MEDIA) to composite, transform, mask, and crop multiple clips simultaneously."));
+                    if (DrawStudioButton(Tr("+ 3D 미디어 레이어 추가...##AddMediaPostTab", "+ Import 3D Media Layer...##AddMediaPostTab"), false, ImVec2(226, 26), BTN_ACTION,
+                        Tr("이미지 또는 비디오 파일을 독립 3D 미디어 레이어와 타임라인 클립으로 가져옵니다.", "Import an Image or Video file as an independent 3D Media Layer and Timeline clip."), !isDialogOpen)) {
                         g_TargetTrackForNewMedia = -1;
-                        RequestOpenFileAsync(13, "Media Files\0*.mp3;*.wav;*.flac;*.m4a;*.ogg;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
+                        RequestOpenFileAsync(14, "Visual Media (*.png;*.jpg;*.webp;*.mp4;*.mov;*.mkv;*.webm)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
                     }
                 }
                 EndInspectorDepthSection(secMedia);
@@ -2434,10 +2549,22 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
         const std::vector<FormLayer>& compLayers = (compIdx == g_ActiveCompIdx) ? g_FormLayers : g_Compositions[compIdx].layers;
         int numLayers = std::min((int)compLayers.size(), MAX_FORM_LAYERS);
+        const int curCompIdForTl = g_Compositions[compIdx].compId;
 
-        // 0) Pre-Pass: 이 컴프가 참조하는 하위 Pre-Comp(LAYER_PRECOMP, LMAP_PRECOMP, FX_DISPLACEMENT_MAP)를 오프스크린 FBO로 먼저 렌더링
+        auto resolveMediaLayerTexture = [&](const FormLayer& mL, bool ignoreTimelineClip, int& outW, int& outH) -> GLuint {
+            outW = 1; outH = 1;
+            if (mL.layerType != LAYER_MEDIA || mL.mediaPath.empty()) return 0;
+            float mediaSec = 0.0f;
+            if (!ResolveMediaLayerClipTime(curCompIdForTl, mL, cur_playhead_sec, mediaSec)) {
+                if (!ignoreTimelineClip) return 0;
+                mediaSec = std::max(0.0f, cur_playhead_sec * std::max(0.05f, mL.mediaPlaybackSpeed) + mL.mediaTimeOffset);
+            }
+            return UpdateAndGetMediaLayerTexture(mL, mediaSec, isRendering, outW, outH);
+        };
+
+        // 0) Pre-Pass: 이 컴프가 참조하는 하위 Pre-Comp(LAYER_PRECOMP, LMAP_PRECOMP Slot A/B/C, FX_DISPLACEMENT_MAP)를 오프스크린 FBO로 먼저 렌더링
         if (depth < 4 && !isAuxCamPass) {
-            int myCompId = g_Compositions[compIdx].compId;
+            int myCompId = curCompIdForTl;
             auto renderPrecompDep = [&](int refId) {
                 if (refId <= 0 || WouldCreateCompCycle(myCompId, refId)) return;
                 int childIdx = FindCompositionIndexById(refId);
@@ -2451,8 +2578,12 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 if (L.layerType == LAYER_PRECOMP && L.precompSourceCompId > 0) {
                     renderPrecompDep(L.precompSourceCompId);
                 }
-                if (L.layerType == LAYER_FORM && L.lmapSourceMode == LMAP_PRECOMP && L.lmapPrecompId > 0) {
-                    renderPrecompDep(L.lmapPrecompId);
+                if (L.layerType == LAYER_FORM) {
+                    for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+                        if (L.lmapSlots[s].sourceMode == LMAP_PRECOMP && L.lmapSlots[s].precompId > 0) {
+                            renderPrecompDep(L.lmapSlots[s].precompId);
+                        }
+                    }
                 }
                 for (const auto& fx : L.effects) {
                     if (fx.enabled && fx.type == FX_DISPLACEMENT_MAP && fx.dmapSourceMode == 1 && fx.dmapPrecompId > 0) {
@@ -2572,34 +2703,94 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
             int layerActiveCount = std::max(1, (layerTotalPts + activeParticleStride - 1) / activeParticleStride);
 
-            // Layer Map 텍스처 소스 결정 (Timeline Media / Custom Image / Built-in Text / Live Pre-Comp FBO)
-            GLuint activeLayerMapTex = dummyWhiteTex;
-            bool layerMapActiveNow = false;
-            if (L.lmapSourceMode == LMAP_TIMELINE_MEDIA && useBgImage) {
-                if (L.lmapTimeMode == LMAP_TIME_FREEZE && useBgVideo && lCache.lmapFreezeTex != 0) {
-                    activeLayerMapTex = lCache.lmapFreezeTex;
-                    layerMapActiveNow = true;
+            // Part B: 3개의 독립 Layer Map 슬롯(Slot A / B / C) 텍스처 및 변환 파라미터 해석
+            GLuint slotTex[MAX_LMAP_SLOTS] = { dummyWhiteTex, dummyWhiteTex, dummyWhiteTex };
+            int    slotActive[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+            int    slotAxis[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+            int    slotInvert[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+            float  slotUvScale[MAX_LMAP_SLOTS] = { 1.0f, 1.0f, 1.0f };
+            float  slotUvOff[MAX_LMAP_SLOTS * 2] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+            for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+                const LayerMapSlot& sl = L.lmapSlots[s];
+                slotAxis[s] = sl.axis;
+                slotInvert[s] = sl.invertLuma ? 1 : 0;
+                slotUvScale[s] = std::max(0.05f, sl.uvScale);
+                slotUvOff[s * 2 + 0] = sl.uvOffsetX;
+                slotUvOff[s * 2 + 1] = sl.uvOffsetY;
+
+                if (sl.sourceMode == LMAP_TIMELINE_MEDIA) {
+                    int mIdx = -1;
+                    if (sl.mediaLayerId > 0) {
+                        mIdx = FindSceneLayerIndexByIdForList(compLayers, sl.mediaLayerId);
+                    }
+                    else {
+                        int firstAnyMedia = -1;
+                        for (int mi = 0; mi < numLayers; ++mi) {
+                            if (compLayers[mi].layerType == LAYER_MEDIA && !compLayers[mi].mediaPath.empty()) {
+                                if (firstAnyMedia < 0) firstAnyMedia = mi;
+                                if (IsSceneLayerActiveAtTime(curCompIdForTl, compLayers[mi], cur_playhead_sec)) {
+                                    mIdx = mi;
+                                    break;
+                                }
+                            }
+                        }
+                        if (mIdx < 0) mIdx = firstAnyMedia;
+                    }
+
+                    if (mIdx >= 0 && mIdx < numLayers && compLayers[mIdx].layerType == LAYER_MEDIA && !compLayers[mIdx].mediaPath.empty()) {
+                        const FormLayer& mL = compLayers[mIdx];
+                        if (sl.timeMode == LMAP_TIME_FREEZE && mL.mediaIsVideo && lCache.slotFreezeTex[s] != 0) {
+                            slotTex[s] = lCache.slotFreezeTex[s];
+                            slotActive[s] = 1;
+                        }
+                        else {
+                            int mw = 1, mh = 1;
+                            GLuint mt = resolveMediaLayerTexture(mL, sl.timeMode == LMAP_TIME_LOOP, mw, mh);
+                            if (mt != 0) {
+                                slotTex[s] = mt;
+                                slotActive[s] = 1;
+                            }
+                        }
+                    }
+                    else if (useBgImage) {
+                        // 레거시 프로젝트 배경 미디어 폴백
+                        if (sl.timeMode == LMAP_TIME_FREEZE && useBgVideo && lCache.slotFreezeTex[s] != 0) {
+                            slotTex[s] = lCache.slotFreezeTex[s];
+                            slotActive[s] = 1;
+                        }
+                        else if (bgTexture != 0 && (showBgAtCurrentTime || sl.timeMode == LMAP_TIME_LOOP)) {
+                            slotTex[s] = bgTexture;
+                            slotActive[s] = 1;
+                        }
+                    }
                 }
-                else if (bgTexture != 0 && (showBgAtCurrentTime || L.lmapTimeMode == LMAP_TIME_LOOP)) {
-                    activeLayerMapTex = bgTexture;
-                    layerMapActiveNow = true;
+                else if (sl.sourceMode == LMAP_CUSTOM_IMAGE && lCache.slotLmapTex[s] != 0) {
+                    slotTex[s] = lCache.slotLmapTex[s];
+                    slotActive[s] = 1;
+                }
+                else if (sl.sourceMode == LMAP_BUILTIN_TEXT && lCache.textTex != 0) {
+                    slotTex[s] = lCache.textTex;
+                    slotActive[s] = 1;
+                }
+                else if (sl.sourceMode == LMAP_PRECOMP && sl.precompId > 0) {
+                    int srcCompIdx = FindCompositionIndexById(sl.precompId);
+                    if (srcCompIdx >= 0 && srcCompIdx != compIdx && g_Compositions[srcCompIdx].colorTex[0] != 0) {
+                        slotTex[s] = g_Compositions[srcCompIdx].colorTex[0];
+                        slotActive[s] = 1;
+                    }
                 }
             }
-            else if (L.lmapSourceMode == LMAP_CUSTOM_IMAGE && lCache.lmapTex != 0) {
-                activeLayerMapTex = lCache.lmapTex;
-                layerMapActiveNow = true;
-            }
-            else if (L.lmapSourceMode == LMAP_BUILTIN_TEXT && lCache.textTex != 0) {
-                activeLayerMapTex = lCache.textTex;
-                layerMapActiveNow = true;
-            }
-            else if (L.lmapSourceMode == LMAP_PRECOMP && L.lmapPrecompId > 0) {
-                int srcCompIdx = FindCompositionIndexById(L.lmapPrecompId);
-                if (srcCompIdx >= 0 && srcCompIdx != compIdx && g_Compositions[srcCompIdx].colorTex[0] != 0) {
-                    activeLayerMapTex = g_Compositions[srcCompIdx].colorTex[0];
-                    layerMapActiveNow = true;
-                }
-            }
+
+            int colSlotIdx      = std::clamp(L.lmapColorSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int opacSlotIdx     = std::clamp(L.lmapOpacitySlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int sizeSlotIdx     = std::clamp(L.lmapSizeSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int dispSlotIdx     = std::clamp(L.lmapDispSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int fractalSlotIdx  = std::clamp(L.lmapFractalSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int disperseSlotIdx = std::clamp(L.lmapDisperseSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int rotSlotIdx      = std::clamp(L.lmapRotSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int twistSlotIdx    = std::clamp(L.lmapTwistSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+            int audioSlotIdx    = std::clamp(L.lmapAudioSlotIdx, 0, MAX_LMAP_SLOTS - 1);
 
             int sfEnabledArr[4];
             float sfPosArr[12], sfRadArr[4], sfStrArr[4], sfFeaArr[4];
@@ -2618,33 +2809,58 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
             glUseProgram(computeProgram);
             glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, activeLayerMapTex);
+            glBindTexture(GL_TEXTURE_2D, slotTex[0]);
             glUniform1i(g_CompLoc.u_layer_map_tex, 1);
+            glActiveTexture(GL_TEXTURE6);
+            glBindTexture(GL_TEXTURE_2D, slotTex[1]);
+            glUniform1i(g_CompLoc.u_layer_map_tex_b, 6);
+            glActiveTexture(GL_TEXTURE7);
+            glBindTexture(GL_TEXTURE_2D, slotTex[2]);
+            glUniform1i(g_CompLoc.u_layer_map_tex_c, 7);
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_1D, audioFftTex1D);
             glUniform1i(g_CompLoc.u_audio_fft_tex, 2);
-            glUniform1i(g_CompLoc.u_lmap_active, layerMapActiveNow ? 1 : 0);
-            glUniform1i(g_CompLoc.u_lmap_axis, L.lmapAxis);
+
+            glUniform1i(g_CompLoc.u_lmap_active, (slotActive[0] || slotActive[1] || slotActive[2]) ? 1 : 0);
+            glUniform1i(g_CompLoc.u_lmap_axis, slotAxis[0]);
+            glUniform1iv(g_CompLoc.u_lmap_slot_active, MAX_LMAP_SLOTS, slotActive);
+            glUniform1iv(g_CompLoc.u_lmap_slot_axis, MAX_LMAP_SLOTS, slotAxis);
+            glUniform1iv(g_CompLoc.u_lmap_slot_invert, MAX_LMAP_SLOTS, slotInvert);
+            glUniform1fv(g_CompLoc.u_lmap_slot_uv_scale, MAX_LMAP_SLOTS, slotUvScale);
+            glUniform2fv(g_CompLoc.u_lmap_slot_uv_offset, MAX_LMAP_SLOTS, slotUvOff);
+
             glUniform1i(g_CompLoc.u_lmap_color_en, L.lmapColorEn ? 1 : 0);
+            glUniform1i(g_CompLoc.u_lmap_color_slot, colSlotIdx);
+            glUniform1i(g_CompLoc.u_lmap_opacity_en, L.lmapOpacityEn ? 1 : 0);
+            glUniform1f(g_CompLoc.u_lmap_opacity_strength, L.lmapOpacityStrength);
+            glUniform1i(g_CompLoc.u_lmap_opacity_invert, L.lmapOpacityInvert ? 1 : 0);
+            glUniform1i(g_CompLoc.u_lmap_opacity_slot, opacSlotIdx);
             glUniform1i(g_CompLoc.u_lmap_size_en, L.lmapSizeEn ? 1 : 0);
             glUniform1f(g_CompLoc.u_lmap_size_strength, L.lmapSizeStrength);
+            glUniform1i(g_CompLoc.u_lmap_size_slot, sizeSlotIdx);
             glUniform1i(g_CompLoc.u_lmap_disp_en, L.lmapDispEn ? 1 : 0);
             glUniform1i(g_CompLoc.u_lmap_disp_bipolar, L.lmapDispBipolar ? 1 : 0);
             glUniform1f(g_CompLoc.u_lmap_disp_x, L.lmapDispX);
             glUniform1f(g_CompLoc.u_lmap_disp_y, L.lmapDispY);
             glUniform1f(g_CompLoc.u_lmap_disp_z, L.lmapDispZ);
+            glUniform1i(g_CompLoc.u_lmap_disp_slot, dispSlotIdx);
             glUniform1i(g_CompLoc.u_lmap_fractal_en, L.lmapFractalEn ? 1 : 0);
             glUniform1f(g_CompLoc.u_lmap_fractal_strength, L.lmapFractalStrength);
+            glUniform1i(g_CompLoc.u_lmap_fractal_slot, fractalSlotIdx);
+            glUniform1i(g_CompLoc.u_lmap_disperse_slot, disperseSlotIdx);
             glUniform1i(g_CompLoc.u_lmap_rot_en, L.lmapRotEn ? 1 : 0);
             glUniform1f(g_CompLoc.u_lmap_rot_strength, L.lmapRotStrength);
+            glUniform1i(g_CompLoc.u_lmap_rot_slot, rotSlotIdx);
             glUniform1i(g_CompLoc.u_lmap_twist_en, L.lmapTwistEn ? 1 : 0);
             glUniform1f(g_CompLoc.u_lmap_twist_strength, L.lmapTwistStrength);
+            glUniform1i(g_CompLoc.u_lmap_twist_slot, twistSlotIdx);
             glUniform1i(g_CompLoc.u_lmap_audio_en, L.lmapAudioEn ? 1 : 0);
             glUniform1f(g_CompLoc.u_lmap_audio_strength, L.lmapAudioStrength);
-            glUniform1i(g_CompLoc.u_lmap_invert_luma, L.lmapInvertLuma ? 1 : 0);
-            glUniform1f(g_CompLoc.u_lmap_uv_scale, L.lmapUvScale);
-            glUniform1f(g_CompLoc.u_lmap_uv_offset_x, L.lmapUvOffsetX);
-            glUniform1f(g_CompLoc.u_lmap_uv_offset_y, L.lmapUvOffsetY);
+            glUniform1i(g_CompLoc.u_lmap_audio_slot, audioSlotIdx);
+            glUniform1i(g_CompLoc.u_lmap_invert_luma, slotInvert[0]);
+            glUniform1f(g_CompLoc.u_lmap_uv_scale, slotUvScale[0]);
+            glUniform1f(g_CompLoc.u_lmap_uv_offset_x, slotUvOff[0]);
+            glUniform1f(g_CompLoc.u_lmap_uv_offset_y, slotUvOff[1]);
             glUniform1f(g_CompLoc.u_disperse_amount, L.disperseAmount);
             glUniform1f(g_CompLoc.u_disperse_seed, L.disperseSeed);
             glUniform1f(g_CompLoc.u_disperse_lmap_strength, L.disperseLmapStrength);
@@ -2743,14 +2959,15 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             float lRgb[3] = { L.color[0], L.color[1], L.color[2] };
             ImGui::ColorConvertHSVtoRGB(lModH / 360.0f, lModS, lModV, lRgb[0], lRgb[1], lRgb[2]);
 
-            float lmapColMix = (layerMapActiveNow && L.lmapColorEn) ? std::clamp(L.lmapColorStrength / 100.0f, 0.0f, 1.0f) : 0.0f;
+            float lmapColMix = (slotActive[colSlotIdx] != 0 && L.lmapColorEn) ? std::clamp(L.lmapColorStrength / 100.0f, 0.0f, 1.0f) : 0.0f;
             float qmColMix = qmapColorActive ? std::clamp(L.quickMap.colorStrength, 0.0f, 1.0f) : 0.0f;
             float effColorMix = (lmapColMix > 0.0001f && qmColMix > 0.0001f)
                 ? std::clamp(lmapColMix + qmColMix * (1.0f - lmapColMix), 0.0f, 1.0f)
                 : std::max(lmapColMix, qmColMix);
-            bool effSizeEn = (layerMapActiveNow && L.lmapSizeEn) || (L.audioTargetSize > 0.001f)
+            bool effSizeEn = (slotActive[sizeSlotIdx] != 0 && L.lmapSizeEn) || (L.audioTargetSize > 0.001f)
                 || qmapAnySize || taperSizeActive || (L.fractalAffectSize > 0.0005f);
-            bool effAlphaEn = (L.audioTargetOpacity > 0.001f) || qmapAnyOpac || qmapColorActive
+            bool effAlphaEn = (slotActive[opacSlotIdx] != 0 && L.lmapOpacityEn)
+                || (L.audioTargetOpacity > 0.001f) || qmapAnyOpac || qmapColorActive
                 || taperOpacActive || (L.fractalAffectOpacity > 0.0005f);
 
             int prepIdx = preparedCount++;
@@ -2832,16 +3049,21 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             shadowMapReadyNow = true;
         }
 
-        // 단일 시각 레이어(Form / Solid / Pre-Comp)를 현재 바인딩된 FBO로 그리는 공통 헬퍼
+        // 단일 시각 레이어(Form / Solid / Pre-Comp / Media)를 현재 바인딩된 FBO로 그리는 공통 헬퍼
         auto drawSingleVisualLayer = [&](int li, bool overrideToAlphaBlend) -> bool {
             const FormLayer& L = compLayers[li];
             int effBlend = overrideToAlphaBlend ? LAYER_BLEND_ALPHA : L.blendMode;
 
-            if (L.layerType == LAYER_SOLID || L.layerType == LAYER_PRECOMP) {
+            if (L.layerType == LAYER_SOLID || L.layerType == LAYER_PRECOMP || L.layerType == LAYER_MEDIA) {
                 float op = std::clamp(L.layerOpacity / 100.0f, 0.0f, 1.0f);
                 if (op <= 0.0005f) return false;
                 GLuint preSceneTex = dummyWhiteTex, preBrightTex = dummyWhiteTex;
                 bool usePlaneTex = false;
+                bool isStraightAlphaTex = false;
+                float uvMinX = 0.0f, uvMinY = 0.0f, uvMaxX = 1.0f, uvMaxY = 1.0f;
+                float planeW = L.solidWidth;
+                float planeH = L.solidHeight;
+
                 if (L.layerType == LAYER_PRECOMP) {
                     int childIdx = FindCompositionIndexById(L.precompSourceCompId);
                     if (childIdx < 0 || childIdx == compIdx || g_Compositions[childIdx].colorTex[0] == 0) return false;
@@ -2849,6 +3071,58 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     preBrightTex = g_Compositions[childIdx].colorTex[1];
                     usePlaneTex = true;
                 }
+                else if (L.layerType == LAYER_MEDIA) {
+                    int mw = 1, mh = 1;
+                    GLuint mediaTex = resolveMediaLayerTexture(L, false, mw, mh);
+                    if (mediaTex == 0) return false;
+                    preSceneTex = mediaTex;
+                    preBrightTex = mediaTex;
+                    usePlaneTex = true;
+                    isStraightAlphaTex = true;
+
+                    uvMinX = std::clamp(L.mediaUvMin[0], 0.0f, 0.99f);
+                    uvMinY = std::clamp(L.mediaUvMin[1], 0.0f, 0.99f);
+                    uvMaxX = std::clamp(L.mediaUvMax[0], uvMinX + 0.01f, 1.0f);
+                    uvMaxY = std::clamp(L.mediaUvMax[1], uvMinY + 0.01f, 1.0f);
+
+                    float cropPxW = std::max(1.0f, (float)mw * (uvMaxX - uvMinX));
+                    float cropPxH = std::max(1.0f, (float)mh * (uvMaxY - uvMinY));
+                    float mediaAspect = cropPxW / cropPxH;
+                    float screenH3D = 2.0f * DEFAULT_CAM_POS_Z * std::tan(45.0f * 0.5f * (PI_F / 180.0f));
+                    float screenW3D = screenH3D * std::max(0.1f, current_aspect);
+
+                    if (L.mediaFitMode == MEDIA_FIT_COVER) {
+                        if (mediaAspect > current_aspect) {
+                            planeH = screenH3D;
+                            planeW = screenH3D * mediaAspect;
+                        }
+                        else {
+                            planeW = screenW3D;
+                            planeH = screenW3D / std::max(0.01f, mediaAspect);
+                        }
+                    }
+                    else if (L.mediaFitMode == MEDIA_FIT_CONTAIN) {
+                        if (mediaAspect > current_aspect) {
+                            planeW = screenW3D;
+                            planeH = screenW3D / std::max(0.01f, mediaAspect);
+                        }
+                        else {
+                            planeH = screenH3D;
+                            planeW = screenH3D * mediaAspect;
+                        }
+                    }
+                    else if (L.mediaFitMode == MEDIA_FIT_STRETCH) {
+                        planeW = screenW3D;
+                        planeH = screenH3D;
+                    }
+                    else { // MEDIA_FIT_NATIVE
+                        float refH = (u_aspect_ratio_idx == 4) ? (float)std::clamp(u_custom_aspect_h, MIN_CUSTOM_RES, MAX_CUSTOM_RES) : 1080.0f;
+                        float pxToWorld = screenH3D / std::max(1.0f, refH);
+                        planeW = cropPxW * pxToWorld;
+                        planeH = cropPxH * pxToWorld;
+                    }
+                }
+
                 applyLayerBlendMode(effBlend);
                 glUseProgram(solidPlaneProgram);
                 glUniformMatrix4fv(g_SolidLoc.u_layer_world_matrix, 1, GL_FALSE, layerModelMats[li].m);
@@ -2856,11 +3130,14 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniformMatrix4fv(g_SolidLoc.u_proj, 1, GL_FALSE, camProjMat.m);
                 glUniformMatrix4fv(g_SolidLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
                 glUniform1f(g_SolidLoc.u_ortho_blend, effOrthoBlend);
-                glUniform2f(g_SolidLoc.u_solid_size, L.solidWidth, L.solidHeight);
+                glUniform2f(g_SolidLoc.u_solid_size, planeW, planeH);
                 glUniform4fv(g_SolidLoc.u_solid_color, 1, L.solidColor);
                 glUniform4fv(g_SolidLoc.u_solid_color2, 1, L.solidColor2);
                 glUniform1i(g_SolidLoc.u_solid_grad_en, L.solidGradEnabled ? 1 : 0);
                 glUniform1i(g_SolidLoc.u_use_plane_tex, usePlaneTex ? 1 : 0);
+                glUniform1i(g_SolidLoc.u_plane_tex_straight_alpha, isStraightAlphaTex ? 1 : 0);
+                glUniform2f(g_SolidLoc.u_plane_uv_min, uvMinX, uvMinY);
+                glUniform2f(g_SolidLoc.u_plane_uv_max, uvMaxX, uvMaxY);
                 glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, preSceneTex);
                 glUniform1i(g_SolidLoc.u_plane_tex, 6);
                 glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D, preBrightTex);
@@ -3308,9 +3585,22 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                             hasDispTex = true;
                         }
                     }
-                    else if (showBgAtCurrentTime && bgTexture != 0) {
-                        dispTex = bgTexture;
-                        hasDispTex = true;
+                    else {
+                        for (int mi = 0; mi < numLayers; ++mi) {
+                            if (compLayers[mi].layerType == LAYER_MEDIA && !compLayers[mi].mediaPath.empty()) {
+                                int mw = 1, mh = 1;
+                                GLuint mt = resolveMediaLayerTexture(compLayers[mi], false, mw, mh);
+                                if (mt != 0) {
+                                    dispTex = mt;
+                                    hasDispTex = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!hasDispTex && showBgAtCurrentTime && bgTexture != 0) {
+                            dispTex = bgTexture;
+                            hasDispTex = true;
+                        }
                     }
                     float maxHScaled = fx.dmapMaxH * (isRendering ? 1.0f : activePreviewScale);
                     float maxVScaled = fx.dmapMaxV * (isRendering ? 1.0f : activePreviewScale);
@@ -3332,7 +3622,6 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         };
 
         bool anyDrawn = false;
-        int curCompIdForTl = g_Compositions[compIdx].compId;
         for (int li = 0; li < numLayers; ++li) {
             const FormLayer& L = compLayers[li];
             if (!L.visible || L.layerType == LAYER_NULL || isHiddenMatteSource[li]) continue;
@@ -3579,7 +3868,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     glUniform1f(g_PostLoc.u_glow_int, u_glow_int);
     glUniform1f(g_PostLoc.u_gamma, mod_gamma);
     glUniform1f(g_PostLoc.u_bg_gamma, u_bg_gamma);
-    glUniform1i(g_PostLoc.u_use_bg, showBgAtCurrentTime ? 1 : 0);
+    bool legacyUseBgNow = (showBgAtCurrentTime && bgTexture != 0);
+    glUniform1i(g_PostLoc.u_use_bg, legacyUseBgNow ? 1 : 0);
     glUniform1f(g_PostLoc.u_bg_img_alpha, u_bg_img_alpha);
     glUniform4f(g_PostLoc.u_bg_color, u_bg_color[0], u_bg_color[1], u_bg_color[2], u_bg_color[3]);
     glUniform2f(g_PostLoc.u_bg_uv_min, u_bg_uv_min[0], u_bg_uv_min[1]);
@@ -3597,7 +3887,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, needBlurPass ? pingpongColorbuffers[1] : colorBuffers[1]);
     glUniform1i(g_PostLoc.bloomBlur, 1);
-    if (showBgAtCurrentTime) { glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, bgTexture); glUniform1i(g_PostLoc.bgImage, 2); }
+    if (legacyUseBgNow) { glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, bgTexture); glUniform1i(g_PostLoc.bgImage, 2); }
 
     glBindVertexArray(quadVAO); glDrawArrays(GL_TRIANGLES, 0, 6);
 
@@ -3737,7 +4027,13 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 if (ImGui::MenuItem(Tr("렌더 설정 (Render Settings)...", "Render Settings..."), NULL, false, canRenderTl)) show_render_settings = true;
                 if (ImGui::MenuItem(Tr("비디오 렌더링 시작 (Start Render)...", "Start Render..."), NULL, false, canRenderTl)) show_render_confirm = true;
                 ImGui::Separator();
-                if (ImGui::MenuItem(Tr("활성 미디어 크롭 편집...", "Crop Active Media..."), NULL, show_crop_window, useBgImage)) {
+                bool hasAnyMediaLayerMenu = useBgImage;
+                if (!hasAnyMediaLayerMenu) {
+                    for (const auto& ly : g_FormLayers) {
+                        if (ly.layerType == LAYER_MEDIA && !ly.mediaPath.empty()) { hasAnyMediaLayerMenu = true; break; }
+                    }
+                }
+                if (ImGui::MenuItem(Tr("활성 미디어 크롭 편집...", "Crop Active Media..."), NULL, show_crop_window, hasAnyMediaLayerMenu)) {
                     show_crop_window = !show_crop_window;
                 }
                 ImGui::EndMenu();

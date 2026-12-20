@@ -671,13 +671,37 @@ enum LayerMapTimeMode {
 	LMAP_TIME_FREEZE = 2
 };
 
-// 9~10단계: 범용 3D 씬 레이어 스택 (Form / Solid / Null / Adjustment / Pre-Comp, Mask, Track Matte, Parent-Child, 기즈모)
+inline constexpr int MAX_LMAP_SLOTS = 3; // Slot A (0), Slot B (1), Slot C (2)
+
+struct LayerMapSlot {
+	int   sourceMode = LMAP_NONE;
+	int   mediaLayerId = -1;            // LMAP_TIMELINE_MEDIA: -1 = 자동(첫 활성 미디어 레이어), >0 = 지정 LAYER_MEDIA ID
+	int   precompId = -1;               // LMAP_PRECOMP: 대상 Pre-Comp ID
+	std::string customPath = "";        // LMAP_CUSTOM_IMAGE: 커스텀 이미지 경로
+	int   axis = LMAP_AXIS_XY;          // XY / XZ / YZ / Spherical / Cylindrical
+	bool  invertLuma = false;
+	float uvScale = 1.0f;               // 0.1 ~ 5.0
+	float uvOffsetX = 0.0f;             // -2.0 ~ 2.0
+	float uvOffsetY = 0.0f;             // -2.0 ~ 2.0
+	int   timeMode = LMAP_TIME_CURRENT; // Current / Loop / Freeze
+	float freezeTime = 0.0f;            // 0.0 ~ 300.0 sec
+};
+
+// 범용 3D 씬 레이어 스택 (Form / Solid / Null / Adjustment / Pre-Comp / Media)
 enum SceneLayerType {
 	LAYER_FORM = 0,
 	LAYER_SOLID = 1,
 	LAYER_NULL = 2,
 	LAYER_ADJUSTMENT = 3,
-	LAYER_PRECOMP = 4
+	LAYER_PRECOMP = 4,
+	LAYER_MEDIA = 5
+};
+
+enum MediaFitMode {
+	MEDIA_FIT_COVER = 0,
+	MEDIA_FIT_CONTAIN = 1,
+	MEDIA_FIT_STRETCH = 2,
+	MEDIA_FIT_NATIVE = 3
 };
 
 enum LayerMaskShape {
@@ -874,6 +898,16 @@ inline bool  u_track_matte_hide_source = true;
 inline int   u_precomp_source_id = -1;     // LAYER_PRECOMP 참조 대상 Comp ID
 inline int   u_lmap_precomp_id = -1;       // Form Layer Map (LMAP_PRECOMP) 참조 대상 Comp ID
 
+// 다중 독립 3D 미디어 레이어(LAYER_MEDIA) 활성 편집 미러
+inline std::string u_media_path = "";
+inline bool  u_media_is_video = false;
+inline int   u_media_fit_mode = MEDIA_FIT_CONTAIN;
+inline float u_media_uv_min[2] = { 0.0f, 0.0f };
+inline float u_media_uv_max[2] = { 1.0f, 1.0f };
+inline float u_media_time_offset = 0.0f;
+inline bool  u_media_loop = true;
+inline float u_media_playback_speed = 1.0f;
+
 // ====================================================================================
 // --- 11단계: 레이어별 모듈형 이펙트 파이프라인 (Modular Per-Layer Effect Stack) ---
 // ====================================================================================
@@ -1037,6 +1071,16 @@ struct FormLayer {
 	int   precompSourceCompId = -1;
 	int   lmapPrecompId = -1;
 
+	// 다중 독립 3D 미디어 레이어 (LAYER_MEDIA: Image / Video)
+	std::string mediaPath = "";
+	bool  mediaIsVideo = false;
+	int   mediaFitMode = MEDIA_FIT_CONTAIN; // 0:Cover, 1:Contain, 2:Stretch, 3:Native Size
+	float mediaUvMin[2] = { 0.0f, 0.0f };
+	float mediaUvMax[2] = { 1.0f, 1.0f };
+	float mediaTimeOffset = 0.0f;
+	bool  mediaLoop = true;
+	float mediaPlaybackSpeed = 1.0f;
+
 	// 11단계: 레이어별 모듈형 이펙트 스택 (Modular Per-Layer Effect Stack)
 	std::vector<LayerEffect> effects;
 	int   selectedEffectIdx = -1;
@@ -1074,25 +1118,38 @@ struct FormLayer {
 	// 7단계-B: Quick Maps (Over X / Y / Z)
 	QuickMapState quickMap;
 
-	// Layer Maps & Built-in Text
+	// Layer Maps (독립 3슬롯 A/B/C + 채널별 슬롯 할당 + Opacity Map) & Built-in Text
+	LayerMapSlot lmapSlots[MAX_LMAP_SLOTS];
 	int   lmapSourceMode = LMAP_NONE;
 	int   lmapAxis = LMAP_AXIS_XY;
 	std::string lmapCustomPath = "";
 	bool  lmapColorEn = false;
 	float lmapColorStrength = 100.0f;
+	int   lmapColorSlotIdx = 0;
+	bool  lmapOpacityEn = false;
+	float lmapOpacityStrength = 100.0f;
+	bool  lmapOpacityInvert = false;
+	int   lmapOpacitySlotIdx = 0;
 	bool  lmapSizeEn = false;
 	float lmapSizeStrength = 100.0f;
+	int   lmapSizeSlotIdx = 0;
 	bool  lmapDispEn = false;
 	bool  lmapDispBipolar = true;
 	float lmapDispX = 0.0f, lmapDispY = 0.0f, lmapDispZ = 120.0f;
+	int   lmapDispSlotIdx = 0;
 	bool  lmapFractalEn = false;
 	float lmapFractalStrength = 100.0f;
+	int   lmapFractalSlotIdx = 0;
+	int   lmapDisperseSlotIdx = 0;
 	bool  lmapRotEn = false;
 	float lmapRotStrength = 180.0f;
+	int   lmapRotSlotIdx = 0;
 	bool  lmapTwistEn = false;
 	float lmapTwistStrength = 100.0f;
+	int   lmapTwistSlotIdx = 0;
 	bool  lmapAudioEn = false;
 	float lmapAudioStrength = 100.0f;
+	int   lmapAudioSlotIdx = 0;
 	int   lmapTimeMode = LMAP_TIME_CURRENT;
 	float lmapFreezeTime = 0.0f;
 	bool  lmapInvertLuma = false;
@@ -1181,6 +1238,13 @@ struct FormLayerGpuCache {
 	GLuint lmapTex = 0;
 	int    lmapW = 0, lmapH = 0;
 	std::string loadedLmapPath = "";
+	GLuint slotLmapTex[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+	int    slotLmapW[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+	int    slotLmapH[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+	std::string slotLoadedLmapPath[MAX_LMAP_SLOTS] = { "", "", "" };
+	GLuint slotFreezeTex[MAX_LMAP_SLOTS] = { 0, 0, 0 };
+	std::string slotFreezePath[MAX_LMAP_SLOTS] = { "", "", "" };
+	float  slotFreezeTime[MAX_LMAP_SLOTS] = { -999.0f, -999.0f, -999.0f };
 	GLuint spriteTex = 0;
 	int    spriteW = 0, spriteH = 0;
 	std::string loadedSpritePath = "";
@@ -1499,7 +1563,91 @@ inline float u_lmap_uv_scale = 1.0f;           // 0.1 ~ 5.0
 inline float u_lmap_uv_offset_x = 0.0f;        // -2.0 ~ 2.0
 inline float u_lmap_uv_offset_y = 0.0f;        // -2.0 ~ 2.0
 
-// 1:Audio, 2:BgImg, 3:BgVid, 4:SavePreset, 5:LoadPreset, 6:RenderStart, 7:SaveProject, 8:LoadProject, 9:LoadVST3, 10:LoadOBJ, 11:LoadLayerMap, 12:LoadCustomSprite, 13:ImportAnyMedia
+// Form 채널별 독립 Layer Map 3슬롯(A/B/C) & Opacity Map 전역 편집 미러
+inline int   u_lmap_active_slot_tab = 0;       // 0: Slot A, 1: Slot B, 2: Slot C
+inline LayerMapSlot u_lmap_slots[MAX_LMAP_SLOTS];
+inline bool  u_lmap_opacity_en = false;
+inline float u_lmap_opacity_strength = 100.0f; // 0 ~ 100 %
+inline bool  u_lmap_opacity_invert = false;
+inline int   u_lmap_color_slot = 0;
+inline int   u_lmap_opacity_slot = 0;
+inline int   u_lmap_size_slot = 0;
+inline int   u_lmap_disp_slot = 0;
+inline int   u_lmap_fractal_slot = 0;
+inline int   u_lmap_disperse_slot = 0;
+inline int   u_lmap_rot_slot = 0;
+inline int   u_lmap_twist_slot = 0;
+inline int   u_lmap_audio_slot = 0;
+
+// 다중 독립 미디어 애셋 캐시 (정지 이미지 공유 캐시 + 레이어별 독립 비디오 스트림 디코더)
+struct CachedImageAsset {
+	GLuint tex = 0;
+	int    width = 0;
+	int    height = 0;
+	int    refCount = 0;
+	bool   valid = false;
+};
+
+struct VideoMetaInfo {
+	int    width = 0;
+	int    height = 0;
+	double durationSec = 0.0;
+	double fps = 30.0;
+	bool   valid = false;
+};
+
+struct VideoStreamDecoderState {
+	std::string path = "";
+	int    width = 0;
+	int    height = 0;
+	double durationSec = 0.0;
+	double fps = 30.0;
+	GLuint tex = 0;
+	std::vector<uint8_t> frameBuf;
+	FILE*  pipe = nullptr;
+	HANDLE hProc = NULL;
+	double pipeCurrentSec = -1.0;
+	double lastTargetSec = -999.0;
+	bool   hasUploadedFrame = false;
+
+	void ClosePipe() {
+		if (hProc) {
+			TerminateProcess(hProc, 0);
+			CloseHandle(hProc);
+			hProc = NULL;
+		}
+		if (pipe) {
+			fclose(pipe);
+			pipe = nullptr;
+		}
+		pipeCurrentSec = -1.0;
+	}
+
+	void DestroyAll() {
+		ClosePipe();
+		if (tex != 0) {
+			glDeleteTextures(1, &tex);
+			tex = 0;
+		}
+		frameBuf.clear();
+		hasUploadedFrame = false;
+		lastTargetSec = -999.0;
+	}
+
+	~VideoStreamDecoderState() {
+		DestroyAll();
+	}
+};
+
+struct MediaAssetCache {
+	std::unordered_map<std::string, CachedImageAsset> images;
+	std::unordered_map<std::string, VideoMetaInfo> videoMeta;
+	std::unordered_map<int, std::unique_ptr<VideoStreamDecoderState>> videoDecoders;
+};
+
+inline MediaAssetCache g_MediaAssetCache;
+
+// 1:Audio, 2:BgImg, 3:BgVid, 4:SavePreset, 5:LoadPreset, 6:RenderStart, 7:SaveProject, 8:LoadProject, 9:LoadVST3, 10:LoadOBJ, 11:LoadLayerMap(slotArg=0..2), 12:LoadCustomSprite, 13:ImportAnyMedia, 14:AddMediaLayer, 15:ReplaceMediaLayer
 inline std::atomic<int> dialogAction(0);
 inline std::atomic<int> dialogSlotArg(0);
 inline int g_TargetTrackForNewMedia = -1;

@@ -384,6 +384,26 @@
    - `ApplyStudioTheme` 전역 `WindowPadding`/`FramePadding`/`ItemSpacing`/`ItemInnerSpacing`과 Inspector 깊이 카드 여백을 균형 있게 보정.
    - 타임라인 상단 툴바 자동 줄바꿈(`+ Add Track`과 시간 표시 겹침 방지), 트랙 헤더 폭 `222px` 확장 및 이름 클리핑, Composition View 상단(Pre-Comp 탭 + 멀티뷰/기즈모)·하단(Aspect/Custom/Preview/HUD/Fullscreen) 1~2줄 자동 전환, `DrawModulatorSourceRack` 라벨 클리핑, `SliderFloatAuto` `fx` 배지 트랙 우측 배치 및 수치 텍스트 영역 분리, `Form Layers`/`Quick Maps`/`Effect Controls`/`Core Filter`/`External VST3 Effects Rack`(동적 폭·긴 플러그인명 클리핑+툴팁)/`Dynamics Limiter` 전 영역의 겹침 제거 및 여백 정돈.
 
+### Y. 다중 독립 3D 미디어 레이어(`LAYER_MEDIA`) 아키텍처 전환 & Form 채널별 독립 Layer Map(Slot A/B/C) · Opacity Map
+1. **Part A — 파일 경로 기반 `MediaAssetCache` 및 다중 독립 3D 미디어 레이어(`LAYER_MEDIA`) 아키텍처 (`AppState.h`, `AudioEngine.h`, `Shaders.h`, `GuiPanels.h`, `main.cpp`):**
+   - **다중 미디어 애셋 매니저 (`MediaAssetCache`):**
+     - 정지 이미지는 파일 경로 기반 `std::unordered_map<std::string, CachedImageAsset>` 캐시로 GPU 텍스처(`GLuint`)와 원본 해상도를 공유 관리하고, 종료 시 `ShutdownMediaAssetCache()`로 안전하게 `glDeleteTextures` 해제.
+     - 비디오 스트림은 `layerId`별 독립 디코더(`VideoStreamDecoderState`)로 각각의 FFmpeg 파이프·프레임 버퍼·GPU 텍스처·타임스탬프·루프/배속 상태를 분리 관리해 **서로 다른 2개 이상의 비디오 레이어를 동시에 재생·탐색(Scrub)·오프라인 Export** 가능.
+   - **씬 레이어 스택 `LAYER_MEDIA` 통합:**
+     - `SceneLayerType::LAYER_MEDIA` 및 레이어별 독립 속성(`mediaPath`, `mediaIsVideo`, `mediaFitMode` [Cover/Contain/Stretch/Native Size], `mediaUvMin[2]`/`mediaUvMax[2]`, `mediaTimeOffset`, `mediaLoop`, `mediaPlaybackSpeed`) 추가(`.avproj` 저장/불러오기, Undo/Redo, 기존 `Bg_Image_Path`/`Bg_Video_Path` 레거시 프로젝트 자동 마이그레이션 및 폴백 완벽 지원).
+     - `renderCompStack` 내 `solidPlaneProgram` 3D 평면 패스로 렌더링되어 각 미디어 레이어가 독립적인 **3D Transform(Anchor/Pos/Rot/Scale), Parent-Child 계층(Null Object), Opacity, Blend Mode, Mask(Shape/Bezier), Track Matte(Alpha/Luma), 11단계 Per-Layer Effect Stack**을 100% 적용받으며, `Crop Media` 창이 선택된 `LAYER_MEDIA`의 개별 `mediaUvMin/Max`를 직접 편집.
+     - 이미지/비디오 가져오기·드래그 앤 드롭·Scene Layer Stack `+ Media` 버튼 실행 시 `LAYER_MEDIA`와 연결된 타임라인 `CLIP_IMAGE`(기본 1칸)/`CLIP_VIDEO`(원본 길이)가 자동 생성되며, 이동·트림·분할·뮤트 및 비디오 타임스탬프(`cur_playhead_sec - clip.startTimeSec + clip.sourceOffsetSec`), 클립 클릭 ↔ Inspector 레이어 선택이 실시간 양방향 동기화.
+2. **Part B — Form 채널별 독립 Layer Map 슬롯(Slot A / B / C) 및 Opacity Map (`AppState.h`, `AudioEngine.h`, `Shaders.h`, `GuiPanels.h`, `main.cpp`):**
+   - **3개의 독립 `LayerMapSlot` (Slot A / Slot B / Slot C):**
+     - 각 슬롯이 독립적인 `sourceMode`(None / Scene Media Layer / Custom Image / Built-in Text / Pre-Comp Source), 대상 미디어 레이어/프리컴프 ID, 이미지 경로, `projectionAxis`(XY/XZ/YZ/Spherical/Cylindrical), `invertLuma`, `uvScale`, `uvOffsetX/Y`, `timeMode`(Current/Loop/Freeze)를 보유(Slot A는 기존 `u_lmap_*` 프로젝트·오토메이션과 100% 하위 호환 동기화).
+   - **신규 `Opacity Map` 채널 & 9개 채널별 개별 슬롯 할당:**
+     - `lmapOpacityEn`, `lmapOpacityStrength`, `lmapOpacityInvert`, `lmapOpacitySlotIdx`를 신설해 텍스처 휘도로 파티클 투명도(`0.0~1.0`)를 정밀 제어(예: 밝은 그라데이션 와이프가 지나간 뒤 입자가 투명하게 소멸).
+     - `Color & Alpha`, `Opacity`, `Size`, `Displace`, `Fractal Strength`, `Disperse Mask`, `Rotation`, `Twist`, `Audio Strength` 전 9개 채널마다 `Slot A / B / C`를 독립 지정 가능.
+   - **Compute Shader 다중 텍스처 바인딩 및 최적화:**
+     - `GL_TEXTURE1`(Slot A), `GL_TEXTURE6`(Slot B), `GL_TEXTURE7`(Slot C)에 동시 바인딩하며 비활성 슬롯은 `dummyWhiteTex` + 셰이더 분기 스킵으로 GPU 오버헤드 제로 유지.
+   - **Inspector UI & 원클릭 텍스트 분해 세팅 업그레이드:**
+     - `DrawInspectorLayerMapsSection()`에 활성 LED 표시가 포함된 `Slot A | Slot B | Slot C` 전환 탭과 9개 채널 우측 슬롯 콤보, `Apply Text Disintegration Setup (Slot A + B)` 원클릭 버튼(Slot A: Built-in Text → Color & Alpha, Slot B: 자동 생성/연결되는 `"Wipe Gradient Pre-Comp"` → Disperse + Fractal + Opacity Invert)을 구축.
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)

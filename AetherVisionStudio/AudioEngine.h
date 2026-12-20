@@ -669,7 +669,7 @@ inline bool IsBackgroundClipActiveAtTime(float playheadSec) {
     return false;
 }
 
-// Part 2-1: 씬 레이어(Form / Solid / Adjustment / Pre-Comp) <-> 타임라인 CLIP_LAYER 실시간 연동
+// Part 2-1 + Part A: 씬 레이어(Form / Solid / Adjustment / Pre-Comp / Media) <-> 타임라인 클립 실시간 연동
 inline bool IsSceneLayerActiveAtTime(int compId, const FormLayer& layer, float playheadSec) {
     bool hasAnyClipForLayer = false;
     bool anySolo = false;
@@ -678,7 +678,7 @@ inline bool IsSceneLayerActiveAtTime(int compId, const FormLayer& layer, float p
     }
 
     for (const auto& c : g_PlaylistClips) {
-        if (c.clipType != CLIP_LAYER) continue;
+        if (c.clipType != CLIP_LAYER && c.clipType != CLIP_IMAGE && c.clipType != CLIP_VIDEO) continue;
         if (c.linkedLayerId != layer.layerId || c.linkedCompId != compId) continue;
         hasAnyClipForLayer = true;
         if (c.muted) continue;
@@ -696,7 +696,36 @@ inline bool IsSceneLayerActiveAtTime(int compId, const FormLayer& layer, float p
     return false;
 }
 
-inline void CreateLayerClipOnTimeline(FormLayer& layer, int compId, int preferredTrack = -1, bool placeAtZero = false) {
+inline bool ResolveMediaLayerClipTime(int compId, const FormLayer& layer, float playheadSec, float& outMediaSec) {
+    bool anySolo = false;
+    for (size_t ti = 0; ti < g_PlaylistTracks.size(); ++ti) {
+        if (!IsTrackEffectivelyDisabled((int)ti) && g_PlaylistTracks[ti].solo) { anySolo = true; break; }
+    }
+    bool foundLinkedClip = false;
+    for (const auto& c : g_PlaylistClips) {
+        if (c.clipType != CLIP_LAYER && c.clipType != CLIP_IMAGE && c.clipType != CLIP_VIDEO) continue;
+        if (c.linkedLayerId != layer.layerId || c.linkedCompId != compId) continue;
+        foundLinkedClip = true;
+        if (c.muted) continue;
+        if (c.trackIdx >= 0 && c.trackIdx < (int)g_PlaylistTracks.size()) {
+            if (IsTrackEffectivelyDisabled(c.trackIdx) || IsTrackEffectivelyMuted(c.trackIdx)) continue;
+            if (anySolo && !g_PlaylistTracks[c.trackIdx].solo) continue;
+        }
+        if (playheadSec >= c.startTimeSec && playheadSec <= c.startTimeSec + c.durationSec) {
+            float localSec = (playheadSec - c.startTimeSec + c.sourceOffsetSec) * std::max(0.05f, layer.mediaPlaybackSpeed) + layer.mediaTimeOffset;
+            outMediaSec = std::max(0.0f, localSec);
+            return true;
+        }
+    }
+    if (!foundLinkedClip && !layer.hasTimelineClipBound) {
+        outMediaSec = std::max(0.0f, playheadSec * std::max(0.05f, layer.mediaPlaybackSpeed) + layer.mediaTimeOffset);
+        return true;
+    }
+    outMediaSec = std::max(0.0f, layer.mediaTimeOffset);
+    return false;
+}
+
+inline void CreateLayerClipOnTimeline(FormLayer& layer, int compId, int preferredTrack = -1, bool placeAtZero = false, float overrideDurationSec = -1.0f) {
     if (layer.layerType == LAYER_NULL) return;
     if (g_PlaylistTracks.empty()) {
         for (int t = 1; t <= 6; ++t) g_PlaylistTracks.push_back({ "Track " + std::to_string(t), 0, false, false, 64.0f });
@@ -723,20 +752,27 @@ inline void CreateLayerClipOnTimeline(FormLayer& layer, int compId, int preferre
         startSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
         if (startSec < 0.01f) startSec = 0.0f;
     }
-    float clipDur = GetDefaultNewClipDurationSec();
+    float clipDur = (overrideDurationSec > 0.05f) ? overrideDurationSec : GetDefaultNewClipDurationSec();
 
     PlaylistClip clip;
     clip.id = g_NextClipId++;
     clip.trackIdx = targetTrack;
-    clip.clipType = CLIP_LAYER;
+    if (layer.layerType == LAYER_MEDIA) {
+        clip.clipType = layer.mediaIsVideo ? CLIP_VIDEO : CLIP_IMAGE;
+        clip.mediaPath = layer.mediaPath;
+    }
+    else {
+        clip.clipType = CLIP_LAYER;
+    }
     clip.name = layer.name;
     clip.startTimeSec = startSec;
     clip.durationSec = clipDur;
     clip.linkedLayerId = layer.layerId;
     clip.linkedCompId = compId;
-    clip.color = (layer.layerType == LAYER_SOLID) ? IM_COL32(138, 108, 188, 255)
+    clip.color = (layer.layerType == LAYER_MEDIA) ? (layer.mediaIsVideo ? IM_COL32(158, 108, 198, 255) : IM_COL32(126, 118, 206, 255))
+        : ((layer.layerType == LAYER_SOLID) ? IM_COL32(138, 108, 188, 255)
         : ((layer.layerType == LAYER_ADJUSTMENT) ? IM_COL32(84, 162, 148, 255)
-        : ((layer.layerType == LAYER_PRECOMP) ? IM_COL32(174, 126, 86, 255) : IM_COL32(96, 134, 212, 255)));
+        : ((layer.layerType == LAYER_PRECOMP) ? IM_COL32(174, 126, 86, 255) : IM_COL32(96, 134, 212, 255))));
 
     layer.hasTimelineClipBound = true;
     g_PlaylistClips.push_back(clip);
@@ -1510,6 +1546,251 @@ inline FILE* OpenHiddenPipe(const char* command, const char* mode, HANDLE* outPr
     return (fd != -1) ? _fdopen(fd, mode) : nullptr;
 }
 
+// ====================================================================================
+// --- Part A: 다중 독립 미디어 애셋 매니저 (정지 이미지 공유 캐시 + 레이어별 독립 비디오 디코더) ---
+// ====================================================================================
+inline bool IsVideoFileExtension(const std::string& path) {
+    size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = path.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    return (ext == ".mp4" || ext == ".mov" || ext == ".avi" || ext == ".mkv" || ext == ".webm" || ext == ".m4v" || ext == ".wmv");
+}
+
+inline bool IsImageFileExtension(const std::string& path) {
+    size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = path.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    return (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".webp" || ext == ".tga");
+}
+
+inline GLuint AcquireCachedImageTexture(const std::string& path, int& outW, int& outH) {
+    outW = 0; outH = 0;
+    if (path.empty()) return 0;
+    auto it = g_MediaAssetCache.images.find(path);
+    if (it != g_MediaAssetCache.images.end() && it->second.valid && it->second.tex != 0) {
+        outW = it->second.width;
+        outH = it->second.height;
+        return it->second.tex;
+    }
+
+    int w = 0, h = 0, nrChannels = 0;
+    stbi_set_flip_vertically_on_load(true);
+    unsigned char* data = stbi_load(path.c_str(), &w, &h, &nrChannels, 4);
+    if (!data || w <= 0 || h <= 0) {
+        if (data) stbi_image_free(data);
+        return 0;
+    }
+
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    stbi_image_free(data);
+
+    CachedImageAsset asset;
+    asset.tex = tex;
+    asset.width = w;
+    asset.height = h;
+    asset.refCount = 1;
+    asset.valid = true;
+    g_MediaAssetCache.images[path] = asset;
+    outW = w; outH = h;
+    return tex;
+}
+
+inline bool ProbeVideoFileMetadata(const std::string& path, VideoMetaInfo& outMeta) {
+    outMeta = VideoMetaInfo{};
+    if (path.empty()) return false;
+    auto it = g_MediaAssetCache.videoMeta.find(path);
+    if (it != g_MediaAssetCache.videoMeta.end() && it->second.valid) {
+        outMeta = it->second;
+        return true;
+    }
+
+    char probeCmd[2048];
+    snprintf(probeCmd, sizeof(probeCmd),
+        "ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,duration -show_entries format=duration -of default=noprint_wrappers=1 \"%s\"",
+        path.c_str());
+    FILE* probePipe = OpenHiddenPipe(probeCmd, "r");
+    if (!probePipe) return false;
+
+    int w = 0, h = 0;
+    double fps = 30.0;
+    double dur = 0.0;
+    char lineBuf[256] = { 0 };
+    while (fgets(lineBuf, sizeof(lineBuf), probePipe)) {
+        if (std::strncmp(lineBuf, "width=", 6) == 0) w = std::atoi(lineBuf + 6);
+        else if (std::strncmp(lineBuf, "height=", 7) == 0) h = std::atoi(lineBuf + 7);
+        else if (std::strncmp(lineBuf, "r_frame_rate=", 13) == 0) {
+            int num = 0, den = 1;
+            if (sscanf(lineBuf + 13, "%d/%d", &num, &den) == 2 && num > 0 && den > 0) {
+                fps = std::clamp((double)num / (double)den, 1.0, 240.0);
+            }
+            else {
+                double f = std::atof(lineBuf + 13);
+                if (f >= 1.0 && f <= 240.0) fps = f;
+            }
+        }
+        else if (std::strncmp(lineBuf, "duration=", 9) == 0) {
+            double d = std::atof(lineBuf + 9);
+            if (d > 0.01 && (dur <= 0.01 || d > dur)) dur = d;
+        }
+    }
+    fclose(probePipe);
+
+    if (w <= 0 || h <= 0) return false;
+    if (dur <= 0.01) dur = 16.0;
+    outMeta.width = w;
+    outMeta.height = h;
+    outMeta.fps = fps;
+    outMeta.durationSec = dur;
+    outMeta.valid = true;
+    g_MediaAssetCache.videoMeta[path] = outMeta;
+    return true;
+}
+
+inline GLuint UpdateAndGetMediaLayerTexture(const FormLayer& layer, float mediaTimeSec, bool isOfflineExport, int& outW, int& outH) {
+    outW = 0; outH = 0;
+    if (layer.mediaPath.empty()) return 0;
+    if (!layer.mediaIsVideo) {
+        return AcquireCachedImageTexture(layer.mediaPath, outW, outH);
+    }
+
+    auto& decPtr = g_MediaAssetCache.videoDecoders[layer.layerId];
+    if (!decPtr) decPtr = std::make_unique<VideoStreamDecoderState>();
+    VideoStreamDecoderState& dec = *decPtr;
+
+    if (dec.path != layer.mediaPath || dec.width <= 0 || dec.height <= 0 || dec.tex == 0) {
+        dec.DestroyAll();
+        dec.path = layer.mediaPath;
+        VideoMetaInfo meta;
+        if (!ProbeVideoFileMetadata(layer.mediaPath, meta)) return 0;
+        dec.width = meta.width;
+        dec.height = meta.height;
+        dec.durationSec = meta.durationSec;
+        dec.fps = std::clamp(meta.fps, 1.0, 120.0);
+        dec.frameBuf.assign((size_t)dec.width * (size_t)dec.height * 3, 0);
+
+        glGenTextures(1, &dec.tex);
+        glBindTexture(GL_TEXTURE_2D, dec.tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, dec.width, dec.height, 0, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
+    }
+
+    outW = dec.width;
+    outH = dec.height;
+    double frameStepSec = 1.0 / std::clamp(dec.fps, 1.0, 120.0);
+    double targetSec = std::max(0.0, (double)mediaTimeSec);
+    if (dec.durationSec > 0.05) {
+        if (layer.mediaLoop) {
+            targetSec = std::fmod(targetSec, dec.durationSec);
+            if (targetSec < 0.0) targetSec += dec.durationSec;
+        }
+        else {
+            targetSec = std::min(targetSec, std::max(0.0, dec.durationSec - frameStepSec));
+        }
+    }
+
+    auto openAndReadFirstFrame = [&](double seekSec) -> bool {
+        dec.ClosePipe();
+        char cmd[2048];
+        snprintf(cmd, sizeof(cmd),
+            "ffmpeg -v error -ss %.4f -i \"%s\" -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -vf vflip -an -",
+            std::max(0.0, seekSec), dec.path.c_str());
+        dec.pipe = OpenHiddenPipe(cmd, "rb", &dec.hProc);
+        if (!dec.pipe) return false;
+        size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
+        size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
+        if (got == fBytes) {
+            dec.pipeCurrentSec = seekSec;
+            dec.hasUploadedFrame = true;
+            glBindTexture(GL_TEXTURE_2D, dec.tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
+            return true;
+        }
+        dec.ClosePipe();
+        return false;
+    };
+
+    double maxForwardJump = isOfflineExport ? 0.35 : 0.65;
+    bool needSeek = (!dec.pipe) || (!dec.hasUploadedFrame)
+        || (targetSec < dec.pipeCurrentSec - frameStepSec * 1.25)
+        || (targetSec > dec.pipeCurrentSec + maxForwardJump);
+
+    if (needSeek) {
+        openAndReadFirstFrame(targetSec);
+        dec.lastTargetSec = targetSec;
+        return dec.tex;
+    }
+
+    if (targetSec >= dec.pipeCurrentSec + frameStepSec * 0.55) {
+        size_t fBytes = (size_t)dec.width * (size_t)dec.height * 3;
+        int maxReads = isOfflineExport ? 24 : 8;
+        int reads = 0;
+        bool gotNew = false;
+        while (reads < maxReads && dec.pipe && dec.pipeCurrentSec + frameStepSec * 0.55 <= targetSec) {
+            size_t got = fread(dec.frameBuf.data(), 1, fBytes, dec.pipe);
+            if (got == fBytes) {
+                dec.pipeCurrentSec += frameStepSec;
+                gotNew = true;
+                ++reads;
+            }
+            else {
+                dec.ClosePipe();
+                if (layer.mediaLoop) {
+                    openAndReadFirstFrame(targetSec);
+                    gotNew = false;
+                }
+                break;
+            }
+        }
+        if (gotNew) {
+            dec.hasUploadedFrame = true;
+            glBindTexture(GL_TEXTURE_2D, dec.tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dec.width, dec.height, GL_RGB, GL_UNSIGNED_BYTE, dec.frameBuf.data());
+        }
+    }
+    dec.lastTargetSec = targetSec;
+    return dec.tex;
+}
+
+inline void ReleaseVideoDecoderForLayer(int layerId) {
+    auto it = g_MediaAssetCache.videoDecoders.find(layerId);
+    if (it != g_MediaAssetCache.videoDecoders.end()) {
+        if (it->second) it->second->DestroyAll();
+        g_MediaAssetCache.videoDecoders.erase(it);
+    }
+}
+
+inline void ShutdownMediaAssetCache() {
+    for (auto& kv : g_MediaAssetCache.videoDecoders) {
+        if (kv.second) kv.second->DestroyAll();
+    }
+    g_MediaAssetCache.videoDecoders.clear();
+    for (auto& kv : g_MediaAssetCache.images) {
+        if (kv.second.tex != 0) {
+            glDeleteTextures(1, &kv.second.tex);
+            kv.second.tex = 0;
+        }
+    }
+    g_MediaAssetCache.images.clear();
+    g_MediaAssetCache.videoMeta.clear();
+}
+
 inline void UnloadLayerMapImage() {
     if (layerMapTexture != 0) {
         glDeleteTextures(1, &layerMapTexture);
@@ -1518,37 +1799,39 @@ inline void UnloadLayerMapImage() {
     layerMapTexW = 0;
     layerMapTexH = 0;
     u_lmap_custom_path = "";
+    u_lmap_slots[0].customPath = "";
 }
 
-inline bool LoadLayerMapImage(const std::string& path, bool switchMode = true) {
+inline bool LoadLayerMapImage(const std::string& path, bool switchMode = true, int slotIdx = -1) {
     if (path.empty()) return false;
-    int w = 0, h = 0, nrChannels = 0;
-    stbi_set_flip_vertically_on_load(true);
-    unsigned char* data = stbi_load(path.c_str(), &w, &h, &nrChannels, 4);
-    if (!data || w <= 0 || h <= 0) {
+    int targetSlot = (slotIdx >= 0 && slotIdx < MAX_LMAP_SLOTS) ? slotIdx : std::clamp(u_lmap_active_slot_tab, 0, MAX_LMAP_SLOTS - 1);
+    int w = 0, h = 0;
+    GLuint cachedTex = AcquireCachedImageTexture(path, w, h);
+    if (cachedTex == 0 || w <= 0 || h <= 0) {
         g_ErrorMessage = std::string(Tr("Layer Map 이미지를 불러올 수 없습니다:\n", "Failed to load Layer Map image:\n")) + path;
         g_ShowError = true;
         return false;
     }
-    if (layerMapTexture != 0) glDeleteTextures(1, &layerMapTexture);
-    glGenTextures(1, &layerMapTexture);
-    glBindTexture(GL_TEXTURE_2D, layerMapTexture);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-    stbi_image_free(data);
-    layerMapTexW = w;
-    layerMapTexH = h;
-    u_lmap_custom_path = path;
-    if (switchMode) u_lmap_source_mode = LMAP_CUSTOM_IMAGE;
-    if (!g_FormLayers.empty() && active_form_layer_idx >= 0 && active_form_layer_idx < (int)g_FormLayers.size()) {
-        g_FormLayers[active_form_layer_idx].lmapCustomPath = path;
-        if (switchMode) g_FormLayers[active_form_layer_idx].lmapSourceMode = LMAP_CUSTOM_IMAGE;
+
+    u_lmap_slots[targetSlot].customPath = path;
+    if (switchMode) u_lmap_slots[targetSlot].sourceMode = LMAP_CUSTOM_IMAGE;
+    if (targetSlot == 0) {
+        layerMapTexW = w;
+        layerMapTexH = h;
+        u_lmap_custom_path = path;
+        if (switchMode) u_lmap_source_mode = LMAP_CUSTOM_IMAGE;
     }
-    g_SaveStatusText = std::string(Tr("Layer Map 로드 완료: ", "Loaded Layer Map: ")) + GetShortFileName(path);
+    if (!g_FormLayers.empty() && active_form_layer_idx >= 0 && active_form_layer_idx < (int)g_FormLayers.size()) {
+        auto& activeL = g_FormLayers[active_form_layer_idx];
+        activeL.lmapSlots[targetSlot].customPath = path;
+        if (switchMode) activeL.lmapSlots[targetSlot].sourceMode = LMAP_CUSTOM_IMAGE;
+        if (targetSlot == 0) {
+            activeL.lmapCustomPath = path;
+            if (switchMode) activeL.lmapSourceMode = LMAP_CUSTOM_IMAGE;
+        }
+    }
+    const char* slotNames[3] = { "Slot A", "Slot B", "Slot C" };
+    g_SaveStatusText = std::string(Tr("Layer Map 로드 완료 (", "Loaded Layer Map (")) + slotNames[targetSlot] + "): " + GetShortFileName(path);
     g_SaveStatusTimer = 2.5f;
     return true;
 }
@@ -2163,7 +2446,16 @@ inline void SyncGlobalsToFormLayer(FormLayer& L) {
     L.trackMatteHideSource = u_track_matte_hide_source;
 
     L.precompSourceCompId = u_precomp_source_id;
-    L.lmapPrecompId = u_lmap_precomp_id;
+
+    // 다중 독립 3D 미디어 레이어(LAYER_MEDIA)
+    L.mediaPath = u_media_path;
+    L.mediaIsVideo = u_media_is_video;
+    L.mediaFitMode = u_media_fit_mode;
+    L.mediaUvMin[0] = u_media_uv_min[0]; L.mediaUvMin[1] = u_media_uv_min[1];
+    L.mediaUvMax[0] = u_media_uv_max[0]; L.mediaUvMax[1] = u_media_uv_max[1];
+    L.mediaTimeOffset = u_media_time_offset;
+    L.mediaLoop = u_media_loop;
+    L.mediaPlaybackSpeed = u_media_playback_speed;
 
     L.baseFormType = u_base_form_type;
     L.formParticlesX = u_form_particles_x; L.formParticlesY = u_form_particles_y; L.formParticlesZ = u_form_particles_z;
@@ -2195,29 +2487,57 @@ inline void SyncGlobalsToFormLayer(FormLayer& L) {
     g_QuickMap.colorStrength = u_qmap_color_strength;
     L.quickMap = g_QuickMap;
 
-    L.lmapSourceMode = u_lmap_source_mode;
-    L.lmapAxis = u_lmap_axis;
-    L.lmapCustomPath = u_lmap_custom_path;
+    // Slot A(0)와 기존 u_lmap_* 전역 미러(오토메이션 호환) 동기화
+    u_lmap_slots[0].uvScale = u_lmap_uv_scale;
+    u_lmap_slots[0].uvOffsetX = u_lmap_uv_offset_x;
+    u_lmap_slots[0].uvOffsetY = u_lmap_uv_offset_y;
+    u_lmap_slots[0].freezeTime = u_lmap_freeze_time;
+    u_lmap_source_mode = u_lmap_slots[0].sourceMode;
+    u_lmap_axis = u_lmap_slots[0].axis;
+    u_lmap_custom_path = u_lmap_slots[0].customPath;
+    u_lmap_precomp_id = u_lmap_slots[0].precompId;
+    u_lmap_time_mode = u_lmap_slots[0].timeMode;
+    u_lmap_invert_luma = u_lmap_slots[0].invertLuma;
+
+    for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+        L.lmapSlots[s] = u_lmap_slots[s];
+    }
+    L.lmapSourceMode = L.lmapSlots[0].sourceMode;
+    L.lmapAxis = L.lmapSlots[0].axis;
+    L.lmapCustomPath = L.lmapSlots[0].customPath;
+    L.lmapPrecompId = L.lmapSlots[0].precompId;
     L.lmapColorEn = u_lmap_color_en;
     L.lmapColorStrength = u_lmap_color_strength;
+    L.lmapColorSlotIdx = std::clamp(u_lmap_color_slot, 0, MAX_LMAP_SLOTS - 1);
+    L.lmapOpacityEn = u_lmap_opacity_en;
+    L.lmapOpacityStrength = u_lmap_opacity_strength;
+    L.lmapOpacityInvert = u_lmap_opacity_invert;
+    L.lmapOpacitySlotIdx = std::clamp(u_lmap_opacity_slot, 0, MAX_LMAP_SLOTS - 1);
     L.lmapSizeEn = u_lmap_size_en;
     L.lmapSizeStrength = u_lmap_size_strength;
+    L.lmapSizeSlotIdx = std::clamp(u_lmap_size_slot, 0, MAX_LMAP_SLOTS - 1);
     L.lmapDispEn = u_lmap_disp_en;
     L.lmapDispBipolar = u_lmap_disp_bipolar;
     L.lmapDispX = u_lmap_disp_x; L.lmapDispY = u_lmap_disp_y; L.lmapDispZ = u_lmap_disp_z;
+    L.lmapDispSlotIdx = std::clamp(u_lmap_disp_slot, 0, MAX_LMAP_SLOTS - 1);
     L.lmapFractalEn = u_lmap_fractal_en;
     L.lmapFractalStrength = u_lmap_fractal_strength;
+    L.lmapFractalSlotIdx = std::clamp(u_lmap_fractal_slot, 0, MAX_LMAP_SLOTS - 1);
+    L.lmapDisperseSlotIdx = std::clamp(u_lmap_disperse_slot, 0, MAX_LMAP_SLOTS - 1);
     L.lmapRotEn = u_lmap_rot_en;
     L.lmapRotStrength = u_lmap_rot_strength;
+    L.lmapRotSlotIdx = std::clamp(u_lmap_rot_slot, 0, MAX_LMAP_SLOTS - 1);
     L.lmapTwistEn = u_lmap_twist_en;
     L.lmapTwistStrength = u_lmap_twist_strength;
+    L.lmapTwistSlotIdx = std::clamp(u_lmap_twist_slot, 0, MAX_LMAP_SLOTS - 1);
     L.lmapAudioEn = u_lmap_audio_en;
     L.lmapAudioStrength = u_lmap_audio_strength;
-    L.lmapTimeMode = u_lmap_time_mode;
-    L.lmapFreezeTime = u_lmap_freeze_time;
-    L.lmapInvertLuma = u_lmap_invert_luma;
-    L.lmapUvScale = u_lmap_uv_scale;
-    L.lmapUvOffsetX = u_lmap_uv_offset_x; L.lmapUvOffsetY = u_lmap_uv_offset_y;
+    L.lmapAudioSlotIdx = std::clamp(u_lmap_audio_slot, 0, MAX_LMAP_SLOTS - 1);
+    L.lmapTimeMode = L.lmapSlots[0].timeMode;
+    L.lmapFreezeTime = L.lmapSlots[0].freezeTime;
+    L.lmapInvertLuma = L.lmapSlots[0].invertLuma;
+    L.lmapUvScale = L.lmapSlots[0].uvScale;
+    L.lmapUvOffsetX = L.lmapSlots[0].uvOffsetX; L.lmapUvOffsetY = L.lmapSlots[0].uvOffsetY;
 
     L.textContent = u_text_content;
     L.textFontName = u_text_font_name;
@@ -2316,7 +2636,15 @@ inline void SyncFormLayerToGlobals(const FormLayer& L) {
     u_track_matte_hide_source = L.trackMatteHideSource;
 
     u_precomp_source_id = L.precompSourceCompId;
-    u_lmap_precomp_id = L.lmapPrecompId;
+    u_lmap_precomp_id = L.lmapSlots[0].precompId;
+    u_media_path = L.mediaPath;
+    u_media_is_video = L.mediaIsVideo;
+    u_media_fit_mode = L.mediaFitMode;
+    u_media_uv_min[0] = L.mediaUvMin[0]; u_media_uv_min[1] = L.mediaUvMin[1];
+    u_media_uv_max[0] = L.mediaUvMax[0]; u_media_uv_max[1] = L.mediaUvMax[1];
+    u_media_time_offset = L.mediaTimeOffset;
+    u_media_loop = L.mediaLoop;
+    u_media_playback_speed = L.mediaPlaybackSpeed;
     SyncActiveEffectMirrorsFromLayer(L);
 
     u_base_form_type = L.baseFormType;
@@ -2349,29 +2677,45 @@ inline void SyncFormLayerToGlobals(const FormLayer& L) {
     g_QuickMap = L.quickMap;
     u_qmap_color_strength = L.quickMap.colorStrength;
 
-    u_lmap_source_mode = L.lmapSourceMode;
-    u_lmap_axis = L.lmapAxis;
-    u_lmap_custom_path = L.lmapCustomPath;
+    for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+        u_lmap_slots[s] = L.lmapSlots[s];
+    }
+    u_lmap_source_mode = L.lmapSlots[0].sourceMode;
+    u_lmap_axis = L.lmapSlots[0].axis;
+    u_lmap_custom_path = L.lmapSlots[0].customPath;
+    u_lmap_precomp_id = L.lmapSlots[0].precompId;
     u_lmap_color_en = L.lmapColorEn;
     u_lmap_color_strength = L.lmapColorStrength;
+    u_lmap_color_slot = std::clamp(L.lmapColorSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+    u_lmap_opacity_en = L.lmapOpacityEn;
+    u_lmap_opacity_strength = L.lmapOpacityStrength;
+    u_lmap_opacity_invert = L.lmapOpacityInvert;
+    u_lmap_opacity_slot = std::clamp(L.lmapOpacitySlotIdx, 0, MAX_LMAP_SLOTS - 1);
     u_lmap_size_en = L.lmapSizeEn;
     u_lmap_size_strength = L.lmapSizeStrength;
+    u_lmap_size_slot = std::clamp(L.lmapSizeSlotIdx, 0, MAX_LMAP_SLOTS - 1);
     u_lmap_disp_en = L.lmapDispEn;
     u_lmap_disp_bipolar = L.lmapDispBipolar;
     u_lmap_disp_x = L.lmapDispX; u_lmap_disp_y = L.lmapDispY; u_lmap_disp_z = L.lmapDispZ;
+    u_lmap_disp_slot = std::clamp(L.lmapDispSlotIdx, 0, MAX_LMAP_SLOTS - 1);
     u_lmap_fractal_en = L.lmapFractalEn;
     u_lmap_fractal_strength = L.lmapFractalStrength;
+    u_lmap_fractal_slot = std::clamp(L.lmapFractalSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+    u_lmap_disperse_slot = std::clamp(L.lmapDisperseSlotIdx, 0, MAX_LMAP_SLOTS - 1);
     u_lmap_rot_en = L.lmapRotEn;
     u_lmap_rot_strength = L.lmapRotStrength;
+    u_lmap_rot_slot = std::clamp(L.lmapRotSlotIdx, 0, MAX_LMAP_SLOTS - 1);
     u_lmap_twist_en = L.lmapTwistEn;
     u_lmap_twist_strength = L.lmapTwistStrength;
+    u_lmap_twist_slot = std::clamp(L.lmapTwistSlotIdx, 0, MAX_LMAP_SLOTS - 1);
     u_lmap_audio_en = L.lmapAudioEn;
     u_lmap_audio_strength = L.lmapAudioStrength;
-    u_lmap_time_mode = L.lmapTimeMode;
-    u_lmap_freeze_time = L.lmapFreezeTime;
-    u_lmap_invert_luma = L.lmapInvertLuma;
-    u_lmap_uv_scale = L.lmapUvScale;
-    u_lmap_uv_offset_x = L.lmapUvOffsetX; u_lmap_uv_offset_y = L.lmapUvOffsetY;
+    u_lmap_audio_slot = std::clamp(L.lmapAudioSlotIdx, 0, MAX_LMAP_SLOTS - 1);
+    u_lmap_time_mode = L.lmapSlots[0].timeMode;
+    u_lmap_freeze_time = L.lmapSlots[0].freezeTime;
+    u_lmap_invert_luma = L.lmapSlots[0].invertLuma;
+    u_lmap_uv_scale = L.lmapSlots[0].uvScale;
+    u_lmap_uv_offset_x = L.lmapSlots[0].uvOffsetX; u_lmap_uv_offset_y = L.lmapSlots[0].uvOffsetY;
 
     u_text_content = L.textContent;
     u_text_font_name = L.textFontName;
@@ -2559,6 +2903,14 @@ inline void CleanupSingleFormLayerGpuCache(FormLayerGpuCache& c) {
     if (c.textTex != 0) { glDeleteTextures(1, &c.textTex); c.textTex = 0; }
     if (c.quickMapLutTex != 0) { glDeleteTextures(1, &c.quickMapLutTex); c.quickMapLutTex = 0; }
     if (c.lmapFreezeTex != 0) { glDeleteTextures(1, &c.lmapFreezeTex); c.lmapFreezeTex = 0; }
+    for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+        if (c.slotLmapTex[s] != 0) { glDeleteTextures(1, &c.slotLmapTex[s]); c.slotLmapTex[s] = 0; }
+        if (c.slotFreezeTex[s] != 0) { glDeleteTextures(1, &c.slotFreezeTex[s]); c.slotFreezeTex[s] = 0; }
+        c.slotLmapW[s] = c.slotLmapH[s] = 0;
+        c.slotLoadedLmapPath[s].clear();
+        c.slotFreezePath[s].clear();
+        c.slotFreezeTime[s] = -999.0f;
+    }
     c.lastQuickMapRev = 0;
     c.velocityInitialized = false;
     c.lastBaseFormType = -1;
@@ -2868,7 +3220,7 @@ inline void AddNewSceneLayer(int layerType) {
 
     FormLayer nl;
     nl.layerId = g_NextLayerId++;
-    nl.layerType = std::clamp(layerType, (int)LAYER_FORM, (int)LAYER_PRECOMP);
+    nl.layerType = std::clamp(layerType, (int)LAYER_FORM, (int)LAYER_MEDIA);
 
     int typeCount = 0;
     for (const auto& existing : g_FormLayers) {
@@ -2931,10 +3283,17 @@ inline void AddNewSceneLayer(int layerType) {
         }
         nl.precompSourceCompId = foundCompId;
     }
+    else if (nl.layerType == LAYER_MEDIA) {
+        nl.name = "Media Layer " + std::to_string(typeCount + 1);
+        nl.blendMode = LAYER_BLEND_ALPHA;
+        nl.mediaFitMode = MEDIA_FIT_CONTAIN;
+        nl.mediaLoop = true;
+        nl.mediaPlaybackSpeed = 1.0f;
+    }
 
     g_FormLayers.push_back(nl);
     active_form_layer_idx = (int)g_FormLayers.size() - 1;
-    // Part 2-1: 새 시각 레이어 생성 시 타임라인 빈 트랙에 기본 1칸 길이의 CLIP_LAYER 자동 배치
+    // Part 2-1: 새 시각 레이어 생성 시 타임라인 빈 트랙에 기본 1칸 길이의 클립 자동 배치
     if (nl.layerType != LAYER_NULL) {
         int curCompId = g_Compositions[g_ActiveCompIdx].compId;
         CreateLayerClipOnTimeline(g_FormLayers[active_form_layer_idx], curCompId, -1, false);
@@ -2945,8 +3304,136 @@ inline void AddNewSceneLayer(int layerType) {
     RecordUndoHistoryIfChanged();
 }
 
+inline int CreateMediaSceneLayerFromPath(const std::string& path, bool isVideo, int preferredTrack = -1, bool insertAtBottom = false) {
+    if (path.empty()) return -1;
+    EnsureCompositionsInitialized();
+    EnsureActiveFormLayerValid();
+    EnsureSceneLayerIdsValid();
+    if ((int)g_FormLayers.size() >= MAX_FORM_LAYERS) {
+        g_ErrorMessage = Tr("최대 씬 레이어 수(12개)에 도달했습니다. 기존 레이어를 삭제한 뒤 미디어를 추가해 주세요.",
+            "Maximum scene layer count (12) reached. Delete a layer before importing more media.");
+        g_ShowError = true;
+        return -1;
+    }
+
+    int mw = 0, mh = 0;
+    float mediaDurSec = -1.0f;
+    if (isVideo) {
+        VideoMetaInfo meta;
+        if (!ProbeVideoFileMetadata(path, meta)) {
+            g_ErrorMessage = Tr("비디오 정보를 읽을 수 없습니다 (FFmpeg / ffprobe 설치를 확인해 주세요).",
+                "Failed to read video metadata (please check FFmpeg / ffprobe installation).");
+            g_ShowError = true;
+            return -1;
+        }
+        mw = meta.width; mh = meta.height;
+        mediaDurSec = (float)std::max(0.5, meta.durationSec);
+    }
+    else {
+        GLuint tex = AcquireCachedImageTexture(path, mw, mh);
+        if (tex == 0 || mw <= 0 || mh <= 0) {
+            g_ErrorMessage = std::string(Tr("이미지 파일을 불러올 수 없습니다:\n", "Failed to load image file:\n")) + path;
+            g_ShowError = true;
+            return -1;
+        }
+        mediaDurSec = GetDefaultNewClipDurationSec();
+    }
+
+    SyncGlobalsToFormLayer(g_FormLayers[active_form_layer_idx]);
+
+    FormLayer nl;
+    nl.layerId = g_NextLayerId++;
+    nl.layerType = LAYER_MEDIA;
+    nl.name = GetShortFileName(path);
+    nl.visible = true;
+    nl.blendMode = LAYER_BLEND_ALPHA;
+    nl.mediaPath = path;
+    nl.mediaIsVideo = isVideo;
+    nl.mediaFitMode = MEDIA_FIT_CONTAIN;
+    nl.mediaUvMin[0] = 0.0f; nl.mediaUvMin[1] = 0.0f;
+    nl.mediaUvMax[0] = 1.0f; nl.mediaUvMax[1] = 1.0f;
+    nl.mediaTimeOffset = 0.0f;
+    nl.mediaLoop = true;
+    nl.mediaPlaybackSpeed = 1.0f;
+    nl.solidWidth = (float)mw;
+    nl.solidHeight = (float)mh;
+
+    if (insertAtBottom) {
+        g_FormLayers.insert(g_FormLayers.begin(), nl);
+        for (int i = MAX_FORM_LAYERS - 1; i > 0; --i) {
+            std::swap(g_CompLayerGpu[g_ActiveCompIdx][i], g_CompLayerGpu[g_ActiveCompIdx][i - 1]);
+        }
+        active_form_layer_idx = 0;
+    }
+    else {
+        g_FormLayers.push_back(nl);
+        active_form_layer_idx = (int)g_FormLayers.size() - 1;
+    }
+
+    int curCompId = g_Compositions[g_ActiveCompIdx].compId;
+    CreateLayerClipOnTimeline(g_FormLayers[active_form_layer_idx], curCompId, preferredTrack, insertAtBottom, mediaDurSec);
+    SyncActiveCompFromGlobals();
+    SyncFormLayerToGlobals(g_FormLayers[active_form_layer_idx]);
+    RecordUndoHistoryIfChanged();
+    g_SaveStatusText = std::string(Tr("3D 미디어 레이어 추가: ", "Added 3D Media Layer: ")) + nl.name;
+    g_SaveStatusTimer = 2.8f;
+    return nl.layerId;
+}
+
+inline bool ReplaceActiveMediaLayerFile(const std::string& path) {
+    if (path.empty()) return false;
+    EnsureActiveFormLayerValid();
+    FormLayer& activeL = g_FormLayers[active_form_layer_idx];
+    if (activeL.layerType != LAYER_MEDIA) return false;
+    bool isVid = IsVideoFileExtension(path);
+    int mw = 0, mh = 0;
+    float newDur = -1.0f;
+    if (isVid) {
+        VideoMetaInfo meta;
+        if (!ProbeVideoFileMetadata(path, meta)) {
+            g_ErrorMessage = Tr("비디오 정보를 읽을 수 없습니다 (FFmpeg / ffprobe 설치를 확인해 주세요).",
+                "Failed to read video metadata (please check FFmpeg / ffprobe installation).");
+            g_ShowError = true;
+            return false;
+        }
+        mw = meta.width; mh = meta.height;
+        newDur = (float)std::max(0.5, meta.durationSec);
+    }
+    else {
+        GLuint tex = AcquireCachedImageTexture(path, mw, mh);
+        if (tex == 0) {
+            g_ErrorMessage = std::string(Tr("이미지 파일을 불러올 수 없습니다:\n", "Failed to load image file:\n")) + path;
+            g_ShowError = true;
+            return false;
+        }
+    }
+
+    ReleaseVideoDecoderForLayer(activeL.layerId);
+    activeL.mediaPath = path;
+    activeL.mediaIsVideo = isVid;
+    activeL.name = GetShortFileName(path);
+    activeL.solidWidth = (float)mw;
+    activeL.solidHeight = (float)mh;
+    activeL.mediaUvMin[0] = 0.0f; activeL.mediaUvMin[1] = 0.0f;
+    activeL.mediaUvMax[0] = 1.0f; activeL.mediaUvMax[1] = 1.0f;
+
+    int curCompId = g_Compositions[g_ActiveCompIdx].compId;
+    for (auto& c : g_PlaylistClips) {
+        if (c.linkedLayerId == activeL.layerId && c.linkedCompId == curCompId) {
+            c.clipType = isVid ? CLIP_VIDEO : CLIP_IMAGE;
+            c.mediaPath = path;
+            c.name = activeL.name;
+            if (isVid && newDur > 0.1f) c.durationSec = newDur;
+        }
+    }
+    SyncFormLayerToGlobals(activeL);
+    SyncActiveCompFromGlobals();
+    RecordUndoHistoryIfChanged();
+    return true;
+}
+
 inline void SelectSceneLayerForClip(const PlaylistClip& clip) {
-    if (clip.clipType != CLIP_LAYER || clip.linkedLayerId <= 0) return;
+    if ((clip.clipType != CLIP_LAYER && clip.clipType != CLIP_IMAGE && clip.clipType != CLIP_VIDEO) || clip.linkedLayerId <= 0) return;
     EnsureCompositionsInitialized();
     int targetCompIdx = FindCompositionIndexById(clip.linkedCompId);
     if (targetCompIdx >= 0 && targetCompIdx != g_ActiveCompIdx) {
@@ -3030,13 +3517,18 @@ inline void DeleteActiveFormLayer() {
     for (auto& L : g_FormLayers) {
         if (L.parentLayerId == deletedId) L.parentLayerId = -1;
         if (L.trackMatteSourceLayerId == deletedId) L.trackMatteSourceLayerId = -1;
+        for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+            if (L.lmapSlots[s].mediaLayerId == deletedId) L.lmapSlots[s].mediaLayerId = -1;
+        }
     }
+    ReleaseVideoDecoderForLayer(deletedId);
     if (u_cam_parent_layer_id == deletedId) u_cam_parent_layer_id = -1;
     int delCompId = g_Compositions[g_ActiveCompIdx].compId;
     g_PlaylistClips.erase(
         std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
             [&](const PlaylistClip& c) {
-                return (c.clipType == CLIP_LAYER && c.linkedLayerId == deletedId && c.linkedCompId == delCompId);
+                return ((c.clipType == CLIP_LAYER || c.clipType == CLIP_IMAGE || c.clipType == CLIP_VIDEO)
+                    && c.linkedLayerId == deletedId && c.linkedCompId == delCompId);
             }),
         g_PlaylistClips.end());
     SyncAudioPlaybackSpans();
@@ -3223,33 +3715,41 @@ inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormL
         cache.velocityInitialized = false;
     }
 
-    // 3) 레이어별 Custom Layer Map 텍스처
-    if (L.lmapSourceMode == LMAP_CUSTOM_IMAGE && !L.lmapCustomPath.empty()) {
-        if (cache.loadedLmapPath != L.lmapCustomPath || cache.lmapTex == 0) {
-            cache.loadedLmapPath = L.lmapCustomPath;
-            int w = 0, h = 0, ch = 0;
-            stbi_set_flip_vertically_on_load(true);
-            unsigned char* data = stbi_load(L.lmapCustomPath.c_str(), &w, &h, &ch, 4);
-            if (data && w > 0 && h > 0) {
-                if (cache.lmapTex == 0) glGenTextures(1, &cache.lmapTex);
-                glBindTexture(GL_TEXTURE_2D, cache.lmapTex);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-                stbi_image_free(data);
-                cache.lmapW = w; cache.lmapH = h;
-            }
-            else if (data) {
-                stbi_image_free(data);
+    // 3) 레이어별 독립 3슬롯(A/B/C) Custom Layer Map 이미지 캐시
+    bool anySlotUsesBuiltinText = false;
+    for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+        const LayerMapSlot& sl = L.lmapSlots[s];
+        if (sl.sourceMode == LMAP_BUILTIN_TEXT) {
+            anySlotUsesBuiltinText = true;
+        }
+        if (sl.sourceMode == LMAP_CUSTOM_IMAGE && !sl.customPath.empty()) {
+            if (cache.slotLoadedLmapPath[s] != sl.customPath || cache.slotLmapTex[s] == 0) {
+                cache.slotLoadedLmapPath[s] = sl.customPath;
+                int w = 0, h = 0, ch = 0;
+                stbi_set_flip_vertically_on_load(true);
+                unsigned char* data = stbi_load(sl.customPath.c_str(), &w, &h, &ch, 4);
+                if (data && w > 0 && h > 0) {
+                    if (cache.slotLmapTex[s] == 0) glGenTextures(1, &cache.slotLmapTex[s]);
+                    glBindTexture(GL_TEXTURE_2D, cache.slotLmapTex[s]);
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+                    stbi_image_free(data);
+                    cache.slotLmapW[s] = w; cache.slotLmapH[s] = h;
+                    if (s == 0) { cache.lmapW = w; cache.lmapH = h; }
+                }
+                else if (data) {
+                    stbi_image_free(data);
+                }
             }
         }
     }
 
-    // 4) 레이어별 Built-in Text 텍스처 (Dirty Diff 캐싱)
-    if (L.lmapSourceMode == LMAP_BUILTIN_TEXT) {
+    // 4) 레이어별 Built-in Text 텍스처 (어느 슬롯이든 Built-in Text 사용 시 Dirty Diff 캐싱)
+    if (anySlotUsesBuiltinText || L.lmapSourceMode == LMAP_BUILTIN_TEXT) {
         bool textChanged = (cache.textTex == 0)
             || (cache.lastText != L.textContent)
             || (cache.lastFont != L.textFontName)
@@ -3304,12 +3804,33 @@ inline void EnsureFormLayerGpuReadyForComp(int compIdx, int slotIdx, const FormL
         cache.lastQuickMapRev = L.quickMap.revision;
     }
 
-    // 7) 레이어별 Layer Maps 비디오 Freeze Frame 캐시 (LMAP_TIME_FREEZE 모드일 때만 1회 추출)
-    if (L.lmapSourceMode == LMAP_TIMELINE_MEDIA && L.lmapTimeMode == LMAP_TIME_FREEZE && useBgVideo && !loadedBgVideoPath.empty() && bgVideoW > 0 && bgVideoH > 0) {
-        if (cache.lmapFreezeTex == 0 || cache.loadedFreezeVideoPath != loadedBgVideoPath || std::abs(cache.loadedFreezeTime - L.lmapFreezeTime) > 0.04f) {
-            if (ExtractVideoFreezeFrameToTexture(cache.lmapFreezeTex, loadedBgVideoPath, bgVideoW, bgVideoH, L.lmapFreezeTime)) {
-                cache.loadedFreezeVideoPath = loadedBgVideoPath;
-                cache.loadedFreezeTime = L.lmapFreezeTime;
+    // 7) 레이어별 3슬롯 Layer Maps 비디오 Freeze Frame 캐시 (LMAP_TIME_FREEZE 모드일 때만 1회 추출)
+    const std::vector<FormLayer>& compLayerList = (compIdx == g_ActiveCompIdx) ? g_FormLayers : g_Compositions[compIdx].layers;
+    for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+        const LayerMapSlot& sl = L.lmapSlots[s];
+        if (sl.sourceMode == LMAP_TIMELINE_MEDIA && sl.timeMode == LMAP_TIME_FREEZE) {
+            std::string freezeVidPath = "";
+            int fvW = 0, fvH = 0;
+            // 지정 LAYER_MEDIA 또는 첫 번째 비디오 LAYER_MEDIA 검색
+            for (const auto& ml : compLayerList) {
+                if (ml.layerType != LAYER_MEDIA || !ml.mediaIsVideo || ml.mediaPath.empty()) continue;
+                if (sl.mediaLayerId > 0 && ml.layerId != sl.mediaLayerId) continue;
+                VideoMetaInfo vm;
+                if (ProbeVideoFileMetadata(ml.mediaPath, vm)) {
+                    freezeVidPath = ml.mediaPath; fvW = vm.width; fvH = vm.height;
+                    break;
+                }
+            }
+            if (freezeVidPath.empty() && useBgVideo && !loadedBgVideoPath.empty() && bgVideoW > 0 && bgVideoH > 0) {
+                freezeVidPath = loadedBgVideoPath; fvW = bgVideoW; fvH = bgVideoH;
+            }
+            if (!freezeVidPath.empty() && fvW > 0 && fvH > 0) {
+                if (cache.slotFreezeTex[s] == 0 || cache.slotFreezePath[s] != freezeVidPath || std::abs(cache.slotFreezeTime[s] - sl.freezeTime) > 0.04f) {
+                    if (ExtractVideoFreezeFrameToTexture(cache.slotFreezeTex[s], freezeVidPath, fvW, fvH, sl.freezeTime)) {
+                        cache.slotFreezePath[s] = freezeVidPath;
+                        cache.slotFreezeTime[s] = sl.freezeTime;
+                    }
+                }
             }
         }
     }
@@ -3329,6 +3850,7 @@ inline void CleanupAllFormLayerGpuCaches() {
         }
     }
     CleanupStage10FBOs();
+    ShutdownMediaAssetCache();
 }
 
 // Part B-1: 트랙 삭제/삽입 후 기본 자동 이름("Track N" / "트랙 N")을 1번부터 빈틈없이 연속 재정렬 (사용자 커스텀 이름은 보존)
@@ -4300,24 +4822,7 @@ inline void UnloadBackgroundImage() {
 
 inline void LoadBackgroundImage(std::string path, int preferredTrack = -1) {
     if (path.empty()) return;
-    UnloadBackgroundImage();
-    int w, h, nrChannels; stbi_set_flip_vertically_on_load(true);
-    unsigned char* data = stbi_load(path.c_str(), &w, &h, &nrChannels, 0);
-    if (data) {
-        loaded_bg_w = w; loaded_bg_h = h;
-        glGenTextures(1, &bgTexture); glBindTexture(GL_TEXTURE_2D, bgTexture);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        GLenum format = (nrChannels == 4) ? GL_RGBA : (nrChannels == 3 ? GL_RGB : GL_RED);
-        glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, format, GL_UNSIGNED_BYTE, data);
-        glGenerateMipmap(GL_TEXTURE_2D); stbi_image_free(data);
-        useBgImage = true; loadedBgPath = path;
-
-        SyncMediaClipToTimeline(CLIP_IMAGE, GetShortFileName(path), path, GetDefaultNewClipDurationSec(), preferredTrack);
-    }
+    CreateMediaSceneLayerFromPath(path, false, preferredTrack, false);
 }
 
 inline void BgVideoDecodeThread() {
@@ -4333,39 +4838,7 @@ inline void BgVideoDecodeThread() {
 
 inline void LoadBackgroundVideo(std::string path, int preferredTrack = -1) {
     if (path.empty()) return;
-    UnloadBackgroundImage();
-    bgVideoW = 0; bgVideoH = 0;
-    char probeCmd[2048];
-    snprintf(probeCmd, sizeof(probeCmd), "ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 \"%s\"", path.c_str());
-    FILE* probePipe = OpenHiddenPipe(probeCmd, "r");
-    if (probePipe) {
-        char result[128] = { 0 };
-        if (fgets(result, sizeof(result), probePipe) && sscanf(result, "%dx%d", &bgVideoW, &bgVideoH) == 2) {
-            loaded_bg_w = bgVideoW; loaded_bg_h = bgVideoH;
-        }
-        fclose(probePipe);
-    }
-    if (bgVideoW <= 0 || bgVideoH <= 0) {
-        g_ErrorMessage = Tr("비디오 해상도를 읽을 수 없습니다 (FFmpeg / ffprobe 설치를 확인해 주세요).",
-            "Failed to read video resolution (please check FFmpeg / ffprobe installation).");
-        g_ShowError = true;
-        return;
-    }
-    char cmd[2048];
-    snprintf(cmd, sizeof(cmd), "ffmpeg -v error -stream_loop -1 -i \"%s\" -f image2pipe -pix_fmt rgb24 -vcodec rawvideo -vf vflip -an -", path.c_str());
-    bgVideoPipe = OpenHiddenPipe(cmd, "rb", &hBgVideoProcess);
-    if (bgVideoPipe) {
-        bgVideoBuffer = new uint8_t[(size_t)bgVideoW * (size_t)bgVideoH * 3];
-        glGenTextures(1, &bgTexture); glBindTexture(GL_TEXTURE_2D, bgTexture);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, bgVideoW, bgVideoH, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        loadedBgVideoPath = path; useBgImage = true; useBgVideo = true; stopBgVideoThread = false; bgVideoFrameReady = false;
-        bgVideoThread = std::thread(BgVideoDecodeThread);
-
-        SyncMediaClipToTimeline(CLIP_VIDEO, GetShortFileName(path), path, std::max(16.0f, mediaDurationSec), preferredTrack);
-    }
+    CreateMediaSceneLayerFromPath(path, true, preferredTrack, false);
 }
 
 inline float SoftLimitAudioSample(float x);
@@ -6202,7 +6675,19 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "MatteSrc = " << L.trackMatteSourceLayerId << "\n";
     f << p << "MatteHide = " << (L.trackMatteHideSource ? 1 : 0) << "\n";
     f << p << "PreCompId = " << L.precompSourceCompId << "\n";
-    f << p << "LMPreCompId = " << L.lmapPrecompId << "\n";
+    f << p << "LMPreCompId = " << L.lmapSlots[0].precompId << "\n";
+    // Part A: LAYER_MEDIA
+    f << p << "MedPath = " << EscapeSingleLineText(L.mediaPath) << "\n";
+    f << p << "MedVid = " << (L.mediaIsVideo ? 1 : 0) << "\n";
+    f << p << "MedFit = " << L.mediaFitMode << "\n";
+    f << p << "MedUvMinX = " << L.mediaUvMin[0] << "\n";
+    f << p << "MedUvMinY = " << L.mediaUvMin[1] << "\n";
+    f << p << "MedUvMaxX = " << L.mediaUvMax[0] << "\n";
+    f << p << "MedUvMaxY = " << L.mediaUvMax[1] << "\n";
+    f << p << "MedOff = " << L.mediaTimeOffset << "\n";
+    f << p << "MedLoop = " << (L.mediaLoop ? 1 : 0) << "\n";
+    f << p << "MedSpd = " << L.mediaPlaybackSpeed << "\n";
+    f << p << "TlBound = " << (L.hasTimelineClipBound ? 1 : 0) << "\n";
     f << p << "FXCount = " << L.effects.size() << "\n";
     for (size_t fi = 0; fi < L.effects.size(); ++fi) {
         const LayerEffect& fx = L.effects[fi];
@@ -6272,31 +6757,57 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "QmColStops = " << SerializeQuickMapColorStopsStr(L.quickMap.colorStops) << "\n";
 
     f << p << "LmSrc = " << L.lmapSourceMode << "\n";
-    f << p << "LmAx = " << L.lmapAxis << "\n";
-    f << p << "LmPath = " << EscapeSingleLineText(L.lmapCustomPath) << "\n";
+    f << p << "LmAx = " << L.lmapSlots[0].axis << "\n";
+    f << p << "LmPath = " << EscapeSingleLineText(L.lmapSlots[0].customPath) << "\n";
     f << p << "LmColEn = " << (L.lmapColorEn ? 1 : 0) << "\n";
     f << p << "LmColStr = " << L.lmapColorStrength << "\n";
+    f << p << "LmColSl = " << L.lmapColorSlotIdx << "\n";
+    f << p << "LmOpEn = " << (L.lmapOpacityEn ? 1 : 0) << "\n";
+    f << p << "LmOpStr = " << L.lmapOpacityStrength << "\n";
+    f << p << "LmOpInv = " << (L.lmapOpacityInvert ? 1 : 0) << "\n";
+    f << p << "LmOpSl = " << L.lmapOpacitySlotIdx << "\n";
     f << p << "LmSzEn = " << (L.lmapSizeEn ? 1 : 0) << "\n";
     f << p << "LmSzStr = " << L.lmapSizeStrength << "\n";
+    f << p << "LmSzSl = " << L.lmapSizeSlotIdx << "\n";
     f << p << "LmDpEn = " << (L.lmapDispEn ? 1 : 0) << "\n";
     f << p << "LmDpBip = " << (L.lmapDispBipolar ? 1 : 0) << "\n";
     f << p << "LmDpX = " << L.lmapDispX << "\n";
     f << p << "LmDpY = " << L.lmapDispY << "\n";
     f << p << "LmDpZ = " << L.lmapDispZ << "\n";
+    f << p << "LmDpSl = " << L.lmapDispSlotIdx << "\n";
     f << p << "LmFrEn = " << (L.lmapFractalEn ? 1 : 0) << "\n";
     f << p << "LmFrStr = " << L.lmapFractalStrength << "\n";
+    f << p << "LmFrSl = " << L.lmapFractalSlotIdx << "\n";
+    f << p << "LmDispSl = " << L.lmapDisperseSlotIdx << "\n";
     f << p << "LmRotEn = " << (L.lmapRotEn ? 1 : 0) << "\n";
     f << p << "LmRotStr = " << L.lmapRotStrength << "\n";
+    f << p << "LmRotSl = " << L.lmapRotSlotIdx << "\n";
     f << p << "LmTwEn = " << (L.lmapTwistEn ? 1 : 0) << "\n";
     f << p << "LmTwStr = " << L.lmapTwistStrength << "\n";
+    f << p << "LmTwSl = " << L.lmapTwistSlotIdx << "\n";
     f << p << "LmAudEn = " << (L.lmapAudioEn ? 1 : 0) << "\n";
     f << p << "LmAudStr = " << L.lmapAudioStrength << "\n";
-    f << p << "LmTimeMode = " << L.lmapTimeMode << "\n";
-    f << p << "LmFreezeT = " << L.lmapFreezeTime << "\n";
-    f << p << "LmInv = " << (L.lmapInvertLuma ? 1 : 0) << "\n";
-    f << p << "LmUvSc = " << L.lmapUvScale << "\n";
-    f << p << "LmUvOx = " << L.lmapUvOffsetX << "\n";
-    f << p << "LmUvOy = " << L.lmapUvOffsetY << "\n";
+    f << p << "LmAudSl = " << L.lmapAudioSlotIdx << "\n";
+    f << p << "LmTimeMode = " << L.lmapSlots[0].timeMode << "\n";
+    f << p << "LmFreezeT = " << L.lmapSlots[0].freezeTime << "\n";
+    f << p << "LmInv = " << (L.lmapSlots[0].invertLuma ? 1 : 0) << "\n";
+    f << p << "LmUvSc = " << L.lmapSlots[0].uvScale << "\n";
+    f << p << "LmUvOx = " << L.lmapSlots[0].uvOffsetX << "\n";
+    f << p << "LmUvOy = " << L.lmapSlots[0].uvOffsetY << "\n";
+    for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+        const LayerMapSlot& sl = L.lmapSlots[s];
+        f << p << "LmS" << s << "_Src = " << sl.sourceMode << "\n";
+        f << p << "LmS" << s << "_MedId = " << sl.mediaLayerId << "\n";
+        f << p << "LmS" << s << "_PcId = " << sl.precompId << "\n";
+        f << p << "LmS" << s << "_Path = " << EscapeSingleLineText(sl.customPath) << "\n";
+        f << p << "LmS" << s << "_Ax = " << sl.axis << "\n";
+        f << p << "LmS" << s << "_Inv = " << (sl.invertLuma ? 1 : 0) << "\n";
+        f << p << "LmS" << s << "_UvSc = " << sl.uvScale << "\n";
+        f << p << "LmS" << s << "_UvOx = " << sl.uvOffsetX << "\n";
+        f << p << "LmS" << s << "_UvOy = " << sl.uvOffsetY << "\n";
+        f << p << "LmS" << s << "_Tm = " << sl.timeMode << "\n";
+        f << p << "LmS" << s << "_Frz = " << sl.freezeTime << "\n";
+    }
 
     f << p << "Txt = " << EscapeSingleLineText(L.textContent) << "\n";
     f << p << "TxtFont = " << EscapeSingleLineText(L.textFontName) << "\n";
@@ -6385,8 +6896,19 @@ inline void SerializeFormLayerBlock(std::ostringstream& f, const FormLayer& L, i
 inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const std::string& valStr, float value) {
     // Group 1: Meta, Hierarchy, Solid, Adjustment, Mask, Track Matte, Pre-Comp & Base Form
     if (field == "Id") { L.layerId = std::max(1, (int)value); return; }
-    else if (field == "Type") { L.layerType = std::clamp((int)value, (int)LAYER_FORM, (int)LAYER_PRECOMP); return; }
+    else if (field == "Type") { L.layerType = std::clamp((int)value, (int)LAYER_FORM, (int)LAYER_MEDIA); return; }
     else if (field == "ParentId") { L.parentLayerId = (int)value; return; }
+    else if (field == "MedPath") { L.mediaPath = UnescapeSingleLineText(valStr); return; }
+    else if (field == "MedVid") { L.mediaIsVideo = ((int)value != 0); return; }
+    else if (field == "MedFit") { L.mediaFitMode = std::clamp((int)value, 0, 3); return; }
+    else if (field == "MedUvMinX") { L.mediaUvMin[0] = std::clamp(value, 0.0f, 0.98f); return; }
+    else if (field == "MedUvMinY") { L.mediaUvMin[1] = std::clamp(value, 0.0f, 0.98f); return; }
+    else if (field == "MedUvMaxX") { L.mediaUvMax[0] = std::clamp(value, 0.02f, 1.0f); return; }
+    else if (field == "MedUvMaxY") { L.mediaUvMax[1] = std::clamp(value, 0.02f, 1.0f); return; }
+    else if (field == "MedOff") { L.mediaTimeOffset = std::clamp(value, -300.0f, 300.0f); return; }
+    else if (field == "MedLoop") { L.mediaLoop = ((int)value != 0); return; }
+    else if (field == "MedSpd") { L.mediaPlaybackSpeed = std::clamp(value, 0.05f, 8.0f); return; }
+    else if (field == "TlBound") { L.hasTimelineClipBound = ((int)value != 0); return; }
     else if (field == "MaskEn") { L.maskEnabled = ((int)value != 0); return; }
     else if (field == "MaskSh") { L.maskShape = std::clamp((int)value, 0, 2); return; }
     else if (field == "MaskMd") { L.maskMode = std::clamp((int)value, 0, 1); return; }
@@ -6404,7 +6926,7 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "MatteSrc") { L.trackMatteSourceLayerId = (int)value; return; }
     else if (field == "MatteHide") { L.trackMatteHideSource = ((int)value != 0); return; }
     else if (field == "PreCompId") { L.precompSourceCompId = (int)value; return; }
-    else if (field == "LMPreCompId") { L.lmapPrecompId = (int)value; return; }
+    else if (field == "LMPreCompId") { L.lmapPrecompId = (int)value; L.lmapSlots[0].precompId = (int)value; return; }
     else if (field == "FXCount") {
         int fc = std::clamp((int)value, 0, MAX_LAYER_EFFECTS);
         L.effects.assign(fc, LayerEffect{});
@@ -6523,33 +7045,74 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "QmColStr") { L.quickMap.colorStrength = std::clamp(value, 0.0f, 1.0f); return; }
     else if (field == "QmColStops") { ParseQuickMapColorStopsStr(valStr, L.quickMap.colorStops); L.quickMap.revision++; return; }
 
-    // Group 2B: Layer Maps & Text
-    if (field == "LmSrc") { L.lmapSourceMode = std::clamp((int)value, 0, (int)LMAP_PRECOMP); return; }
-    else if (field == "LmAx") { L.lmapAxis = std::clamp((int)value, 0, 4); return; }
-    else if (field == "LmPath") { L.lmapCustomPath = UnescapeSingleLineText(valStr); return; }
+    // Group 2B: Layer Maps (3슬롯 A/B/C + Opacity Map + 레거시 Slot A 하위 호환) & Text
+    if (field.rfind("LmS", 0) == 0 && field.size() >= 6 && field[3] >= '0' && field[3] <= '2' && field[4] == '_') {
+        int si = field[3] - '0';
+        std::string sf = field.substr(5);
+        LayerMapSlot& sl = L.lmapSlots[si];
+        if (sf == "Src") sl.sourceMode = std::clamp((int)value, 0, (int)LMAP_PRECOMP);
+        else if (sf == "MedId") sl.mediaLayerId = (int)value;
+        else if (sf == "PcId") sl.precompId = (int)value;
+        else if (sf == "Path") sl.customPath = UnescapeSingleLineText(valStr);
+        else if (sf == "Ax") sl.axis = std::clamp((int)value, 0, 4);
+        else if (sf == "Inv") sl.invertLuma = ((int)value != 0);
+        else if (sf == "UvSc") sl.uvScale = std::clamp(value, 0.05f, 10.0f);
+        else if (sf == "UvOx") sl.uvOffsetX = value;
+        else if (sf == "UvOy") sl.uvOffsetY = value;
+        else if (sf == "Tm") sl.timeMode = std::clamp((int)value, 0, 2);
+        else if (sf == "Frz") sl.freezeTime = std::clamp(value, 0.0f, 600.0f);
+        if (si == 0) {
+            L.lmapSourceMode = sl.sourceMode;
+            L.lmapAxis = sl.axis;
+            L.lmapCustomPath = sl.customPath;
+            L.lmapPrecompId = sl.precompId;
+            L.lmapInvertLuma = sl.invertLuma;
+            L.lmapUvScale = sl.uvScale;
+            L.lmapUvOffsetX = sl.uvOffsetX;
+            L.lmapUvOffsetY = sl.uvOffsetY;
+            L.lmapTimeMode = sl.timeMode;
+            L.lmapFreezeTime = sl.freezeTime;
+        }
+        return;
+    }
+    if (field == "LmSrc") { L.lmapSourceMode = std::clamp((int)value, 0, (int)LMAP_PRECOMP); L.lmapSlots[0].sourceMode = L.lmapSourceMode; return; }
+    else if (field == "LmAx") { L.lmapAxis = std::clamp((int)value, 0, 4); L.lmapSlots[0].axis = L.lmapAxis; return; }
+    else if (field == "LmPath") { L.lmapCustomPath = UnescapeSingleLineText(valStr); L.lmapSlots[0].customPath = L.lmapCustomPath; return; }
     else if (field == "LmColEn") { L.lmapColorEn = ((int)value != 0); return; }
     else if (field == "LmColStr") { L.lmapColorStrength = value; return; }
+    else if (field == "LmColSl") { L.lmapColorSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
+    else if (field == "LmOpEn") { L.lmapOpacityEn = ((int)value != 0); return; }
+    else if (field == "LmOpStr") { L.lmapOpacityStrength = std::clamp(value, 0.0f, 100.0f); return; }
+    else if (field == "LmOpInv") { L.lmapOpacityInvert = ((int)value != 0); return; }
+    else if (field == "LmOpSl") { L.lmapOpacitySlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
     else if (field == "LmSzEn") { L.lmapSizeEn = ((int)value != 0); return; }
     else if (field == "LmSzStr") { L.lmapSizeStrength = value; return; }
+    else if (field == "LmSzSl") { L.lmapSizeSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
     else if (field == "LmDpEn") { L.lmapDispEn = ((int)value != 0); return; }
     else if (field == "LmDpBip") { L.lmapDispBipolar = ((int)value != 0); return; }
     else if (field == "LmDpX") { L.lmapDispX = value; return; }
     else if (field == "LmDpY") { L.lmapDispY = value; return; }
     else if (field == "LmDpZ") { L.lmapDispZ = value; return; }
+    else if (field == "LmDpSl") { L.lmapDispSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
     else if (field == "LmFrEn") { L.lmapFractalEn = ((int)value != 0); return; }
     else if (field == "LmFrStr") { L.lmapFractalStrength = value; return; }
+    else if (field == "LmFrSl") { L.lmapFractalSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
+    else if (field == "LmDispSl") { L.lmapDisperseSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
     else if (field == "LmRotEn") { L.lmapRotEn = ((int)value != 0); return; }
     else if (field == "LmRotStr") { L.lmapRotStrength = std::clamp(value, -360.0f, 360.0f); return; }
+    else if (field == "LmRotSl") { L.lmapRotSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
     else if (field == "LmTwEn") { L.lmapTwistEn = ((int)value != 0); return; }
     else if (field == "LmTwStr") { L.lmapTwistStrength = std::clamp(value, 0.0f, 100.0f); return; }
+    else if (field == "LmTwSl") { L.lmapTwistSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
     else if (field == "LmAudEn") { L.lmapAudioEn = ((int)value != 0); return; }
     else if (field == "LmAudStr") { L.lmapAudioStrength = std::clamp(value, 0.0f, 100.0f); return; }
-    else if (field == "LmTimeMode") { L.lmapTimeMode = std::clamp((int)value, 0, 2); return; }
-    else if (field == "LmFreezeT") { L.lmapFreezeTime = std::clamp(value, 0.0f, 600.0f); return; }
-    else if (field == "LmInv") { L.lmapInvertLuma = ((int)value != 0); return; }
-    else if (field == "LmUvSc") { L.lmapUvScale = value; return; }
-    else if (field == "LmUvOx") { L.lmapUvOffsetX = value; return; }
-    else if (field == "LmUvOy") { L.lmapUvOffsetY = value; return; }
+    else if (field == "LmAudSl") { L.lmapAudioSlotIdx = std::clamp((int)value, 0, MAX_LMAP_SLOTS - 1); return; }
+    else if (field == "LmTimeMode") { L.lmapTimeMode = std::clamp((int)value, 0, 2); L.lmapSlots[0].timeMode = L.lmapTimeMode; return; }
+    else if (field == "LmFreezeT") { L.lmapFreezeTime = std::clamp(value, 0.0f, 600.0f); L.lmapSlots[0].freezeTime = L.lmapFreezeTime; return; }
+    else if (field == "LmInv") { L.lmapInvertLuma = ((int)value != 0); L.lmapSlots[0].invertLuma = L.lmapInvertLuma; return; }
+    else if (field == "LmUvSc") { L.lmapUvScale = value; L.lmapSlots[0].uvScale = L.lmapUvScale; return; }
+    else if (field == "LmUvOx") { L.lmapUvOffsetX = value; L.lmapSlots[0].uvOffsetX = L.lmapUvOffsetX; return; }
+    else if (field == "LmUvOy") { L.lmapUvOffsetY = value; L.lmapSlots[0].uvOffsetY = L.lmapUvOffsetY; return; }
     else if (field == "Txt") { L.textContent = UnescapeSingleLineText(valStr); return; }
     else if (field == "TxtFont") { L.textFontName = UnescapeSingleLineText(valStr); return; }
     else if (field == "TxtBold") { L.textBold = ((int)value != 0); return; }
@@ -6721,15 +7284,30 @@ inline void RegisterAllCoreAutomatableParams() {
     R("3D Rot Speed Z", &u_pt_rot_speed_z, -360.0f, 360.0f, 0.0f, "%.1f deg/s");
     R("Quick Map Color Mix", &u_qmap_color_strength, 0.0f, 1.0f, 1.0f, "%.2f");
     R("Map Color Strength", &u_lmap_color_strength, 0.0f, 100.0f, 100.0f, "%.0f%%");
+    R("Map Opacity Strength", &u_lmap_opacity_strength, 0.0f, 100.0f, 100.0f, "%.0f%%");
     R("Map Size Strength", &u_lmap_size_strength, 0.0f, 200.0f, 100.0f, "%.0f%%");
     R("Map Displace X", &u_lmap_disp_x, -500.0f, 500.0f, 0.0f, "%.1f");
     R("Map Displace Y", &u_lmap_disp_y, -500.0f, 500.0f, 0.0f, "%.1f");
     R("Map Displace Z", &u_lmap_disp_z, -500.0f, 500.0f, 120.0f, "%.1f");
     R("Map Fractal Strength", &u_lmap_fractal_strength, 0.0f, 100.0f, 100.0f, "%.0f%%");
+    R("Disperse Layer Map", &u_disperse_lmap_strength, 0.0f, 2.0f, 0.0f, "%.2f");
     R("Map Rotation Strength", &u_lmap_rot_strength, -360.0f, 360.0f, 180.0f, "%.1f deg");
     R("Map Twist Strength", &u_lmap_twist_strength, 0.0f, 100.0f, 100.0f, "%.0f%%");
     R("Map Audio Strength", &u_lmap_audio_strength, 0.0f, 100.0f, 100.0f, "%.0f%%");
+    R("Layer Map UV Scale", &u_lmap_uv_scale, 0.1f, 5.0f, 1.0f, "%.2f");
+    R("Layer Map UV Offset X", &u_lmap_uv_offset_x, -2.0f, 2.0f, 0.0f, "%.2f");
+    R("Layer Map UV Offset Y", &u_lmap_uv_offset_y, -2.0f, 2.0f, 0.0f, "%.2f");
+    R("Map B UV Scale", &u_lmap_slots[1].uvScale, 0.1f, 5.0f, 1.0f, "%.2f");
+    R("Map B UV Offset X", &u_lmap_slots[1].uvOffsetX, -2.0f, 2.0f, 0.0f, "%.2f");
+    R("Map B UV Offset Y", &u_lmap_slots[1].uvOffsetY, -2.0f, 2.0f, 0.0f, "%.2f");
+    R("Map C UV Scale", &u_lmap_slots[2].uvScale, 0.1f, 5.0f, 1.0f, "%.2f");
+    R("Map C UV Offset X", &u_lmap_slots[2].uvOffsetX, -2.0f, 2.0f, 0.0f, "%.2f");
+    R("Map C UV Offset Y", &u_lmap_slots[2].uvOffsetY, -2.0f, 2.0f, 0.0f, "%.2f");
     R("Map Freeze Time", &u_lmap_freeze_time, 0.0f, 300.0f, 0.0f, "%.2f s");
+    R("Map B Freeze Time", &u_lmap_slots[1].freezeTime, 0.0f, 300.0f, 0.0f, "%.2f s");
+    R("Map C Freeze Time", &u_lmap_slots[2].freezeTime, 0.0f, 300.0f, 0.0f, "%.2f s");
+    R("Media Playback Speed", &u_media_playback_speed, 0.05f, 4.0f, 1.0f, "%.2fx");
+    R("Media Time Offset", &u_media_time_offset, -120.0f, 120.0f, 0.0f, "%.2f s");
     R("Gravity Speed", &u_gravity_speed, -10.0f, 10.0f, 10.0f, "%.2f");
     R("Fractal Flow", &u_flow_speed, 0.0f, 20.0f, 3.0f, "%.2f");
     R("Flow Dir X", &u_flow_x, -10.0f, 10.0f, 0.0f, "%.2f");
@@ -7065,7 +7643,7 @@ inline std::string SerializeTimelineStateToString() {
         f << "TL_Clip_" << i << "_Gain = " << c.gain << "\n";
         f << "TL_Clip_" << i << "_Mute = " << (c.muted ? 1 : 0) << "\n";
         f << "TL_Clip_" << i << "_Color = " << (unsigned int)c.color << "\n";
-        if (c.clipType == CLIP_LAYER) {
+        if (c.linkedLayerId > 0) {
             f << "TL_Clip_" << i << "_LayerId = " << c.linkedLayerId << "\n";
             f << "TL_Clip_" << i << "_CompId = " << c.linkedCompId << "\n";
         }
@@ -7554,7 +8132,22 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
     if (!loadedFltType) u_flt_type = FLT_BYPASS;
     if (!loadedCamParams) { Reset3DCameraToDefault(); u_cam_dof_enabled = false; u_cam_aperture = 15.0f; u_cam_dof_blur_scale = 1.0f; }
     if (!loadedBaseForm) u_base_form_type = FORM_BOX_GRID;
-    if (!loadedLayerMap) { u_lmap_source_mode = LMAP_NONE; u_lmap_color_en = false; u_lmap_size_en = false; u_lmap_disp_en = false; u_lmap_fractal_en = false; }
+    if (!loadedLayerMap) { u_lmap_source_mode = LMAP_NONE; u_lmap_color_en = false; u_lmap_opacity_en = false; u_lmap_size_en = false; u_lmap_disp_en = false; u_lmap_fractal_en = false; }
+    if (!loadedMultiFormLayers) {
+        for (int s = 0; s < MAX_LMAP_SLOTS; ++s) u_lmap_slots[s] = LayerMapSlot{};
+        u_lmap_slots[0].sourceMode = u_lmap_source_mode;
+        u_lmap_slots[0].axis = u_lmap_axis;
+        u_lmap_slots[0].customPath = u_lmap_custom_path;
+        u_lmap_slots[0].precompId = u_lmap_precomp_id;
+        u_lmap_slots[0].invertLuma = u_lmap_invert_luma;
+        u_lmap_slots[0].uvScale = u_lmap_uv_scale;
+        u_lmap_slots[0].uvOffsetX = u_lmap_uv_offset_x;
+        u_lmap_slots[0].uvOffsetY = u_lmap_uv_offset_y;
+        u_lmap_slots[0].timeMode = u_lmap_time_mode;
+        u_lmap_slots[0].freezeTime = u_lmap_freeze_time;
+        u_lmap_color_slot = u_lmap_opacity_slot = u_lmap_size_slot = u_lmap_disp_slot = 0;
+        u_lmap_fractal_slot = u_lmap_disperse_slot = u_lmap_rot_slot = u_lmap_twist_slot = u_lmap_audio_slot = 0;
+    }
     if (!loadedStage4Fields) {
         u_disperse_amount = 0.0f; u_disperse_seed = 1.0f; u_disperse_lmap_strength = 0.0f;
         u_twist_amount = 0.0f; u_twist_axis = 1;
@@ -7985,8 +8578,39 @@ inline void LoadProjectSectionFromPath(std::string path, bool loadPreviousVersio
     }
     RebuildParticleBuffer();
 
-    if (!newBgVidPath.empty()) LoadBackgroundVideo(newBgVidPath);
-    else if (!newBgImgPath.empty()) LoadBackgroundImage(newBgImgPath);
+    bool hasAnyMediaLayerLoaded = false;
+    for (const auto& comp : g_Compositions) {
+        for (const auto& ly : comp.layers) {
+            if (ly.layerType == LAYER_MEDIA && !ly.mediaPath.empty()) { hasAnyMediaLayerLoaded = true; break; }
+        }
+        if (hasAnyMediaLayerLoaded) break;
+    }
+    if (!hasAnyMediaLayerLoaded) {
+        if (!newBgVidPath.empty()) {
+            int newMid = CreateMediaSceneLayerFromPath(newBgVidPath, true, -1, true);
+            int idx = FindSceneLayerIndexById(newMid);
+            if (idx >= 0) {
+                g_FormLayers[idx].mediaUvMin[0] = uvMinX; g_FormLayers[idx].mediaUvMin[1] = uvMinY;
+                g_FormLayers[idx].mediaUvMax[0] = uvMaxX; g_FormLayers[idx].mediaUvMax[1] = uvMaxY;
+                g_FormLayers[idx].mediaFitMode = std::clamp(u_bg_fit_mode, 0, 3);
+                g_FormLayers[idx].layerOpacity = std::clamp(u_bg_img_alpha * 100.0f, 0.0f, 100.0f);
+                g_FormLayers[idx].blendMode = std::clamp(u_bg_blend_mode, 0, 3);
+                SyncActiveCompFromGlobals();
+            }
+        }
+        else if (!newBgImgPath.empty()) {
+            int newMid = CreateMediaSceneLayerFromPath(newBgImgPath, false, -1, true);
+            int idx = FindSceneLayerIndexById(newMid);
+            if (idx >= 0) {
+                g_FormLayers[idx].mediaUvMin[0] = uvMinX; g_FormLayers[idx].mediaUvMin[1] = uvMinY;
+                g_FormLayers[idx].mediaUvMax[0] = uvMaxX; g_FormLayers[idx].mediaUvMax[1] = uvMaxY;
+                g_FormLayers[idx].mediaFitMode = std::clamp(u_bg_fit_mode, 0, 3);
+                g_FormLayers[idx].layerOpacity = std::clamp(u_bg_img_alpha * 100.0f, 0.0f, 100.0f);
+                g_FormLayers[idx].blendMode = std::clamp(u_bg_blend_mode, 0, 3);
+                SyncActiveCompFromGlobals();
+            }
+        }
+    }
 
     ApplyTimelineStringInMemory(parsedStr);
     // 다중 오디오 클립 에셋 일괄 로드; 구버전 프로젝트에 오디오 클립이 없으면 레거시 Audio_Path 폴백 로드

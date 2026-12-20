@@ -10,25 +10,44 @@ layout(std140, binding = 1) readonly buffer ObjVertexBuffer { vec4 objVerts[]; }
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 uniform sampler2D u_layer_map_tex;
+uniform sampler2D u_layer_map_tex_b;
+uniform sampler2D u_layer_map_tex_c;
 uniform sampler1D u_audio_fft_tex;
+uniform int   u_lmap_slot_active[3];
+uniform int   u_lmap_slot_axis[3];
+uniform int   u_lmap_slot_invert[3];
+uniform float u_lmap_slot_uv_scale[3];
+uniform vec2  u_lmap_slot_uv_offset[3];
 uniform bool  u_lmap_active;
 uniform int   u_lmap_axis;
 uniform bool  u_lmap_color_en;
+uniform int   u_lmap_color_slot;
+uniform bool  u_lmap_opacity_en;
+uniform float u_lmap_opacity_strength;
+uniform bool  u_lmap_opacity_invert;
+uniform int   u_lmap_opacity_slot;
 uniform bool  u_lmap_size_en;
 uniform float u_lmap_size_strength;
+uniform int   u_lmap_size_slot;
 uniform bool  u_lmap_disp_en;
 uniform bool  u_lmap_disp_bipolar;
 uniform float u_lmap_disp_x;
 uniform float u_lmap_disp_y;
 uniform float u_lmap_disp_z;
+uniform int   u_lmap_disp_slot;
 uniform bool  u_lmap_fractal_en;
 uniform float u_lmap_fractal_strength;
+uniform int   u_lmap_fractal_slot;
+uniform int   u_lmap_disperse_slot;
 uniform bool  u_lmap_rot_en;
 uniform float u_lmap_rot_strength;
+uniform int   u_lmap_rot_slot;
 uniform bool  u_lmap_twist_en;
 uniform float u_lmap_twist_strength;
+uniform int   u_lmap_twist_slot;
 uniform bool  u_lmap_audio_en;
 uniform float u_lmap_audio_strength;
+uniform int   u_lmap_audio_slot;
 uniform bool  u_lmap_invert_luma;
 uniform float u_lmap_uv_scale;
 uniform float u_lmap_uv_offset_x;
@@ -272,55 +291,79 @@ void main() {
     float twistMask = 1.0;
     float audioMask = 1.0;
     float rotMapDeg = 0.0;
-    float mapLuma = 1.0;
     vec4 mapColor = vec4(1.0, 1.0, 1.0, 1.0);
-    if (u_lmap_active) {
-        vec2 uv = normCoord.xy;
-        if (u_lmap_axis == 1) uv = normCoord.xz;
-        else if (u_lmap_axis == 2) uv = normCoord.yz;
-        else if (u_lmap_axis == 3) {
-            // Spherical UV Projection
-            vec3 sp = p;
-            float rSp = max(length(sp), 0.0001);
-            vec3 nd = sp / rSp;
-            uv = vec2(atan(nd.z, nd.x) / 6.28318530718 + 0.5, asin(clamp(nd.y, -1.0, 1.0)) / 3.14159265359 + 0.5);
-        }
-        else if (u_lmap_axis == 4) {
-            // Cylindrical UV Projection
-            uv = vec2(atan(p.z, p.x) / 6.28318530718 + 0.5, normCoord.y);
+
+    // Part B: 3개 독립 Layer Map 슬롯(A/B/C) 평가 (비활성 슬롯은 텍스처 샘플링 완전 스킵)
+    vec4  slotSample[3];
+    float slotLuma[3];
+    slotSample[0] = vec4(1.0); slotSample[1] = vec4(1.0); slotSample[2] = vec4(1.0);
+    slotLuma[0] = 1.0; slotLuma[1] = 1.0; slotLuma[2] = 1.0;
+
+    bool anyLmapSlotActive = (u_lmap_slot_active[0] != 0) || (u_lmap_slot_active[1] != 0) || (u_lmap_slot_active[2] != 0);
+    if (anyLmapSlotActive) {
+        vec3 baseP = p;
+        for (int s = 0; s < 3; ++s) {
+            if (u_lmap_slot_active[s] == 0) continue;
+            int ax = u_lmap_slot_axis[s];
+            vec2 uv = normCoord.xy;
+            if (ax == 1) uv = normCoord.xz;
+            else if (ax == 2) uv = normCoord.yz;
+            else if (ax == 3) {
+                float rSp = max(length(baseP), 0.0001);
+                vec3 nd = baseP / rSp;
+                uv = vec2(atan(nd.z, nd.x) / 6.28318530718 + 0.5, asin(clamp(nd.y, -1.0, 1.0)) / 3.14159265359 + 0.5);
+            }
+            else if (ax == 4) {
+                uv = vec2(atan(baseP.z, baseP.x) / 6.28318530718 + 0.5, normCoord.y);
+            }
+            uv = (uv - vec2(0.5)) / max(u_lmap_slot_uv_scale[s], 0.05) + vec2(0.5) + u_lmap_slot_uv_offset[s];
+            vec4 ts = (s == 0) ? textureLod(u_layer_map_tex, uv, 0.0)
+                    : ((s == 1) ? textureLod(u_layer_map_tex_b, uv, 0.0)
+                                : textureLod(u_layer_map_tex_c, uv, 0.0));
+            float lu = dot(ts.rgb, vec3(0.299, 0.587, 0.114));
+            if (u_lmap_slot_invert[s] != 0) lu = 1.0 - lu;
+            slotSample[s] = ts;
+            slotLuma[s] = lu;
         }
 
-        uv = (uv - vec2(0.5)) / max(u_lmap_uv_scale, 0.05) + vec2(0.5) + vec2(u_lmap_uv_offset_x, u_lmap_uv_offset_y);
-        vec4 texSample = textureLod(u_layer_map_tex, uv, 0.0);
-        float luma = dot(texSample.rgb, vec3(0.299, 0.587, 0.114));
-        if (u_lmap_invert_luma) luma = 1.0 - luma;
-        mapLuma = luma;
-
-        if (u_lmap_color_en) {
-            mapColor = texSample;
+        int cs = clamp(u_lmap_color_slot, 0, 2);
+        if (u_lmap_color_en && u_lmap_slot_active[cs] != 0) {
+            mapColor = slotSample[cs];
         }
-        if (u_lmap_size_en) {
+        int os = clamp(u_lmap_opacity_slot, 0, 2);
+        if (u_lmap_opacity_en && u_lmap_slot_active[os] != 0) {
+            float opLuma = u_lmap_opacity_invert ? (1.0 - slotLuma[os]) : slotLuma[os];
+            float opStr = clamp(u_lmap_opacity_strength / 100.0, 0.0, 1.0);
+            mapColor.a *= clamp(mix(1.0, opLuma, opStr), 0.0, 1.0);
+        }
+        int ss = clamp(u_lmap_size_slot, 0, 2);
+        if (u_lmap_size_en && u_lmap_slot_active[ss] != 0) {
             float sStr = max(0.0, u_lmap_size_strength / 100.0);
-            sizeScale = max(0.0, mix(1.0, luma, min(sStr, 1.0)) * max(1.0, sStr));
+            sizeScale = max(0.0, mix(1.0, slotLuma[ss], min(sStr, 1.0)) * max(1.0, sStr));
         }
-        if (u_lmap_disp_en) {
-            float dVal = u_lmap_disp_bipolar ? ((luma - 0.5) * 2.0) : luma;
+        int ds = clamp(u_lmap_disp_slot, 0, 2);
+        if (u_lmap_disp_en && u_lmap_slot_active[ds] != 0) {
+            float dVal = u_lmap_disp_bipolar ? ((slotLuma[ds] - 0.5) * 2.0) : slotLuma[ds];
             p += vec3(u_lmap_disp_x, u_lmap_disp_y, u_lmap_disp_z) * dVal;
         }
-        if (u_lmap_fractal_en) {
+        int fs = clamp(u_lmap_fractal_slot, 0, 2);
+        if (u_lmap_fractal_en && u_lmap_slot_active[fs] != 0) {
             float fStr = clamp(u_lmap_fractal_strength / 100.0, 0.0, 1.0);
-            fractalMask = mix(1.0, luma, fStr);
+            fractalMask = mix(1.0, slotLuma[fs], fStr);
         }
-        if (u_lmap_rot_en) {
-            rotMapDeg = (luma - 0.5) * 2.0 * u_lmap_rot_strength;
+        int rs = clamp(u_lmap_rot_slot, 0, 2);
+        if (u_lmap_rot_en && u_lmap_slot_active[rs] != 0) {
+            rotMapDeg = (slotLuma[rs] - 0.5) * 2.0 * u_lmap_rot_strength;
         }
-        if (u_lmap_twist_en) {
+        int tsIdx = clamp(u_lmap_twist_slot, 0, 2);
+        if (u_lmap_twist_en && u_lmap_slot_active[tsIdx] != 0) {
             float tStr = clamp(u_lmap_twist_strength / 100.0, 0.0, 1.0);
-            twistMask = mix(1.0, luma, tStr);
+            twistMask = mix(1.0, slotLuma[tsIdx], tStr);
         }
-        if (u_lmap_audio_en) {
+        int asIdx = clamp(u_lmap_audio_slot, 0, 2);
+        if (u_lmap_audio_en && u_lmap_slot_active[asIdx] != 0) {
             float aStr = clamp(u_lmap_audio_strength / 100.0, 0.0, 1.0);
-            audioMask = mix(1.0, luma, aStr);
+            audioMask = mix(1.0, slotLuma[asIdx], aStr);
         }
     }
 
@@ -358,7 +401,7 @@ void main() {
             else if (u_qmap_color_axis == 4) cU = clamp(length(qnc - vec3(0.5)) * 2.0, 0.0, 1.0);
             vec4 qmCol = textureLod(u_qmap_lut_tex, vec2(cU, 0.625), 0.0);
             float qmMix = clamp(u_qmap_color_strength, 0.0, 1.0);
-            if (u_lmap_active && u_lmap_color_en) {
+            if (u_lmap_color_en && u_lmap_slot_active[clamp(u_lmap_color_slot, 0, 2)] != 0) {
                 mapColor.rgb = mix(mapColor.rgb, qmCol.rgb, qmMix);
             } else {
                 mapColor.rgb = qmCol.rgb;
@@ -500,10 +543,11 @@ void main() {
         }
     }
 
-    // 4단계-C: Disperse (비활성 시 즉시 스킵)
+    // 4단계-C: Disperse (비활성 시 즉시 스킵, 독립 Disperse 슬롯 지원)
     float totalDisperse = 0.0;
     if (u_disperse_amount > 0.0001 || (u_audio_target_disperse > 0.0001 && specAmp > 0.0001)) {
-        float disperseMask = u_lmap_active ? mix(1.0, mapLuma, clamp(u_disperse_lmap_strength, 0.0, 1.0)) : 1.0;
+        int dpSlot = clamp(u_lmap_disperse_slot, 0, 2);
+        float disperseMask = (u_lmap_slot_active[dpSlot] != 0) ? mix(1.0, slotLuma[dpSlot], clamp(u_disperse_lmap_strength, 0.0, 1.0)) : 1.0;
         totalDisperse = (u_disperse_amount + specAmp * u_audio_target_disperse) * disperseMask;
         if (totalDisperse > 0.0005) {
             p += hashSphereDir3D(idx, u_disperse_seed) * totalDisperse;
@@ -2293,6 +2337,9 @@ uniform vec4  u_solid_color;
 uniform vec4  u_solid_color2;
 uniform bool  u_solid_grad_en;
 uniform bool  u_use_plane_tex;
+uniform bool  u_plane_tex_straight_alpha;
+uniform vec2  u_plane_uv_min;
+uniform vec2  u_plane_uv_max;
 uniform sampler2D u_plane_tex;
 uniform sampler2D u_plane_bright_tex;
 uniform float u_layer_opacity;
@@ -2325,13 +2372,22 @@ void main() {
     vec3 brightRgb;
     float brightAlpha;
     if (u_use_plane_tex) {
-        vec4 sc = texture(u_plane_tex, vUv);
-        vec4 br = texture(u_plane_bright_tex, vUv);
-        alpha = clamp(sc.a * u_layer_opacity, 0.0, 1.0);
-        if (alpha <= 0.0005) discard;
-        rgb = (sc.a > 0.0001) ? (sc.rgb / sc.a) : vec3(0.0);
-        brightAlpha = clamp(br.a * u_layer_opacity, 0.0, 1.0);
-        brightRgb = (br.a > 0.0001) ? (br.rgb / br.a) : rgb;
+        vec2 sampledUv = mix(u_plane_uv_min, u_plane_uv_max, clamp(vUv, 0.0, 1.0));
+        vec4 sc = texture(u_plane_tex, sampledUv);
+        if (u_plane_tex_straight_alpha) {
+            alpha = clamp(sc.a * u_layer_opacity, 0.0, 1.0);
+            if (alpha <= 0.0005) discard;
+            rgb = sc.rgb;
+            brightRgb = rgb;
+            brightAlpha = alpha;
+        } else {
+            vec4 br = texture(u_plane_bright_tex, sampledUv);
+            alpha = clamp(sc.a * u_layer_opacity, 0.0, 1.0);
+            if (alpha <= 0.0005) discard;
+            rgb = (sc.a > 0.0001) ? (sc.rgb / sc.a) : vec3(0.0);
+            brightAlpha = clamp(br.a * u_layer_opacity, 0.0, 1.0);
+            brightRgb = (br.a > 0.0001) ? (br.rgb / br.a) : rgb;
+        }
     } else {
         vec4 baseCol = u_solid_grad_en ? mix(u_solid_color2, u_solid_color, clamp(vUv.y, 0.0, 1.0)) : u_solid_color;
         rgb = baseCol.rgb;
@@ -2991,12 +3047,16 @@ inline GLuint createProgram(const char* vs, const char* fs) {
 // --- Part 5 최적화: OpenGL Uniform Location 1회 캐싱 (프레임당 문자열 탐색 제거) ---
 // ====================================================================================
 struct ComputeUniformLocs {
-    GLint u_layer_map_tex = -1, u_audio_fft_tex = -1;
-    GLint u_lmap_active = -1, u_lmap_axis = -1, u_lmap_color_en = -1, u_lmap_size_en = -1, u_lmap_size_strength = -1;
-    GLint u_lmap_disp_en = -1, u_lmap_disp_bipolar = -1, u_lmap_disp_x = -1, u_lmap_disp_y = -1, u_lmap_disp_z = -1;
-    GLint u_lmap_fractal_en = -1, u_lmap_fractal_strength = -1, u_lmap_invert_luma = -1;
-    GLint u_lmap_rot_en = -1, u_lmap_rot_strength = -1, u_lmap_twist_en = -1, u_lmap_twist_strength = -1;
-    GLint u_lmap_audio_en = -1, u_lmap_audio_strength = -1;
+    GLint u_layer_map_tex = -1, u_layer_map_tex_b = -1, u_layer_map_tex_c = -1, u_audio_fft_tex = -1;
+    GLint u_lmap_slot_active = -1, u_lmap_slot_axis = -1, u_lmap_slot_invert = -1, u_lmap_slot_uv_scale = -1, u_lmap_slot_uv_offset = -1;
+    GLint u_lmap_active = -1, u_lmap_axis = -1, u_lmap_color_en = -1, u_lmap_color_slot = -1;
+    GLint u_lmap_opacity_en = -1, u_lmap_opacity_strength = -1, u_lmap_opacity_invert = -1, u_lmap_opacity_slot = -1;
+    GLint u_lmap_size_en = -1, u_lmap_size_strength = -1, u_lmap_size_slot = -1;
+    GLint u_lmap_disp_en = -1, u_lmap_disp_bipolar = -1, u_lmap_disp_x = -1, u_lmap_disp_y = -1, u_lmap_disp_z = -1, u_lmap_disp_slot = -1;
+    GLint u_lmap_fractal_en = -1, u_lmap_fractal_strength = -1, u_lmap_fractal_slot = -1, u_lmap_disperse_slot = -1, u_lmap_invert_luma = -1;
+    GLint u_lmap_rot_en = -1, u_lmap_rot_strength = -1, u_lmap_rot_slot = -1;
+    GLint u_lmap_twist_en = -1, u_lmap_twist_strength = -1, u_lmap_twist_slot = -1;
+    GLint u_lmap_audio_en = -1, u_lmap_audio_strength = -1, u_lmap_audio_slot = -1;
     GLint u_lmap_uv_scale = -1, u_lmap_uv_offset_x = -1, u_lmap_uv_offset_y = -1;
     GLint u_disperse_amount = -1, u_disperse_seed = -1, u_disperse_lmap_strength = -1;
     GLint u_twist_amount = -1, u_twist_axis = -1, u_kaleido_mode = -1, u_kaleido_offset = -1;
@@ -3096,7 +3156,7 @@ struct ShadowMapUniformLocs {
 struct SolidPlaneUniformLocs {
     GLint u_layer_world_matrix = -1, u_view = -1, u_proj = -1, u_ortho_proj = -1, u_ortho_blend = -1, u_solid_size = -1;
     GLint u_solid_color = -1, u_solid_color2 = -1, u_solid_grad_en = -1, u_layer_opacity = -1, u_layer_glow_weight = -1;
-    GLint u_use_plane_tex = -1, u_plane_tex = -1, u_plane_bright_tex = -1;
+    GLint u_use_plane_tex = -1, u_plane_tex_straight_alpha = -1, u_plane_uv_min = -1, u_plane_uv_max = -1, u_plane_tex = -1, u_plane_bright_tex = -1;
     GLint u_vis_enabled = -1, u_vis_near_vanish = -1, u_vis_near_fade = -1, u_vis_far_fade = -1, u_vis_far_vanish = -1;
     GLint u_vis_far_color_fog = -1, u_vis_fog_color = -1;
     GLint u_lights_active = -1, u_ambient_color = -1, u_ambient_intensity = -1;
@@ -3144,15 +3204,22 @@ inline CompositeUniformLocs    g_PostLoc;
 
 inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLuint quadProg, GLuint mbProg, GLuint shadowProg, GLuint solidProg, GLuint adjProg, GLuint maskMatteProg, GLuint blurProg, GLuint postProg) {
     auto gc = [&](const char* n) { return glGetUniformLocation(compProg, n); };
-    g_CompLoc.u_layer_map_tex = gc("u_layer_map_tex"); g_CompLoc.u_audio_fft_tex = gc("u_audio_fft_tex");
+    g_CompLoc.u_layer_map_tex = gc("u_layer_map_tex"); g_CompLoc.u_layer_map_tex_b = gc("u_layer_map_tex_b"); g_CompLoc.u_layer_map_tex_c = gc("u_layer_map_tex_c");
+    g_CompLoc.u_audio_fft_tex = gc("u_audio_fft_tex");
+    g_CompLoc.u_lmap_slot_active = gc("u_lmap_slot_active"); g_CompLoc.u_lmap_slot_axis = gc("u_lmap_slot_axis");
+    g_CompLoc.u_lmap_slot_invert = gc("u_lmap_slot_invert"); g_CompLoc.u_lmap_slot_uv_scale = gc("u_lmap_slot_uv_scale"); g_CompLoc.u_lmap_slot_uv_offset = gc("u_lmap_slot_uv_offset");
     g_CompLoc.u_lmap_active = gc("u_lmap_active"); g_CompLoc.u_lmap_axis = gc("u_lmap_axis");
-    g_CompLoc.u_lmap_color_en = gc("u_lmap_color_en"); g_CompLoc.u_lmap_size_en = gc("u_lmap_size_en"); g_CompLoc.u_lmap_size_strength = gc("u_lmap_size_strength");
+    g_CompLoc.u_lmap_color_en = gc("u_lmap_color_en"); g_CompLoc.u_lmap_color_slot = gc("u_lmap_color_slot");
+    g_CompLoc.u_lmap_opacity_en = gc("u_lmap_opacity_en"); g_CompLoc.u_lmap_opacity_strength = gc("u_lmap_opacity_strength");
+    g_CompLoc.u_lmap_opacity_invert = gc("u_lmap_opacity_invert"); g_CompLoc.u_lmap_opacity_slot = gc("u_lmap_opacity_slot");
+    g_CompLoc.u_lmap_size_en = gc("u_lmap_size_en"); g_CompLoc.u_lmap_size_strength = gc("u_lmap_size_strength"); g_CompLoc.u_lmap_size_slot = gc("u_lmap_size_slot");
     g_CompLoc.u_lmap_disp_en = gc("u_lmap_disp_en"); g_CompLoc.u_lmap_disp_bipolar = gc("u_lmap_disp_bipolar");
-    g_CompLoc.u_lmap_disp_x = gc("u_lmap_disp_x"); g_CompLoc.u_lmap_disp_y = gc("u_lmap_disp_y"); g_CompLoc.u_lmap_disp_z = gc("u_lmap_disp_z");
-    g_CompLoc.u_lmap_fractal_en = gc("u_lmap_fractal_en"); g_CompLoc.u_lmap_fractal_strength = gc("u_lmap_fractal_strength");
-    g_CompLoc.u_lmap_rot_en = gc("u_lmap_rot_en"); g_CompLoc.u_lmap_rot_strength = gc("u_lmap_rot_strength");
-    g_CompLoc.u_lmap_twist_en = gc("u_lmap_twist_en"); g_CompLoc.u_lmap_twist_strength = gc("u_lmap_twist_strength");
-    g_CompLoc.u_lmap_audio_en = gc("u_lmap_audio_en"); g_CompLoc.u_lmap_audio_strength = gc("u_lmap_audio_strength");
+    g_CompLoc.u_lmap_disp_x = gc("u_lmap_disp_x"); g_CompLoc.u_lmap_disp_y = gc("u_lmap_disp_y"); g_CompLoc.u_lmap_disp_z = gc("u_lmap_disp_z"); g_CompLoc.u_lmap_disp_slot = gc("u_lmap_disp_slot");
+    g_CompLoc.u_lmap_fractal_en = gc("u_lmap_fractal_en"); g_CompLoc.u_lmap_fractal_strength = gc("u_lmap_fractal_strength"); g_CompLoc.u_lmap_fractal_slot = gc("u_lmap_fractal_slot");
+    g_CompLoc.u_lmap_disperse_slot = gc("u_lmap_disperse_slot");
+    g_CompLoc.u_lmap_rot_en = gc("u_lmap_rot_en"); g_CompLoc.u_lmap_rot_strength = gc("u_lmap_rot_strength"); g_CompLoc.u_lmap_rot_slot = gc("u_lmap_rot_slot");
+    g_CompLoc.u_lmap_twist_en = gc("u_lmap_twist_en"); g_CompLoc.u_lmap_twist_strength = gc("u_lmap_twist_strength"); g_CompLoc.u_lmap_twist_slot = gc("u_lmap_twist_slot");
+    g_CompLoc.u_lmap_audio_en = gc("u_lmap_audio_en"); g_CompLoc.u_lmap_audio_strength = gc("u_lmap_audio_strength"); g_CompLoc.u_lmap_audio_slot = gc("u_lmap_audio_slot");
     g_CompLoc.u_lmap_invert_luma = gc("u_lmap_invert_luma"); g_CompLoc.u_lmap_uv_scale = gc("u_lmap_uv_scale");
     g_CompLoc.u_lmap_uv_offset_x = gc("u_lmap_uv_offset_x"); g_CompLoc.u_lmap_uv_offset_y = gc("u_lmap_uv_offset_y");
     g_CompLoc.u_disperse_amount = gc("u_disperse_amount"); g_CompLoc.u_disperse_seed = gc("u_disperse_seed"); g_CompLoc.u_disperse_lmap_strength = gc("u_disperse_lmap_strength");
@@ -3304,7 +3371,9 @@ inline void CacheAllShaderUniformLocations(GLuint compProg, GLuint partProg, GLu
     g_SolidLoc.u_solid_color = gsol("u_solid_color"); g_SolidLoc.u_solid_color2 = gsol("u_solid_color2");
     g_SolidLoc.u_solid_grad_en = gsol("u_solid_grad_en"); g_SolidLoc.u_layer_opacity = gsol("u_layer_opacity");
     g_SolidLoc.u_layer_glow_weight = gsol("u_layer_glow_weight");
-    g_SolidLoc.u_use_plane_tex = gsol("u_use_plane_tex"); g_SolidLoc.u_plane_tex = gsol("u_plane_tex"); g_SolidLoc.u_plane_bright_tex = gsol("u_plane_bright_tex");
+    g_SolidLoc.u_use_plane_tex = gsol("u_use_plane_tex"); g_SolidLoc.u_plane_tex_straight_alpha = gsol("u_plane_tex_straight_alpha");
+    g_SolidLoc.u_plane_uv_min = gsol("u_plane_uv_min"); g_SolidLoc.u_plane_uv_max = gsol("u_plane_uv_max");
+    g_SolidLoc.u_plane_tex = gsol("u_plane_tex"); g_SolidLoc.u_plane_bright_tex = gsol("u_plane_bright_tex");
     g_SolidLoc.u_vis_enabled = gsol("u_vis_enabled"); g_SolidLoc.u_vis_near_vanish = gsol("u_vis_near_vanish");
     g_SolidLoc.u_vis_near_fade = gsol("u_vis_near_fade"); g_SolidLoc.u_vis_far_fade = gsol("u_vis_far_fade");
     g_SolidLoc.u_vis_far_vanish = gsol("u_vis_far_vanish"); g_SolidLoc.u_vis_far_color_fog = gsol("u_vis_far_color_fog");

@@ -3425,7 +3425,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             else {
                 g_SelectedTimelineClipId = clip.id;
             }
-            if (clip.clipType == CLIP_LAYER) {
+            if (clip.clipType == CLIP_LAYER || clip.clipType == CLIP_IMAGE || clip.clipType == CLIP_VIDEO) {
                 SelectSceneLayerForClip(clip);
             }
             activeClipIdx = clickEdgeHit.clipIdx;
@@ -3457,7 +3457,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             else {
                 g_SelectedTimelineClipId = clip.id;
             }
-            if (clip.clipType == CLIP_LAYER) {
+            if (clip.clipType == CLIP_LAYER || clip.clipType == CLIP_IMAGE || clip.clipType == CLIP_VIDEO) {
                 SelectSceneLayerForClip(clip);
             }
             float trTop = 0.0f, trH = 64.0f;
@@ -3614,9 +3614,10 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                     RecordUndoHistoryIfChanged();
                 }
             }
-            if ((c.clipType == CLIP_IMAGE || c.clipType == CLIP_VIDEO) && useBgImage) {
+            if (c.clipType == CLIP_IMAGE || c.clipType == CLIP_VIDEO) {
                 ImGui::Separator();
                 if (ImGui::MenuItem(Tr("미디어 크롭 / 비율 편집...", "Crop & Fit Media..."))) {
+                    SelectSceneLayerForClip(c);
                     show_crop_window = true;
                     ImGui::CloseCurrentPopup();
                 }
@@ -4818,115 +4819,275 @@ inline void DrawInspectorParticleSection() {
 }
 
 inline void DrawInspectorLayerMapsSection() {
+    EnsureActiveFormLayerValid();
+    EnsureCompositionsInitialized();
     const StudioThemePalette& T = GetTheme();
-    const char* headerLbl = Tr("레이어 맵 & 내장 텍스트 (Layer Maps & Built-in Text)###LayerMapsHeader",
-                               "Layer Maps & Built-in Text###LayerMapsHeader");
+    const char* headerLbl = Tr("레이어 맵 & 내장 텍스트 (Layer Maps · Slot A/B/C)###LayerMapsHeader",
+                               "Layer Maps & Built-in Text (Slot A / B / C)###LayerMapsHeader");
     auto sec = BeginInspectorDepthSection(headerLbl);
     if (!sec.open) return;
 
-    const char* srcItemsKo[] = {
-        "사용 안 함 (None)",
-        "타임라인 미디어 (Timeline Media)",
-        "사용자 이미지 (Custom Image)",
-        "내장 텍스트 (Built-in Text)",
-        "프리컴프 실시간 출력 (Pre-Comp Source)"
-    };
-    const char* srcItemsEn[] = {
-        "None",
-        "Timeline Media (Image / Video)",
-        "Custom Image",
-        "Built-in Text",
-        "Pre-Comp Source (Live FBO)"
-    };
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::Combo("##LMapSrcCombo", &u_lmap_source_mode, (u_app_language == 0) ? srcItemsKo : srcItemsEn, 5)) {
-        if (u_lmap_source_mode == LMAP_BUILTIN_TEXT) g_TextMapDirty = true;
-        if (u_lmap_source_mode == LMAP_PRECOMP) {
-            EnsureCompositionsInitialized();
-            int curCompId = g_Compositions[g_ActiveCompIdx].compId;
-            if (FindCompositionIndexById(u_lmap_precomp_id) < 0 || WouldCreateCompCycle(curCompId, u_lmap_precomp_id)) {
-                u_lmap_precomp_id = -1;
-                for (const auto& c : g_Compositions) {
-                    if (!WouldCreateCompCycle(curCompId, c.compId)) { u_lmap_precomp_id = c.compId; break; }
-                }
-            }
-        }
-        RecordUndoHistoryIfChanged();
-    }
-    SetHoverHint(Tr("파티클 색상·크기·변위·프랙탈 강도를 제어할 텍스처 소스(타임라인 미디어 / 이미지 / 내장 텍스트 / 프리컴프)를 선택합니다.",
-        "Select the texture source (Timeline Media, Custom Image, Built-in Text, or Live Pre-Comp) driving particle Color, Size, Displace, and Fractal Strength."));
+    u_lmap_active_slot_tab = std::clamp(u_lmap_active_slot_tab, 0, MAX_LMAP_SLOTS - 1);
 
-    // 원클릭 헬퍼: Built-in Text + Color & Alpha 100% + Disperse/Fractal 마스킹 즉시 세팅
-    if (DrawStudioButton(Tr("텍스트 가루 날리기 원클릭 세팅##TextDisintBtn", "Apply Text Disintegration Setup##TextDisintBtn"), false, ImVec2(246.0f, 26.0f), BTN_TRANSPORT,
-        Tr("Built-in Text 소스 + Color & Alpha 100% + Fractal/Disperse Layer Map 마스킹을 한 번에 구성합니다. 이후 Disperse와 Base Displace만 올리면 텍스트가 가루로 흩어집니다.",
-           "One-click setup: enables Built-in Text, Color & Alpha 100%, and Disperse/Fractal Layer Map masking so raising Disperse & Fractal immediately disintegrates the text."))) {
-        u_lmap_source_mode = LMAP_BUILTIN_TEXT;
-        u_lmap_axis = LMAP_AXIS_XY;
-        u_lmap_color_en = true;
-        u_lmap_color_strength = 100.0f;
-        u_lmap_invert_luma = false;
+    // 원클릭 헬퍼: Slot A = Built-in Text (Color & Alpha) + Slot B = Gradient Wipe Pre-Comp (Disperse + Fractal + Opacity Invert)
+    if (DrawStudioButton(Tr("텍스트 가루 날리기 원클릭 세팅 (Slot A+B)##TextDisintBtn", "Apply Text Disintegration Setup (Slot A + B)##TextDisintBtn"), false, ImVec2(-1.0f, 26.0f), BTN_TRANSPORT,
+        Tr("Slot A에 내장 텍스트(Color & Alpha)를, Slot B에 그라데이션 와이프 Pre-Comp(Disperse + Fractal + Opacity 반전)를 자동 연결합니다. 이후 Disperse·Fractal 또는 Slot B UV Offset X를 움직여 텍스트가 가루로 흩어지며 사라지는 연출을 즉시 구현할 수 있습니다.",
+           "One-click setup: configures Slot A with Built-in Text (Color & Alpha) and auto-links Slot B to a Gradient Wipe Pre-Comp driving Disperse, Fractal, and inverted Opacity Map."))) {
+        // Slot A: Built-in Text -> Color & Alpha
+        u_lmap_slots[0].sourceMode = LMAP_BUILTIN_TEXT;
+        u_lmap_slots[0].axis = LMAP_AXIS_XY;
+        u_lmap_slots[0].invertLuma = false;
         u_lmap_uv_scale = 1.0f;
         u_lmap_uv_offset_x = 0.0f;
         u_lmap_uv_offset_y = 0.0f;
-        u_lmap_fractal_en = true;
-        u_lmap_fractal_strength = 100.0f;
-        u_disperse_lmap_strength = 1.0f;
+        u_lmap_slots[0].uvScale = 1.0f;
+        u_lmap_slots[0].uvOffsetX = 0.0f;
+        u_lmap_slots[0].uvOffsetY = 0.0f;
+        u_lmap_color_en = true;
+        u_lmap_color_strength = 100.0f;
+        u_lmap_color_slot = 0;
+
+        // Slot B: 재사용 가능한 "Wipe Gradient Pre-Comp" 탐색 또는 자동 생성
+        int curCompId = g_Compositions[g_ActiveCompIdx].compId;
+        int wipeCompId = -1;
+        for (const auto& comp : g_Compositions) {
+            if (comp.compId != curCompId && !WouldCreateCompCycle(curCompId, comp.compId) && comp.name == "Wipe Gradient Pre-Comp") {
+                wipeCompId = comp.compId;
+                break;
+            }
+        }
+        if (wipeCompId < 0 && (int)g_Compositions.size() < MAX_COMPOSITIONS) {
+            int newPcId = AddNewPreComp(false);
+            int pcIdx = FindCompositionIndexById(newPcId);
+            if (pcIdx >= 0) {
+                g_Compositions[pcIdx].name = "Wipe Gradient Pre-Comp";
+                FormLayer wipeSolid;
+                wipeSolid.layerId = g_NextLayerId++;
+                wipeSolid.name = "Gradient Wipe Plane";
+                wipeSolid.layerType = LAYER_SOLID;
+                wipeSolid.visible = true;
+                wipeSolid.blendMode = LAYER_BLEND_ALPHA;
+                wipeSolid.hasTimelineClipBound = false;
+                wipeSolid.solidWidth = 2200.0f;
+                wipeSolid.solidHeight = 1300.0f;
+                wipeSolid.solidColor[0] = 1.0f; wipeSolid.solidColor[1] = 1.0f; wipeSolid.solidColor[2] = 1.0f; wipeSolid.solidColor[3] = 1.0f;
+                wipeSolid.solidColor2[0] = 0.0f; wipeSolid.solidColor2[1] = 0.0f; wipeSolid.solidColor2[2] = 0.0f; wipeSolid.solidColor2[3] = 1.0f;
+                wipeSolid.solidGradEnabled = true;
+                wipeSolid.layerRotZ = 90.0f; // 좌->우 수평 그라데이션 와이프
+                g_Compositions[pcIdx].layers.clear();
+                g_Compositions[pcIdx].layers.push_back(wipeSolid);
+                g_Compositions[pcIdx].activeLayerIdx = 0;
+                wipeCompId = newPcId;
+            }
+        }
+
+        if (wipeCompId > 0) {
+            u_lmap_slots[1].sourceMode = LMAP_PRECOMP;
+            u_lmap_slots[1].precompId = wipeCompId;
+            u_lmap_slots[1].axis = LMAP_AXIS_XY;
+            u_lmap_slots[1].invertLuma = false;
+            u_lmap_slots[1].uvScale = 1.0f;
+            u_lmap_slots[1].uvOffsetX = 0.0f;
+            u_lmap_slots[1].uvOffsetY = 0.0f;
+            u_lmap_fractal_en = true;
+            u_lmap_fractal_strength = 100.0f;
+            u_lmap_fractal_slot = 1;
+            u_disperse_lmap_strength = 1.0f;
+            u_lmap_disperse_slot = 1;
+            u_lmap_opacity_en = true;
+            u_lmap_opacity_strength = 100.0f;
+            u_lmap_opacity_invert = true;
+            u_lmap_opacity_slot = 1;
+        }
+        else {
+            u_lmap_fractal_en = true;
+            u_lmap_fractal_strength = 100.0f;
+            u_lmap_fractal_slot = 0;
+            u_disperse_lmap_strength = 1.0f;
+            u_lmap_disperse_slot = 0;
+            u_lmap_opacity_en = true;
+            u_lmap_opacity_strength = 100.0f;
+            u_lmap_opacity_invert = true;
+            u_lmap_opacity_slot = 1;
+        }
+
         if (u_base_form_type == FORM_BOX_GRID) {
             u_form_size_x = 800.0f;
             u_form_size_y = 400.0f;
             RebuildParticleBuffer();
         }
         g_TextMapDirty = true;
+        SyncGlobalsToFormLayer(g_FormLayers[active_form_layer_idx]);
+        SyncActiveCompFromGlobals();
         RecordUndoHistoryIfChanged();
-        g_SaveStatusText = Tr("텍스트 가루 날리기 세팅 완료 — Disperse / Fractal 값을 올려보세요!",
-                              "Text Disintegration Setup applied — raise Disperse & Fractal sliders!");
-        g_SaveStatusTimer = 3.2f;
+        g_SaveStatusText = Tr("Slot A(텍스트) + Slot B(그라데이션 와이프) 분해 세팅 완료! Disperse/Fractal 및 Slot B UV Offset을 조절해 보세요.",
+                              "Text Disintegration Setup ready (Slot A: Text, Slot B: Wipe Gradient)! Raise Disperse/Fractal or animate Map B UV Offset.");
+        g_SaveStatusTimer = 3.8f;
     }
 
-    if (u_lmap_source_mode == LMAP_CUSTOM_IMAGE) {
+    ImGui::Spacing();
+
+    // Slot A | Slot B | Slot C 전환 탭 바 (활성 슬롯 LED 표시)
+    {
+        float availW = std::max(180.0f, ImGui::GetContentRegionAvail().x);
+        const float gap = 5.0f;
+        float btnW = std::floor((availW - gap * 2.0f) / 3.0f);
+        const char* slotTabLabels[3] = { "Slot A", "Slot B", "Slot C" };
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+            if (s > 0) ImGui::SameLine(0, gap);
+            float w = (s == MAX_LMAP_SLOTS - 1) ? std::max(56.0f, availW - (btnW + gap) * 2.0f) : btnW;
+            bool isSel = (u_lmap_active_slot_tab == s);
+            bool isActive = (u_lmap_slots[s].sourceMode != LMAP_NONE);
+            char lbl[48];
+            snprintf(lbl, sizeof(lbl), "  %s##LMapSlotTab%d", slotTabLabels[s], s);
+            if (DrawStudioButton(lbl, isSel, ImVec2(w, 25.0f), isSel ? BTN_ACTION : BTN_TOOL,
+                Tr("독립 Layer Map 소스 슬롯을 전환합니다 (각 채널은 Slot A/B/C 중 원하는 소스를 개별 지정할 수 있습니다).",
+                   "Switch independent Layer Map source slot (each channel can choose Slot A, B, or C independently)."))) {
+                u_lmap_active_slot_tab = s;
+            }
+            ImVec2 rMin = ImGui::GetItemRectMin();
+            ImVec2 rMax = ImGui::GetItemRectMax();
+            ImVec2 ledPos(rMin.x + 11.0f, (rMin.y + rMax.y) * 0.5f);
+            ImU32 ledCol = isActive ? T.semPlay : T.border;
+            dl->AddCircleFilled(ledPos, 3.5f, ledCol, 12);
+        }
+
+        // 3개 슬롯 요약 상태 표시
+        auto shortSrcName = [&](int s) -> std::string {
+            const LayerMapSlot& sl = u_lmap_slots[s];
+            if (sl.sourceMode == LMAP_NONE) return "Off";
+            if (sl.sourceMode == LMAP_TIMELINE_MEDIA) return Tr("미디어", "Media");
+            if (sl.sourceMode == LMAP_CUSTOM_IMAGE) return sl.customPath.empty() ? Tr("이미지(미로드)", "Image(Empty)") : GetShortFileName(sl.customPath);
+            if (sl.sourceMode == LMAP_BUILTIN_TEXT) return Tr("텍스트", "Text");
+            if (sl.sourceMode == LMAP_PRECOMP) {
+                int pcIdx = FindCompositionIndexById(sl.precompId);
+                return (pcIdx >= 0) ? g_Compositions[pcIdx].name : "Pre-Comp";
+            }
+            return "Off";
+        };
+        std::string slotSummary = "A: " + shortSrcName(0) + "  |  B: " + shortSrcName(1) + "  |  C: " + shortSrcName(2);
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", slotSummary.c_str());
+    }
+
+    ImGui::Spacing();
+    const int curS = u_lmap_active_slot_tab;
+    LayerMapSlot& curSlot = u_lmap_slots[curS];
+    const char* slotShortNames[3] = { "Slot A", "Slot B", "Slot C" };
+
+    ImGui::PushID(4200 + curS);
+    const char* srcItemsKo[] = {
+        "사용 안 함 (None)",
+        "씬 미디어 레이어 (Scene Media Layer)",
+        "사용자 이미지 (Custom Image)",
+        "내장 텍스트 (Built-in Text)",
+        "프리컴프 실시간 출력 (Pre-Comp Source)"
+    };
+    const char* srcItemsEn[] = {
+        "None",
+        "Scene Media Layer (Image / Video)",
+        "Custom Image",
+        "Built-in Text",
+        "Pre-Comp Source (Live FBO)"
+    };
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::Combo("##LMapSrcCombo", &curSlot.sourceMode, (u_app_language == 0) ? srcItemsKo : srcItemsEn, 5)) {
+        if (curSlot.sourceMode == LMAP_BUILTIN_TEXT) g_TextMapDirty = true;
+        if (curSlot.sourceMode == LMAP_PRECOMP) {
+            int curCompId = g_Compositions[g_ActiveCompIdx].compId;
+            if (FindCompositionIndexById(curSlot.precompId) < 0 || WouldCreateCompCycle(curCompId, curSlot.precompId)) {
+                curSlot.precompId = -1;
+                for (const auto& c : g_Compositions) {
+                    if (!WouldCreateCompCycle(curCompId, c.compId)) { curSlot.precompId = c.compId; break; }
+                }
+            }
+        }
+        if (curS == 0) {
+            u_lmap_source_mode = curSlot.sourceMode;
+            u_lmap_precomp_id = curSlot.precompId;
+        }
+        RecordUndoHistoryIfChanged();
+    }
+    SetHoverHint(Tr("현재 선택된 슬롯(Slot A/B/C)의 텍스처 소스를 지정합니다.",
+                    "Select the texture source for the currently selected Layer Map slot (Slot A / B / C)."));
+
+    if (curSlot.sourceMode == LMAP_CUSTOM_IMAGE) {
         ImGui::Spacing();
         if (DrawStudioButton(Tr("맵 이미지 불러오기...##LoadLMapBtn", "Load Map Image...##LoadLMapBtn"), false, ImVec2(175.0f, 26.0f), BTN_ACTION,
-            Tr("Layer Map 전용 이미지 파일(PNG/JPG/BMP/WEBP)을 불러옵니다.", "Load a dedicated Layer Map image file (PNG/JPG/BMP/WEBP)."), !isDialogOpen)) {
-            RequestOpenFileAsync(11, "Image\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0All Files (*.*)\0*.*\0");
+            Tr("이 슬롯 전용 이미지 파일(PNG/JPG/BMP/WEBP)을 불러옵니다.", "Load a dedicated Layer Map image file for this slot (PNG/JPG/BMP/WEBP)."), !isDialogOpen)) {
+            RequestOpenFileAsync(11, "Image\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0All Files (*.*)\0*.*\0", curS);
         }
         ImGui::SameLine(0, 8.0f);
-        if (layerMapTexture != 0 && !u_lmap_custom_path.empty()) {
+        int slotW = (active_form_layer_idx >= 0 && active_form_layer_idx < MAX_FORM_LAYERS) ? g_FormLayerGpu[active_form_layer_idx].slotLmapW[curS] : 0;
+        int slotH = (active_form_layer_idx >= 0 && active_form_layer_idx < MAX_FORM_LAYERS) ? g_FormLayerGpu[active_form_layer_idx].slotLmapH[curS] : 0;
+        if (!curSlot.customPath.empty()) {
             ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s (%dx%d)",
-                GetShortFileName(u_lmap_custom_path).c_str(), layerMapTexW, layerMapTexH);
+                GetShortFileName(curSlot.customPath).c_str(), slotW, slotH);
         }
         else {
             ImGui::TextColored(ColU32ToVec4(T.semState), "%s", Tr("이미지 미로드", "No image loaded"));
         }
     }
-    else if (u_lmap_source_mode == LMAP_TIMELINE_MEDIA) {
-        if (useBgImage && bgTexture != 0) {
-            ImGui::TextColored(ColU32ToVec4(T.semPlay), "%s %dx%d (%s)",
-                Tr("연결됨:", "Linked:"), loaded_bg_w, loaded_bg_h, useBgVideo ? "Video" : "Image");
+    else if (curSlot.sourceMode == LMAP_TIMELINE_MEDIA) {
+        ImGui::Spacing();
+        int selMediaIdx = FindSceneLayerIndexById(curSlot.mediaLayerId);
+        if (selMediaIdx >= 0 && g_FormLayers[selMediaIdx].layerType != LAYER_MEDIA) selMediaIdx = -1;
+        int mediaCount = 0;
+        for (const auto& ly : g_FormLayers) {
+            if (ly.layerType == LAYER_MEDIA && !ly.mediaPath.empty()) ++mediaCount;
         }
-        else {
+        std::string mPreview = (selMediaIdx >= 0)
+            ? g_FormLayers[selMediaIdx].name
+            : std::string(Tr("자동: 첫 번째 활성 미디어 레이어", "Auto: First Active Media Layer"));
+        ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 86.0f));
+        if (ImGui::BeginCombo(Tr("미디어 레이어##LMapMediaLayerCmb", "Media Layer##LMapMediaLayerCmb"), mPreview.c_str())) {
+            if (ImGui::Selectable(Tr("자동: 첫 번째 활성 미디어 레이어##AutoMediaL", "Auto: First Active Media Layer##AutoMediaL"), curSlot.mediaLayerId <= 0)) {
+                curSlot.mediaLayerId = -1;
+                RecordUndoHistoryIfChanged();
+            }
+            for (const auto& ly : g_FormLayers) {
+                if (ly.layerType != LAYER_MEDIA || ly.mediaPath.empty()) continue;
+                bool sel = (curSlot.mediaLayerId == ly.layerId);
+                char opt[160];
+                snprintf(opt, sizeof(opt), "[%s] %s##LMML%d", ly.mediaIsVideo ? "VID" : "IMG", ly.name.c_str(), ly.layerId);
+                if (ImGui::Selectable(opt, sel)) {
+                    curSlot.mediaLayerId = ly.layerId;
+                    RecordUndoHistoryIfChanged();
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine(0, 6.0f);
+        if (DrawStudioButton("+ Media##LMapAddMediaBtn", false, ImVec2(76.0f, 22.0f), BTN_ACTION,
+            Tr("새 이미지/비디오 미디어 레이어를 가져옵니다.", "Import a new image/video media layer."), !isDialogOpen && (int)g_FormLayers.size() < MAX_FORM_LAYERS)) {
+            g_TargetTrackForNewMedia = -1;
+            RequestOpenFileAsync(14, "Visual Media (*.png;*.jpg;*.bmp;*.webp;*.mp4;*.mov;*.avi;*.mkv;*.webm)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
+        }
+        if (mediaCount == 0 && !useBgImage) {
             ImGui::TextColored(ColU32ToVec4(T.semState), "%s",
-                Tr("* 타임라인에 이미지 또는 비디오 미디어 클립을 먼저 가져오세요.",
-                   "* Import an image or video media clip on the Timeline first."));
+                Tr("* 씬에 미디어 레이어를 먼저 추가해 주세요 (+ Media 버튼 또는 드래그 앤 드롭).",
+                   "* Add a Media Layer first (+ Media button or drag & drop)."));
         }
     }
-    else if (u_lmap_source_mode == LMAP_PRECOMP) {
-        EnsureCompositionsInitialized();
+    else if (curSlot.sourceMode == LMAP_PRECOMP) {
         ImGui::Spacing();
         int curCompId = g_Compositions[g_ActiveCompIdx].compId;
-        int selIdx = FindCompositionIndexById(u_lmap_precomp_id);
-        std::string preview = (selIdx >= 0 && !WouldCreateCompCycle(curCompId, u_lmap_precomp_id))
+        int selIdx = FindCompositionIndexById(curSlot.precompId);
+        std::string preview = (selIdx >= 0 && !WouldCreateCompCycle(curCompId, curSlot.precompId))
             ? g_Compositions[selIdx].name
             : std::string(Tr("프리컴프 선택 안 됨", "No Pre-Comp Selected"));
-        ImGui::SetNextItemWidth(std::max(150.0f, ImGui::GetContentRegionAvail().x - 108.0f));
+        ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 108.0f));
         if (ImGui::BeginCombo(Tr("소스 프리컴프##LMapPreCompCombo", "Pre-Comp##LMapPreCompCombo"), preview.c_str())) {
             for (int ci = 0; ci < (int)g_Compositions.size(); ++ci) {
                 const auto& cand = g_Compositions[ci];
                 if (WouldCreateCompCycle(curCompId, cand.compId)) continue;
-                bool sel = (u_lmap_precomp_id == cand.compId);
+                bool sel = (curSlot.precompId == cand.compId);
                 char opt[128];
                 snprintf(opt, sizeof(opt), "%s##LMPC%d", cand.name.c_str(), cand.compId);
                 if (ImGui::Selectable(opt, sel)) {
-                    u_lmap_precomp_id = cand.compId;
+                    curSlot.precompId = cand.compId;
+                    if (curS == 0) u_lmap_precomp_id = cand.compId;
                     RecordUndoHistoryIfChanged();
                 }
                 if (sel) ImGui::SetItemDefaultFocus();
@@ -4935,19 +5096,20 @@ inline void DrawInspectorLayerMapsSection() {
         }
         ImGui::SameLine(0, 6.0f);
         if (DrawStudioButton("+ Pre-Comp##LMapNewPC", false, ImVec2(96.0f, 22.0f), BTN_ACTION,
-            Tr("새 Pre-Comp를 생성하고 이 Layer Map 소스로 즉시 연결합니다.", "Create a new Pre-Comp and link it as this Layer Map source."),
+            Tr("새 Pre-Comp를 생성하고 현재 슬롯에 즉시 연결합니다.", "Create a new Pre-Comp and link it to this slot."),
             (int)g_Compositions.size() < MAX_COMPOSITIONS)) {
             int newId = AddNewPreComp(false);
             if (newId > 0) {
-                u_lmap_precomp_id = newId;
+                curSlot.precompId = newId;
+                if (curS == 0) u_lmap_precomp_id = newId;
                 RecordUndoHistoryIfChanged();
             }
         }
         ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
-            Tr("* 선택한 Pre-Comp의 실시간 오프스크린 렌더링 결과가 이 Form의 Color/Displace/Size/Disperse 맵으로 직접 입력됩니다.",
-               "* Live offscreen render of the selected Pre-Comp feeds directly into Color, Displace, Size, and Disperse Layer Maps."));
+            Tr("* 선택한 Pre-Comp의 실시간 오프스크린 출력이 이 슬롯에 연결된 모든 채널로 직접 공급됩니다.",
+               "* Live offscreen output of the selected Pre-Comp feeds all channels assigned to this slot."));
     }
-    else if (u_lmap_source_mode == LMAP_BUILTIN_TEXT) {
+    else if (curSlot.sourceMode == LMAP_BUILTIN_TEXT) {
         ImGui::Spacing();
         ImGui::TextColored(ColU32ToVec4(T.accent), "%s",
             Tr("내장 텍스트 생성기 (UTF-8 한글/영문/기호 · 2048x1024)", "Built-in Text Generator (UTF-8 Multiline · 2048x1024)"));
@@ -4965,7 +5127,6 @@ inline void DrawInspectorLayerMapsSection() {
         SetHoverHint(Tr("한글, 영문, 기호 및 줄바꿈(Enter)을 자유롭게 입력하면 고해상도 텍스처로 변환됩니다.",
             "Enter multiline UTF-8 text (Korean, English, symbols). Texture regenerates only on change."));
 
-        // 시스템 폰트 프리셋 + 직접 입력
         const char* fontPresets[] = { "Malgun Gothic", "Arial", "Impact", "Segoe UI", "Consolas", "Times New Roman", "Georgia" };
         int presetIdx = -1;
         for (int i = 0; i < IM_ARRAYSIZE(fontPresets); ++i) {
@@ -5035,78 +5196,159 @@ inline void DrawInspectorLayerMapsSection() {
         }
     }
 
-    if (u_lmap_source_mode == LMAP_NONE) { EndInspectorDepthSection(sec); return; }
-
-    ImGui::Spacing();
-    const char* axisItemsKo[] = {
-        "XY 평면 (Front Projection)",
-        "XZ 평면 (Top-Down Projection)",
-        "YZ 평면 (Side Projection)",
-        "구면 투영 (Spherical UV)",
-        "원통형 투영 (Cylindrical UV)"
-    };
-    const char* axisItemsEn[] = {
-        "XY (Front Projection)",
-        "XZ (Top-Down Projection)",
-        "YZ (Side Projection)",
-        "Spherical (360 Equirectangular UV)",
-        "Cylindrical (Wrap Around Y UV)"
-    };
-    if (ImGui::Combo(Tr("투영 방식 (Projection Mode)##LMapAxis", "Projection Mode##LMapAxis"), &u_lmap_axis,
-        (u_app_language == 0) ? axisItemsKo : axisItemsEn, 5)) {
-        RecordUndoHistoryIfChanged();
-    }
-    SetHoverHint(Tr("평면(XY/XZ/YZ), 구면(Spherical), 원통형(Cylindrical) UV 투영 방식을 선택합니다.",
-        "Select planar (XY/XZ/YZ), Spherical, or Cylindrical UV projection for Layer Maps."));
-
-    if (u_lmap_source_mode == LMAP_TIMELINE_MEDIA) {
-        const char* timeModesKo[] = { "현재 시간 (Current Time)", "루프 (Loop)", "정지 프레임 (Freeze Frame)" };
-        const char* timeModesEn[] = { "Current Time", "Loop", "Freeze Frame" };
-        if (ImGui::Combo(Tr("시간 샘플링##LMapTimeMode", "Time Sampling##LMapTimeMode"), &u_lmap_time_mode,
-            (u_app_language == 0) ? timeModesKo : timeModesEn, 3)) {
+    if (curSlot.sourceMode != LMAP_NONE) {
+        ImGui::Spacing();
+        const char* axisItemsKo[] = {
+            "XY 평면 (Front Projection)",
+            "XZ 평면 (Top-Down Projection)",
+            "YZ 평면 (Side Projection)",
+            "구면 투영 (Spherical UV)",
+            "원통형 투영 (Cylindrical UV)"
+        };
+        const char* axisItemsEn[] = {
+            "XY (Front Projection)",
+            "XZ (Top-Down Projection)",
+            "YZ (Side Projection)",
+            "Spherical (360 Equirectangular UV)",
+            "Cylindrical (Wrap Around Y UV)"
+        };
+        if (ImGui::Combo(Tr("투영 방식 (Projection)##LMapAxis", "Projection Mode##LMapAxis"), &curSlot.axis,
+            (u_app_language == 0) ? axisItemsKo : axisItemsEn, 5)) {
+            if (curS == 0) u_lmap_axis = curSlot.axis;
             RecordUndoHistoryIfChanged();
         }
-        SetHoverHint(Tr("비디오/미디어 클립 소스의 시간 샘플링 모드 (Freeze Frame 선택 시 지정 시점 프레임을 고정 샘플링).",
-            "Video/media clip time sampling mode (Freeze Frame extracts and caches a fixed timestamp frame)."));
-        if (u_lmap_time_mode == LMAP_TIME_FREEZE) {
-            SliderFloatAuto("Map Freeze Time", &u_lmap_freeze_time, 0.0f, 300.0f, 0.0f, "%.2f s",
-                Tr("Freeze Frame 모드에서 추출할 비디오 타임스탬프 (초).", "Timestamp (seconds) to freeze for video Layer Map."));
+        SetHoverHint(Tr("이 슬롯의 평면(XY/XZ/YZ), 구면(Spherical), 원통형(Cylindrical) UV 투영 방식을 선택합니다.",
+            "Select planar (XY/XZ/YZ), Spherical, or Cylindrical UV projection for this slot."));
+
+        if (curSlot.sourceMode == LMAP_TIMELINE_MEDIA) {
+            const char* timeModesKo[] = { "현재 시간 (Current Time)", "루프 (Loop)", "정지 프레임 (Freeze Frame)" };
+            const char* timeModesEn[] = { "Current Time", "Loop", "Freeze Frame" };
+            if (ImGui::Combo(Tr("시간 샘플링##LMapTimeMode", "Time Sampling##LMapTimeMode"), &curSlot.timeMode,
+                (u_app_language == 0) ? timeModesKo : timeModesEn, 3)) {
+                if (curS == 0) u_lmap_time_mode = curSlot.timeMode;
+                RecordUndoHistoryIfChanged();
+            }
+            if (curSlot.timeMode == LMAP_TIME_FREEZE) {
+                if (curS == 0) {
+                    SliderFloatAuto("Map Freeze Time", &u_lmap_freeze_time, 0.0f, 300.0f, 0.0f, "%.2f s",
+                        Tr("Freeze Frame 모드에서 추출할 비디오 타임스탬프 (초).", "Timestamp (seconds) to freeze for video Layer Map."));
+                    curSlot.freezeTime = u_lmap_freeze_time;
+                }
+                else {
+                    const char* frzParamName = (curS == 1) ? "Map B Freeze Time" : "Map C Freeze Time";
+                    SliderFloatAuto(frzParamName, &curSlot.freezeTime, 0.0f, 300.0f, 0.0f, "%.2f s",
+                        Tr("Freeze Frame 모드에서 추출할 비디오 타임스탬프 (초).", "Timestamp (seconds) to freeze for video Layer Map."));
+                }
+            }
+        }
+
+        if (ImGui::Checkbox(Tr("휘도 반전 (Invert Luminance)##LMapInv", "Invert Luminance##LMapInv"), &curSlot.invertLuma)) {
+            if (curS == 0) u_lmap_invert_luma = curSlot.invertLuma;
+            RecordUndoHistoryIfChanged();
+        }
+        if (curS == 0) {
+            SliderFloatAuto("Layer Map UV Scale", &u_lmap_uv_scale, 0.1f, 5.0f, 1.0f, "%.2f x",
+                Tr("Slot A 텍스처 투영 확대/축소 배율.", "Slot A UV zoom scale."));
+            SliderFloatAuto("Layer Map UV Offset X", &u_lmap_uv_offset_x, -2.0f, 2.0f, 0.0f, "%.2f",
+                Tr("Slot A 텍스처 수평 UV 오프셋.", "Slot A horizontal UV offset."));
+            SliderFloatAuto("Layer Map UV Offset Y", &u_lmap_uv_offset_y, -2.0f, 2.0f, 0.0f, "%.2f",
+                Tr("Slot A 텍스처 수직 UV 오프셋.", "Slot A vertical UV offset."));
+            curSlot.uvScale = u_lmap_uv_scale;
+            curSlot.uvOffsetX = u_lmap_uv_offset_x;
+            curSlot.uvOffsetY = u_lmap_uv_offset_y;
+        }
+        else {
+            const char* pScale = (curS == 1) ? "Map B UV Scale" : "Map C UV Scale";
+            const char* pOffX  = (curS == 1) ? "Map B UV Offset X" : "Map C UV Offset X";
+            const char* pOffY  = (curS == 1) ? "Map B UV Offset Y" : "Map C UV Offset Y";
+            SliderFloatAuto(pScale, &curSlot.uvScale, 0.1f, 5.0f, 1.0f, "%.2f x",
+                Tr("이 슬롯의 텍스처 투영 확대/축소 배율.", "UV zoom scale for this slot."));
+            SliderFloatAuto(pOffX, &curSlot.uvOffsetX, -2.0f, 2.0f, 0.0f, "%.2f",
+                Tr("이 슬롯의 수평 UV 오프셋 (와이프 애니메이션에 활용 가능).", "Horizontal UV offset for this slot (great for animating wipe transitions)."));
+            SliderFloatAuto(pOffY, &curSlot.uvOffsetY, -2.0f, 2.0f, 0.0f, "%.2f",
+                Tr("이 슬롯의 수직 UV 오프셋.", "Vertical UV offset for this slot."));
         }
     }
+    ImGui::PopID();
 
-    if (ImGui::Checkbox(Tr("휘도 반전 (Invert Luminance)##LMapInv", "Invert Luminance##LMapInv"), &u_lmap_invert_luma)) {
-        RecordUndoHistoryIfChanged();
+    bool anySlotActive = (u_lmap_slots[0].sourceMode != LMAP_NONE)
+                      || (u_lmap_slots[1].sourceMode != LMAP_NONE)
+                      || (u_lmap_slots[2].sourceMode != LMAP_NONE);
+    if (!anySlotActive) {
+        SyncGlobalsToFormLayer(g_FormLayers[active_form_layer_idx]);
+        EndInspectorDepthSection(sec);
+        return;
     }
-    SliderFloatAuto("Layer Map UV Scale", &u_lmap_uv_scale, 0.1f, 5.0f, 1.0f, "%.2f x",
-        Tr("텍스처 투영 확대/축소 배율.", "Layer Map UV zoom scale."));
-    SliderFloatAuto("Layer Map UV Offset X", &u_lmap_uv_offset_x, -2.0f, 2.0f, 0.0f, "%.2f",
-        Tr("텍스처 수평 UV 오프셋.", "Layer Map horizontal UV offset."));
-    SliderFloatAuto("Layer Map UV Offset Y", &u_lmap_uv_offset_y, -2.0f, 2.0f, 0.0f, "%.2f",
-        Tr("텍스처 수직 UV 오프셋.", "Layer Map vertical UV offset."));
 
+    // 채널별 독립 슬롯 선택 헬퍼 (우측 정렬 68px 콤보)
+    auto drawChannelSlotSelector = [&](const char* comboId, int* slotIdxPtr) {
+        *slotIdxPtr = std::clamp(*slotIdxPtr, 0, MAX_LMAP_SLOTS - 1);
+        float rightLocalX = ImGui::GetWindowContentRegionMax().x;
+        float curEndLocalX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        float comboW = 70.0f;
+        if (rightLocalX - curEndLocalX >= comboW + 6.0f) {
+            ImGui::SameLine(rightLocalX - comboW);
+        }
+        else {
+            ImGui::SameLine(0, 6.0f);
+        }
+        ImGui::SetNextItemWidth(comboW);
+        if (ImGui::Combo(comboId, slotIdxPtr, slotShortNames, MAX_LMAP_SLOTS)) {
+            RecordUndoHistoryIfChanged();
+        }
+        SetHoverHint(Tr("이 채널이 샘플링할 Layer Map 소스 슬롯 (Slot A / B / C)을 선택합니다.",
+                        "Choose which Layer Map source slot (Slot A, B, or C) drives this channel."));
+    };
+
+    ImGui::Spacing();
     ImGui::Separator();
-    if (ImGui::Checkbox(Tr("Color & Alpha Map 활성화##LMapColEn", "Enable Color & Alpha Map##LMapColEn"), &u_lmap_color_en)) {
+    ImGui::TextColored(ColU32ToVec4(T.accent), "%s",
+        Tr("채널별 슬롯 매핑 (Per-Channel Map Assignment)", "Per-Channel Map Assignment (Slot A / B / C)"));
+
+    // 1) Color & Alpha Map
+    if (ImGui::Checkbox(Tr("Color & Alpha Map##LMapColEn", "Color & Alpha Map##LMapColEn"), &u_lmap_color_en)) {
         RecordUndoHistoryIfChanged();
     }
+    drawChannelSlotSelector("##SlotCol", &u_lmap_color_slot);
     if (u_lmap_color_en) {
         SliderFloatAuto("Map Color Strength", &u_lmap_color_strength, 0.0f, 100.0f, 100.0f, "%.0f%%",
             Tr("텍스처 RGB/Alpha를 파티클 색상에 혼합하는 강도 (0~100%).", "Blend strength of texture RGB/Alpha onto particles (0-100%)."));
     }
 
+    // 2) Opacity Map (NEW - Part B)
     ImGui::Separator();
-    if (ImGui::Checkbox(Tr("Size Map 활성화##LMapSizeEn", "Enable Size Map##LMapSizeEn"), &u_lmap_size_en)) {
+    if (ImGui::Checkbox(Tr("Opacity Map (투명도 맵)##LMapOpacEn", "Opacity Map##LMapOpacEn"), &u_lmap_opacity_en)) {
         RecordUndoHistoryIfChanged();
     }
+    drawChannelSlotSelector("##SlotOpac", &u_lmap_opacity_slot);
+    if (u_lmap_opacity_en) {
+        if (ImGui::Checkbox(Tr("투명도 반전 (밝은 영역을 투명하게)##LMapOpacInv", "Invert Opacity (Bright = Transparent)##LMapOpacInv"), &u_lmap_opacity_invert)) {
+            RecordUndoHistoryIfChanged();
+        }
+        SetHoverHint(Tr("체크 시 그라데이션의 밝은(흰색) 영역이 지나간 뒤 파티클이 투명하게 사라집니다.",
+                        "When enabled, bright texture regions fade particles out to transparent (ideal for disintegration wipes)."));
+        SliderFloatAuto("Map Opacity Strength", &u_lmap_opacity_strength, 0.0f, 100.0f, 100.0f, "%.0f%%",
+            Tr("Opacity Map이 파티클 알파(0.0~1.0)에 미치는 강도.", "Strength of Opacity Map attenuation on particle alpha (0-100%)."));
+    }
+
+    // 3) Size Map
+    ImGui::Separator();
+    if (ImGui::Checkbox(Tr("Size Map##LMapSizeEn", "Size Map##LMapSizeEn"), &u_lmap_size_en)) {
+        RecordUndoHistoryIfChanged();
+    }
+    drawChannelSlotSelector("##SlotSize", &u_lmap_size_slot);
     if (u_lmap_size_en) {
         SliderFloatAuto("Map Size Strength", &u_lmap_size_strength, 0.0f, 200.0f, 100.0f, "%.0f%%",
             Tr("텍스처 밝기(Luminance)에 따라 파티클 크기를 조절합니다 (어두울수록 작아짐).",
                "Modulates particle size by texture luminance (darker = smaller, brighter = larger)."));
     }
 
+    // 4) Displace Map
     ImGui::Separator();
-    if (ImGui::Checkbox(Tr("Displace Map 활성화##LMapDispEn", "Enable Displace Map##LMapDispEn"), &u_lmap_disp_en)) {
+    if (ImGui::Checkbox(Tr("Displace Map##LMapDispEn", "Displace Map##LMapDispEn"), &u_lmap_disp_en)) {
         RecordUndoHistoryIfChanged();
     }
+    drawChannelSlotSelector("##SlotDisp", &u_lmap_disp_slot);
     if (u_lmap_disp_en) {
         if (ImGui::Checkbox(Tr("양방향 변위 (0.5 기준 ± Bipolar)##LMapBip", "Bipolar Displacement (+/- around 0.5)##LMapBip"), &u_lmap_disp_bipolar)) {
             RecordUndoHistoryIfChanged();
@@ -5119,45 +5361,65 @@ inline void DrawInspectorLayerMapsSection() {
             Tr("텍스처 밝기 기반 Z축 3D 위치 변위 강도.", "Z-axis 3D displacement amount driven by texture luminance."));
     }
 
+    // 5) Fractal Strength Map
     ImGui::Separator();
-    if (ImGui::Checkbox(Tr("Fractal Strength Map 활성화##LMapFracEn", "Enable Fractal Strength Map##LMapFracEn"), &u_lmap_fractal_en)) {
+    if (ImGui::Checkbox(Tr("Fractal Strength Map##LMapFracEn", "Fractal Strength Map##LMapFracEn"), &u_lmap_fractal_en)) {
         RecordUndoHistoryIfChanged();
     }
+    drawChannelSlotSelector("##SlotFrac", &u_lmap_fractal_slot);
     if (u_lmap_fractal_en) {
         SliderFloatAuto("Map Fractal Strength", &u_lmap_fractal_strength, 0.0f, 100.0f, 100.0f, "%.0f%%",
             Tr("텍스처 밝기가 높은 영역에만 프랙탈 노이즈 변위를 강하게 적용합니다.",
                "Masks fractal noise displacement so brighter texture regions receive stronger turbulence."));
     }
 
+    // 6) Disperse Mask Map
     ImGui::Separator();
-    if (ImGui::Checkbox(Tr("Rotation Map 활성화##LMapRotEn", "Enable Rotation Map##LMapRotEn"), &u_lmap_rot_en)) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(ColU32ToVec4(T.textPrimary), "%s", Tr("Disperse Mask (분산 마스크)", "Disperse Mask"));
+    drawChannelSlotSelector("##SlotDisperse", &u_lmap_disperse_slot);
+    SliderFloatAuto("Disperse Layer Map", &u_disperse_lmap_strength, 0.0f, 2.0f, 0.0f, "%.2f",
+        Tr("지정된 슬롯의 텍스처 밝기가 높은 영역에만 Disperse(가루 분산)를 집중 적용합니다.",
+           "Masks particle Disperse scatter intensity using the luminance of the assigned Layer Map slot."));
+
+    // 7) Rotation Map
+    ImGui::Separator();
+    if (ImGui::Checkbox(Tr("Rotation Map##LMapRotEn", "Rotation Map##LMapRotEn"), &u_lmap_rot_en)) {
         RecordUndoHistoryIfChanged();
     }
+    drawChannelSlotSelector("##SlotRot", &u_lmap_rot_slot);
     if (u_lmap_rot_en) {
         SliderFloatAuto("Map Rotation Strength", &u_lmap_rot_strength, -360.0f, 360.0f, 180.0f, "%.1f deg",
             Tr("텍스처 밝기에 따라 개별 파티클의 2D/3D 회전각을 제어합니다.",
                "Controls individual 2D/3D particle rotation angle from texture luminance."));
     }
 
+    // 8) Twist Map
     ImGui::Separator();
-    if (ImGui::Checkbox(Tr("Twist Map 활성화##LMapTwEn", "Enable Twist Map##LMapTwEn"), &u_lmap_twist_en)) {
+    if (ImGui::Checkbox(Tr("Twist Map##LMapTwEn", "Twist Map##LMapTwEn"), &u_lmap_twist_en)) {
         RecordUndoHistoryIfChanged();
     }
+    drawChannelSlotSelector("##SlotTwist", &u_lmap_twist_slot);
     if (u_lmap_twist_en) {
         SliderFloatAuto("Map Twist Strength", &u_lmap_twist_strength, 0.0f, 100.0f, 100.0f, "%.0f%%",
             Tr("텍스처 밝기가 높은 영역에만 Twist 비틀림이 강하게 적용되도록 마스킹합니다.",
                "Masks Twist deformation so brighter texture regions receive stronger twist."));
     }
 
+    // 9) Audio Strength Map
     ImGui::Separator();
-    if (ImGui::Checkbox(Tr("Audio Strength Map 활성화##LMapAudEn", "Enable Audio Strength Map##LMapAudEn"), &u_lmap_audio_en)) {
+    if (ImGui::Checkbox(Tr("Audio Strength Map##LMapAudEn", "Audio Strength Map##LMapAudEn"), &u_lmap_audio_en)) {
         RecordUndoHistoryIfChanged();
     }
+    drawChannelSlotSelector("##SlotAud", &u_lmap_audio_slot);
     if (u_lmap_audio_en) {
         SliderFloatAuto("Map Audio Strength", &u_lmap_audio_strength, 0.0f, 100.0f, 100.0f, "%.0f%%",
             Tr("텍스처 밝기가 높은 영역에만 오디오 반응(스펙트럼/지터/프랙탈/스피어)이 적용되도록 마스킹합니다.",
                "Masks audio reactivity so only brighter texture regions respond to audio input."));
     }
+
+    SyncGlobalsToFormLayer(g_FormLayers[active_form_layer_idx]);
+    SyncActiveCompFromGlobals();
     EndInspectorDepthSection(sec);
 }
 
@@ -5806,28 +6068,34 @@ inline void DrawInspectorFormLayersBar() {
     bool canMoveUp = (active_form_layer_idx + 1 < (int)g_FormLayers.size());
     bool canMoveDown = (active_form_layer_idx > 0);
 
-    // 1행: 레이어 타입별 생성 고정 크기 버튼 (+ Form / + Solid / + Null / + Adj / + PreC)
+    // 1행: 레이어 타입별 생성 고정 크기 버튼 (+ Form / + Media / + Solid / + Null / + Adj / + PreC)
     float flRowRightX = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
     if (DrawStudioButton("+ Form##AddFormL", false, ImVec2(62.0f, 24.0f), BTN_TRANSPORT,
         Tr("새 3D 파티클 Form 레이어를 스택 상단에 추가합니다.", "Add a new 3D particle Form Layer to the stack."), canAdd)) {
         AddNewSceneLayer(LAYER_FORM);
     }
     ImGui::SameLine(0, 5.0f);
+    if (DrawStudioButton("+ Media##AddMediaL", false, ImVec2(66.0f, 24.0f), BTN_TRANSPORT,
+        Tr("새 독립 3D 이미지/비디오 미디어 레이어(LAYER_MEDIA)를 추가하고 타임라인에 배치합니다.", "Import an image or video as an independent 3D Media Layer synced to the Timeline."), canAdd && !isDialogOpen)) {
+        g_TargetTrackForNewMedia = -1;
+        RequestOpenFileAsync(14, "Visual Media (*.png;*.jpg;*.bmp;*.webp;*.mp4;*.mov;*.avi;*.mkv;*.webm)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
+    }
+    if (flRowRightX - ImGui::GetItemRectMax().x >= 68.0f) ImGui::SameLine(0, 5.0f);
     if (DrawStudioButton("+ Solid##AddSolidL", false, ImVec2(62.0f, 24.0f), BTN_ACTION,
         Tr("새 3D 단색/그라데이션 평면(Solid) 레이어를 추가합니다.", "Add a new 3D Solid / Gradient plane layer."), canAdd)) {
         AddNewSceneLayer(LAYER_SOLID);
     }
-    ImGui::SameLine(0, 5.0f);
+    if (flRowRightX - ImGui::GetItemRectMax().x >= 62.0f) ImGui::SameLine(0, 5.0f);
     if (DrawStudioButton("+ Null##AddNullL", false, ImVec2(56.0f, 24.0f), BTN_STATE,
         Tr("여러 레이어나 3D 카메라를 묶어 제어하는 비렌더링 3D Null Object를 추가합니다.", "Add a non-rendered 3D Null Object controller for parenting layers or camera."), canAdd)) {
         AddNewSceneLayer(LAYER_NULL);
     }
-    ImGui::SameLine(0, 5.0f);
+    if (flRowRightX - ImGui::GetItemRectMax().x >= 58.0f) ImGui::SameLine(0, 5.0f);
     if (DrawStudioButton("+ Adj##AddAdjL", false, ImVec2(52.0f, 24.0f), BTN_TOOL,
         Tr("아래쪽 모든 레이어에 색상·노출·글로우 후처리를 일괄 적용하는 Adjustment Layer를 추가합니다.", "Add an Adjustment Layer that applies post-processing to all layers below it."), canAdd)) {
         AddNewSceneLayer(LAYER_ADJUSTMENT);
     }
-    if (flRowRightX - ImGui::GetItemRectMax().x >= 66.0f) ImGui::SameLine(0, 5.0f);
+    if (flRowRightX - ImGui::GetItemRectMax().x >= 64.0f) ImGui::SameLine(0, 5.0f);
     if (DrawStudioButton("+ PreC##AddPreCompL", false, ImVec2(58.0f, 24.0f), BTN_ACTION,
         Tr("중첩 Pre-Composition을 3D 평면 레이어로 배치합니다 (없으면 Pre-Comp 자동 생성).", "Insert a nested Pre-Composition as a 3D compositing layer."), canAdd)) {
         AddNewSceneLayer(LAYER_PRECOMP);
@@ -5861,13 +6129,13 @@ inline void DrawInspectorFormLayersBar() {
     ImGui::Spacing();
 
     // 레이어 스택 목록 (위 -> 아래 순서: 인덱스가 높을수록 나중에 합성되는 상위 레이어)
-    const char* typeShort[5] = { "FORM", "SOLID", "NULL", "ADJ", "PCMP" };
+    const char* typeShort[6] = { "FORM", "SOLID", "NULL", "ADJ", "PCMP", "MEDIA" };
     const char* blendShort[4] = { "ADD", "NRM", "SCR", "MUL" };
     for (int i = (int)g_FormLayers.size() - 1; i >= 0; --i) {
         ImGui::PushID(9700 + i);
         FormLayer& L = g_FormLayers[i];
         bool isActive = (i == active_form_layer_idx);
-        int lType = std::clamp(L.layerType, 0, 4);
+        int lType = std::clamp(L.layerType, 0, 5);
 
         // 눈(Visible) 토글 버튼 (고정 크기)
         if (DrawStudioButton(L.visible ? "O##VisEye" : "-##VisEye", L.visible, ImVec2(26.0f, 24.0f),
@@ -5881,7 +6149,8 @@ inline void DrawInspectorFormLayersBar() {
         ImU32 typeCol = (lType == LAYER_FORM) ? T.accent
             : ((lType == LAYER_SOLID) ? T.clipMediaBorder
             : ((lType == LAYER_NULL) ? T.semState
-            : ((lType == LAYER_PRECOMP) ? T.clipAutoCurve : T.semPlay)));
+            : ((lType == LAYER_PRECOMP) ? T.clipAutoCurve
+            : ((lType == LAYER_MEDIA) ? T.modOverlay : T.semPlay))));
         DrawGlassStatusBadge(typeShort[lType], typeCol, T.controlBg, T.border);
         ImGui::SameLine(0, 4.0f);
 
@@ -5896,7 +6165,8 @@ inline void DrawInspectorFormLayersBar() {
         int curCompId = g_Compositions[g_ActiveCompIdx].compId;
         if (lType != LAYER_NULL) {
             for (const auto& tc : g_PlaylistClips) {
-                if (tc.clipType == CLIP_LAYER && tc.linkedLayerId == L.layerId && tc.linkedCompId == curCompId) {
+                if ((tc.clipType == CLIP_LAYER || tc.clipType == CLIP_IMAGE || tc.clipType == CLIP_VIDEO)
+                    && tc.linkedLayerId == L.layerId && tc.linkedCompId == curCompId) {
                     hasTlClip = true; break;
                 }
             }
@@ -5934,7 +6204,7 @@ inline void DrawInspectorFormLayersBar() {
 
     ImGui::Spacing();
     FormLayer& activeL = g_FormLayers[active_form_layer_idx];
-    int activeType = std::clamp(activeL.layerType, 0, 4);
+    int activeType = std::clamp(activeL.layerType, 0, 5);
 
     // 활성 레이어 이름 & 블렌드 모드
     static char layerNameBuf[96] = { 0 };
@@ -5948,7 +6218,7 @@ inline void DrawInspectorFormLayersBar() {
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
 
-    if (activeType == LAYER_FORM || activeType == LAYER_SOLID || activeType == LAYER_PRECOMP) {
+    if (activeType == LAYER_FORM || activeType == LAYER_SOLID || activeType == LAYER_PRECOMP || activeType == LAYER_MEDIA) {
         ImGui::SameLine(0, 8.0f);
         const char* blendNames[] = { "Additive", "Normal (Alpha)", "Screen", "Multiply" };
         ImGui::SetNextItemWidth(-1.0f);
@@ -5963,7 +6233,7 @@ inline void DrawInspectorFormLayersBar() {
     if (activeType != LAYER_ADJUSTMENT) {
         int curParentIdx = FindSceneLayerIndexById(activeL.parentLayerId);
         std::string parentPreview = (curParentIdx >= 0)
-            ? (std::string("[") + typeShort[std::clamp(g_FormLayers[curParentIdx].layerType, 0, 4)] + "] " + g_FormLayers[curParentIdx].name)
+            ? (std::string("[") + typeShort[std::clamp(g_FormLayers[curParentIdx].layerType, 0, 5)] + "] " + g_FormLayers[curParentIdx].name)
             : std::string(Tr("없음 (월드 독립)", "None (World Root)"));
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::BeginCombo(Tr("부모 레이어 (Parent)##LayerParentCombo", "Parent Layer##LayerParentCombo"), parentPreview.c_str())) {
@@ -5979,7 +6249,7 @@ inline void DrawInspectorFormLayersBar() {
                 if (WouldCreateParentCycle(activeL.layerId, cand.layerId)) continue;
                 bool sel = (activeL.parentLayerId == cand.layerId);
                 char optBuf[160];
-                snprintf(optBuf, sizeof(optBuf), "[%s] %s##ParOpt%d", typeShort[std::clamp(cand.layerType, 0, 4)], cand.name.c_str(), cand.layerId);
+                snprintf(optBuf, sizeof(optBuf), "[%s] %s##ParOpt%d", typeShort[std::clamp(cand.layerType, 0, 5)], cand.name.c_str(), cand.layerId);
                 if (ImGui::Selectable(optBuf, sel)) {
                     activeL.parentLayerId = cand.layerId;
                     RecordUndoHistoryIfChanged();
@@ -6140,6 +6410,55 @@ inline void DrawInspectorFormLayersBar() {
         SliderFloatAuto("Solid Height", &u_solid_h, 20.0f, 2400.0f, 540.0f, "%.1f",
             Tr("3D 공간에 배치되는 Pre-Comp 평면 세로 크기.", "3D plane height of this nested Pre-Comp."));
     }
+    else if (activeType == LAYER_MEDIA) {
+        ImGui::Separator();
+        ImGui::TextColored(ColU32ToVec4(T.modOverlay), "%s (%s)",
+            Tr("독립 3D 미디어 레이어 (Image / Video Layer)", "Independent 3D Media Layer"),
+            u_media_is_video ? "Video" : "Image");
+        if (!u_media_path.empty()) {
+            ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s: %s",
+                Tr("파일", "File"), GetShortFileName(u_media_path).c_str());
+        }
+        else {
+            ImGui::TextColored(ColU32ToVec4(T.semState), "%s", Tr("미디어 파일이 지정되지 않았습니다.", "No media file assigned."));
+        }
+        if (DrawStudioButton(Tr("미디어 교체...##ReplaceMediaL", "Replace Media...##ReplaceMediaL"), false, ImVec2(142.0f, 24.0f), BTN_ACTION,
+            Tr("이 3D 미디어 레이어의 이미지 또는 비디오 파일을 교체합니다.", "Replace the image or video file for this 3D Media Layer."), !isDialogOpen)) {
+            RequestOpenFileAsync(15, "Visual Media (*.png;*.jpg;*.bmp;*.webp;*.mp4;*.mov;*.avi;*.mkv;*.webm)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
+        }
+        ImGui::SameLine(0, 6.0f);
+        if (DrawStudioButton(Tr("개별 크롭 편집##CropMediaL", "Crop Media...##CropMediaL"), show_crop_window, ImVec2(128.0f, 24.0f), BTN_TOOL,
+            Tr("이 미디어 레이어의 개별 크롭 영역(mediaUvMin/Max)을 편집합니다.", "Edit per-layer crop UV region for this Media Layer."), !u_media_path.empty())) {
+            show_crop_window = !show_crop_window;
+        }
+        ImGui::Spacing();
+        const char* fitModesKo[] = {
+            "꽉 채우기 / 커버 (Cover)",
+            "비율 유지 맞춤 (Contain)",
+            "화면 늘리기 (Stretch)",
+            "원본 픽셀 크기 (Native Size)"
+        };
+        const char* fitModesEn[] = {
+            "Cover (Fill Viewport)",
+            "Contain (Fit Inside)",
+            "Stretch (Fill Frame)",
+            "Native Size (1:1 Pixels)"
+        };
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo(Tr("비율 맞춤##MediaFitCmb", "Fit Mode##MediaFitCmb"), &u_media_fit_mode,
+            (u_app_language == 0) ? fitModesKo : fitModesEn, 4)) {
+            RecordUndoHistoryIfChanged();
+        }
+        if (u_media_is_video) {
+            SliderFloatAuto("Media Playback Speed", &u_media_playback_speed, 0.05f, 4.0f, 1.0f, "%.2fx",
+                Tr("이 비디오 레이어의 개별 재생 배속 (0.05x ~ 4.0x).", "Independent playback speed multiplier for this video layer."));
+            SliderFloatAuto("Media Time Offset", &u_media_time_offset, -120.0f, 120.0f, 0.0f, "%.2f s",
+                Tr("타임라인 클립 시작점 대비 비디오 내부 시간 오프셋 (초).", "Additional internal video timestamp offset in seconds."));
+            if (ImGui::Checkbox(Tr("비디오 반복 재생 (Loop Video)##MediaLoopChk", "Loop Video##MediaLoopChk"), &u_media_loop)) {
+                RecordUndoHistoryIfChanged();
+            }
+        }
+    }
 
     SyncGlobalsToFormLayer(g_FormLayers[active_form_layer_idx]);
     SyncActiveCompFromGlobals();
@@ -6251,10 +6570,10 @@ inline void DrawInspectorMaskAndTrackMatteSections() {
                 "Mask this layer using the Alpha or Luminance of a source layer."));
 
             if (u_track_matte_mode != MATTE_NONE) {
-                const char* typeShort[5] = { "FORM", "SOLID", "NULL", "ADJ", "PCMP" };
+                const char* typeShort[6] = { "FORM", "SOLID", "NULL", "ADJ", "PCMP", "MEDIA" };
                 int srcIdx = FindSceneLayerIndexById(u_track_matte_source_id);
                 std::string srcPreview = (srcIdx >= 0)
-                    ? (std::string("[") + typeShort[std::clamp(g_FormLayers[srcIdx].layerType, 0, 4)] + "] " + g_FormLayers[srcIdx].name)
+                    ? (std::string("[") + typeShort[std::clamp(g_FormLayers[srcIdx].layerType, 0, 5)] + "] " + g_FormLayers[srcIdx].name)
                     : std::string(Tr("자동: 바로 위 레이어 (Layer Above)", "Auto: Layer Directly Above"));
                 ImGui::SetNextItemWidth(-1.0f);
                 if (ImGui::BeginCombo(Tr("매트 소스##TrackMatteSrc", "Matte Source##TrackMatteSrc"), srcPreview.c_str())) {
@@ -6268,7 +6587,7 @@ inline void DrawInspectorMaskAndTrackMatteSections() {
                         if (cand.layerType == LAYER_NULL || cand.layerType == LAYER_ADJUSTMENT) continue;
                         bool sel = (u_track_matte_source_id == cand.layerId);
                         char opt[160];
-                        snprintf(opt, sizeof(opt), "[%s] %s##TMSrc%d", typeShort[std::clamp(cand.layerType, 0, 4)], cand.name.c_str(), cand.layerId);
+                        snprintf(opt, sizeof(opt), "[%s] %s##TMSrc%d", typeShort[std::clamp(cand.layerType, 0, 5)], cand.name.c_str(), cand.layerId);
                         if (ImGui::Selectable(opt, sel)) {
                             u_track_matte_source_id = cand.layerId;
                             RecordUndoHistoryIfChanged();
@@ -8354,6 +8673,13 @@ inline void DrawAuxiliaryViewport3DGuides(ImDrawList* draw, const ViewportPaneSt
                     hy = std::max(8.0f, L.formSizeY * 0.5f);
                     hz = std::max(4.0f, L.formSizeZ * 0.5f);
                 }
+            }
+            else if (L.layerType == LAYER_MEDIA) {
+                float screenH3D = 2.0f * DEFAULT_CAM_POS_Z * std::tan(45.0f * 0.5f * (PI_F / 180.0f));
+                float screenW3D = screenH3D * std::max(0.1f, mainAspect);
+                hx = screenW3D * 0.5f;
+                hy = screenH3D * 0.5f;
+                hz = 1.0f;
             }
             else { // LAYER_SOLID / LAYER_PRECOMP
                 hx = std::max(10.0f, L.solidWidth * 0.5f);
