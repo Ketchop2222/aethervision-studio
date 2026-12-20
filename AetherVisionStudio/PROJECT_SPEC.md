@@ -368,6 +368,22 @@
    - 메인 창 제목을 `"AetherVision Studio - Motion Graphics & Compositing Workstation"`으로 갱신하고, `Crop Background`/`Background Fit Mode`/`Load Background Image·Video`/`Visualizer Gamma`/`VIZ` 등 협소한 용어를 `Crop Media`/`Media Fit Mode`/`Import Image·Video Clip`/`Master Gamma`(기존 `"Visualizer Gamma"` `.avproj` 별칭 하위 호환 유지)/`MOD`로 전면 정비.
    - `Render Settings` 팝업 모달과 Inspector `Export & Perf` 탭에 중복 작성되어 있던 렌더링 설정 UI를 단일 공통 함수 `DrawRenderExportSettingsContents(bool inModal)`로 통합.
 
+### X. 타임라인 조작성 버그 수정 5건 및 전체 UI 여백·레이아웃 정밀 개선
+1. **그룹화된 하위 트랙의 클립 뮤트/비활성 시각 상태 동기화 (`GuiPanels.h`):**
+   - 클립 본체 렌더링의 `isMutedClip`을 `(clip.muted || effMuted || effDisabled)`로, 상단 네비게이터 바 미니 클립의 `cDim`을 `IsTrackEffectivelyMuted(c.trackIdx) || IsTrackEffectivelyDisabled(c.trackIdx)`로 통일해 부모 트랙 Mute/Disable 시 하위 그룹 클립도 즉시 비활성 회색 톤으로 동기화.
+2. **`Ctrl + 좌클릭 드래그` 마키 다중 선택 깜빡임 완전 해결 (`AppState.h`, `GuiPanels.h`):**
+   - `AddClipToSelection()`을 벡터 기반 순수 멱등(Idempotent) 추가로 수정하고 `IsClipSelected()`의 폴백 충돌을 제거했으며, 마키 선택 상태 확정을 클립 렌더링 이전 단계로 앞당기고 `marqueeExceededThreshold` 히스테리시스를 도입해 1프레임 지연·깜빡임·불필요한 선택 초기화를 원천 차단.
+3. **재생 헤드 탐색 눈금자 전용화 (`GuiPanels.h`):**
+   - 트랙 캔버스 본체(`##TimelineCanvasBody`) 빈 공간 좌클릭에서 `timeline_pos.store(...)` 재생 헤드 이동을 제거해 선택 해제(`ClearClipSelection()`, Paint 도구는 복제)만 수행하고, 재생 헤드 이동·스크럽은 오직 상단 눈금자(Ruler) 클릭/드래그에서만 동작하도록 제한.
+4. **반복 재생 영역(Loop Region) 슬림 디자인 & 구간 확장·다중 선택 일관화 (`GuiPanels.h`, `AppState.h`):**
+   - 눈금자의 3px 굵은 상단 바/측면 벽을 제거하고 반투명 틴트 채움(`alpha 52~60`) + `1.0px` 단일 선명 외곽선으로 슬림화(하단 트랙 오버레이 `alpha 13~15` + `1.0px` 경계선, 네비게이터 바 미니 루프도 1.0px 라인으로 통일).
+   - `Ctrl+좌드래그`(신규 생성), 기존 구간 활성 시 `우클릭/우드래그` 또는 `Shift+좌클릭/드래그`(커서 방향/가장 가까운 경계 즉시 확장·조절, 구간 부재 시 우드래그 신규 생성), 좌/우 경계선 호버 `ResizeEW` + 좌드래그 미세 조절, `Ctrl+단일 클릭`·더블클릭 해제를 지원하며, `Ctrl+드래그`(새 마키)·`Ctrl+Shift+드래그`(누적 추가 마키)·`Ctrl+Shift+클릭`(개별 토글) 다중 선택 메커니즘을 일관화.
+5. **클립 끝단 즉시 호버 커서 및 원클릭-프리 드래그 리사이즈 (`GuiPanels.h`):**
+   - 클립 좌/우 끝단 히트 존(`±6.0px`, 좁은 클립은 내부 판정을 폭의 25% 이내로 축소해 이동 영역 보호)을 호버 커서/하이라이트(`1.5px` 세로 액센트 선)와 좌클릭 드래그 시작 판정에 100% 공유해 미선택 클립에서도 호버 즉시 리사이즈 가능(오토메이션 클립 헤더 바 및 바깥 끝선 우선 보호).
+6. **전역 UI 여백 및 전 패널 레이아웃 정밀 개선 (`AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `ApplyStudioTheme` 전역 `WindowPadding`/`FramePadding`/`ItemSpacing`/`ItemInnerSpacing`과 Inspector 깊이 카드 여백을 균형 있게 보정.
+   - 타임라인 상단 툴바 자동 줄바꿈(`+ Add Track`과 시간 표시 겹침 방지), 트랙 헤더 폭 `222px` 확장 및 이름 클리핑, Composition View 상단(Pre-Comp 탭 + 멀티뷰/기즈모)·하단(Aspect/Custom/Preview/HUD/Fullscreen) 1~2줄 자동 전환, `DrawModulatorSourceRack` 라벨 클리핑, `SliderFloatAuto` `fx` 배지 트랙 우측 배치 및 수치 텍스트 영역 분리, `Form Layers`/`Quick Maps`/`Effect Controls`/`Core Filter`/`External VST3 Effects Rack`(동적 폭·긴 플러그인명 클리핑+툴팁)/`Dynamics Limiter` 전 영역의 겹침 제거 및 여백 정돈.
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)

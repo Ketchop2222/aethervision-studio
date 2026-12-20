@@ -1292,8 +1292,11 @@ inline float g_ActiveAlignGuideSec = 0.0f;
 
 inline bool IsClipSelected(int clipId) {
 	if (clipId < 0) return false;
-	for (int id : g_SelectedTimelineClipIds) {
-		if (id == clipId) return true;
+	if (!g_SelectedTimelineClipIds.empty()) {
+		for (int id : g_SelectedTimelineClipIds) {
+			if (id == clipId) return true;
+		}
+		return false;
 	}
 	return (g_SelectedTimelineClipId == clipId);
 }
@@ -1316,14 +1319,21 @@ inline void SelectSingleClip(int clipId) {
 
 inline void AddClipToSelection(int clipId) {
 	if (clipId < 0) return;
-	if (!IsClipSelected(clipId)) {
-		g_SelectedTimelineClipIds.push_back(clipId);
+	for (int id : g_SelectedTimelineClipIds) {
+		if (id == clipId) {
+			g_SelectedTimelineClipId = clipId;
+			return;
+		}
 	}
+	g_SelectedTimelineClipIds.push_back(clipId);
 	g_SelectedTimelineClipId = clipId;
 }
 
 inline void ToggleClipSelection(int clipId) {
 	if (clipId < 0) return;
+	if (g_SelectedTimelineClipIds.empty() && g_SelectedTimelineClipId >= 0) {
+		g_SelectedTimelineClipIds.push_back(g_SelectedTimelineClipId);
+	}
 	for (auto it = g_SelectedTimelineClipIds.begin(); it != g_SelectedTimelineClipIds.end(); ++it) {
 		if (*it == clipId) {
 			g_SelectedTimelineClipIds.erase(it);

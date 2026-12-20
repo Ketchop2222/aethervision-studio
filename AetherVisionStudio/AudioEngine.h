@@ -1312,10 +1312,10 @@ inline void ApplyStudioTheme() {
     style.ScrollbarRounding = 6.0f;
     style.GrabRounding = 5.0f;
     style.TabRounding = 6.0f;
-    style.WindowPadding = ImVec2(10.0f, 10.0f);
-    style.FramePadding = ImVec2(8.0f, 4.5f);
-    style.ItemSpacing = ImVec2(7.0f, 6.0f);
-    style.ItemInnerSpacing = ImVec2(6.0f, 5.0f);
+    style.WindowPadding = ImVec2(12.0f, 11.0f);
+    style.FramePadding = ImVec2(8.0f, 5.0f);
+    style.ItemSpacing = ImVec2(8.0f, 7.0f);
+    style.ItemInnerSpacing = ImVec2(7.0f, 5.0f);
     style.ScrollbarSize = 11.0f;
     style.GrabMinSize = 12.0f;
     style.DisplaySafeAreaPadding = ImVec2(0.0f, 0.0f);
