@@ -1179,6 +1179,45 @@ inline bool ResolveMediaLayerClipTime(int compId, const FormLayer& layer, float 
     return false;
 }
 
+// 비디오 클립에 연결된 미디어 레이어의 배속과 원본 전체 길이(소스 초) 조회
+// (clip.origMediaDurationSec = 이 클립이 덮는 소스 구간 길이, layer.mediaOrigDurationSec = 원본 전체 길이)
+inline void GetVideoClipSourceLimits(const PlaylistClip& c, float& outSpeed, float& outFullSrcDur) {
+    outSpeed = 1.0f;
+    outFullSrcDur = 0.0f;
+    const FormLayer* lp = nullptr;
+    if (c.linkedLayerId > 0) {
+        bool activeCompMatch = (g_ActiveCompIdx >= 0 && g_ActiveCompIdx < (int)g_Compositions.size() &&
+                                g_Compositions[g_ActiveCompIdx].compId == c.linkedCompId);
+        if (activeCompMatch || c.linkedCompId <= 0) {
+            for (const auto& L : g_FormLayers) { if (L.layerId == c.linkedLayerId) { lp = &L; break; } }
+        }
+        if (!lp) {
+            for (int ci = 0; ci < (int)g_Compositions.size() && !lp; ++ci) {
+                if (ci == g_ActiveCompIdx) continue;
+                if (c.linkedCompId > 0 && g_Compositions[ci].compId != c.linkedCompId) continue;
+                for (const auto& L : g_Compositions[ci].layers) { if (L.layerId == c.linkedLayerId) { lp = &L; break; } }
+            }
+        }
+        if (!lp) {
+            for (const auto& L : g_FormLayers) { if (L.layerId == c.linkedLayerId) { lp = &L; break; } }
+        }
+    }
+    std::string pathKey = c.mediaPath;
+    if (lp) {
+        outSpeed = std::clamp(lp->mediaPlaybackSpeed, 0.05f, 8.0f);
+        outFullSrcDur = lp->mediaOrigDurationSec;
+        if (!lp->mediaPath.empty()) pathKey = lp->mediaPath;
+    }
+    outFullSrcDur = std::max(outFullSrcDur, c.origMediaDurationSec);
+    if (!pathKey.empty()) {
+        auto mit = g_MediaAssetCache.videoMeta.find(pathKey);
+        if (mit != g_MediaAssetCache.videoMeta.end() && mit->second.valid) {
+            outFullSrcDur = std::max(outFullSrcDur, (float)mit->second.durationSec);
+        }
+    }
+}
+
+// 배속 변경 시 각 비디오 클립의 트림 상태(소스 오프셋 + 소스 구간)를 보존하며 원본 길이 한도 이내로 타임라인 길이 재계산
 inline void SyncVideoClipDurationsForLayer(int layerId, float newSpeed) {
     if (layerId <= 0) return;
     float spd = std::clamp(newSpeed, 0.05f, 8.0f);
@@ -1193,12 +1232,20 @@ inline void SyncVideoClipDurationsForLayer(int layerId, float newSpeed) {
     }
     for (auto& c : g_PlaylistClips) {
         if (c.clipType != CLIP_VIDEO || c.linkedLayerId != layerId) continue;
-        float baseSpan = c.origMediaDurationSec;
-        if (baseSpan <= 0.05f) {
-            baseSpan = (layerOrigDur > 0.05f) ? layerOrigDur : c.durationSec;
-            c.origMediaDurationSec = baseSpan;
+        float limSpd = 1.0f, fullDur = 0.0f;
+        GetVideoClipSourceLimits(c, limSpd, fullDur);
+        fullDur = std::max(fullDur, layerOrigDur);
+
+        float srcSpan = c.origMediaDurationSec;
+        if (srcSpan <= 0.05f) {
+            srcSpan = (layerOrigDur > 0.05f) ? std::max(0.05f, layerOrigDur - c.sourceOffsetSec) : c.durationSec;
         }
-        c.durationSec = std::max(0.05f, baseSpan / spd);
+        if (fullDur > 0.05f) {
+            c.sourceOffsetSec = std::clamp(c.sourceOffsetSec, 0.0f, std::max(0.0f, fullDur - 0.05f));
+            srcSpan = std::clamp(srcSpan, 0.05f, std::max(0.05f, fullDur - c.sourceOffsetSec));
+        }
+        c.origMediaDurationSec = srcSpan;
+        c.durationSec = std::max(0.05f, srcSpan / spd);
     }
 }
 
@@ -4391,6 +4438,7 @@ inline void AddNewSceneLayer(int layerType) {
         nl.solidColor2[0] = 0.04f; nl.solidColor2[1] = 0.07f; nl.solidColor2[2] = 0.12f; nl.solidColor2[3] = 1.0f;
         nl.solidGradEnabled = true;
         nl.layerPosZ = -180.0f;
+        nl.is3DLayer = false; // 신규 Solid는 화면 정합 2D 평면으로 시작
     }
     else if (nl.layerType == LAYER_NULL) {
         nl.name = "Null Object " + std::to_string(typeCount + 1);
@@ -4409,6 +4457,7 @@ inline void AddNewSceneLayer(int layerType) {
     else if (nl.layerType == LAYER_PRECOMP) {
         nl.name = "Pre-Comp Layer " + std::to_string(typeCount + 1);
         nl.blendMode = LAYER_BLEND_ALPHA;
+        nl.is3DLayer = false; // 신규 Pre-Comp는 화면 정합 2D 평면으로 시작
         nl.solidWidth = 960.0f;
         nl.solidHeight = 540.0f;
         int curCompId = g_Compositions[g_ActiveCompIdx].compId;
@@ -4428,6 +4477,7 @@ inline void AddNewSceneLayer(int layerType) {
         nl.name = "Media Layer " + std::to_string(typeCount + 1);
         nl.blendMode = LAYER_BLEND_ALPHA;
         nl.glowWeight = 0.0f;
+        nl.is3DLayer = false; // 신규 미디어는 화면 정합 2D 배경으로 시작
         nl.mediaFitMode = MEDIA_FIT_CONTAIN;
         nl.mediaLoop = true;
         nl.mediaPlaybackSpeed = 1.0f;
@@ -4491,6 +4541,7 @@ inline int CreateMediaSceneLayerFromPath(const std::string& path, bool isVideo, 
     nl.visible = true;
     nl.blendMode = LAYER_BLEND_ALPHA;
     nl.glowWeight = 0.0f;
+    nl.is3DLayer = false; // 가져온 이미지/비디오는 기본 2D 화면 고정 배경
     nl.mediaPath = path;
     nl.mediaIsVideo = isVideo;
     nl.mediaFitMode = MEDIA_FIT_CONTAIN;
@@ -8027,6 +8078,7 @@ inline void SerializeFormLayerBlockWithPrefix(std::ostringstream& f, const FormL
     f << p << "ScZ = " << L.layerScaleZ << "\n";
     f << p << "Opac = " << L.layerOpacity << "\n";
     f << p << "GlowW = " << L.glowWeight << "\n";
+    f << p << "Is3D = " << (L.is3DLayer ? 1 : 0) << "\n";
     f << p << "SolW = " << L.solidWidth << "\n";
     f << p << "SolH = " << L.solidHeight << "\n";
     f << p << "SolR = " << L.solidColor[0] << "\n";
@@ -8407,6 +8459,7 @@ inline void ApplyFormLayerField(FormLayer& L, const std::string& field, const st
     else if (field == "ScZ") { L.layerScaleZ = std::clamp(value, 1.0f, 1000.0f); return; }
     else if (field == "Opac") { L.layerOpacity = std::clamp(value, 0.0f, 100.0f); return; }
     else if (field == "GlowW") { L.glowWeight = std::clamp(value, 0.0f, 3.0f); return; }
+    else if (field == "Is3D") { L.is3DLayer = ((int)value != 0); return; }
     else if (field == "SolW") { L.solidWidth = std::clamp(value, 10.0f, 4000.0f); return; }
     else if (field == "SolH") { L.solidHeight = std::clamp(value, 10.0f, 4000.0f); return; }
     else if (field == "SolR") { L.solidColor[0] = std::clamp(value, 0.0f, 1.0f); return; }

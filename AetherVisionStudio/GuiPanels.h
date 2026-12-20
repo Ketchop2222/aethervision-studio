@@ -2433,8 +2433,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         for (int cIdx = (int)g_PlaylistClips.size() - 1; cIdx >= 0; --cIdx) {
             const auto& c = g_PlaylistClips[cIdx];
             if (c.trackIdx != trackIdx) continue;
-            // Part A-3: 비디오 클립은 임의 길이 조절(Stretch/Resize) 차단 — 원본 길이 / 배속으로 자동 결정
-            if (c.clipType == CLIP_VIDEO) continue;
+            // Part B-1: 비디오 클립도 원본 길이 한도 내 자유 트림/복원을 허용하도록 끝단 히트 오픈
             float cx1 = timeToScreenX(c.startTimeSec);
             float cx2 = timeToScreenX(c.startTimeSec + c.durationSec);
             float clipW = std::max(0.0f, cx2 - cx1);
@@ -3361,52 +3360,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         }
     }
 
-    // [요청 7] Snap이 켜진 상태에서는 Slice도 Snap 간격에 맞춰 정확히 분할
-    bool wantSliceMode = rightShiftDown || (u_playlist_tool == 2);
-    if (bodyHovered && wantSliceMode && ImGui::IsMouseClicked(0)) {
-        isSlicingDrag = true;
-        float snappedStartSec = SnapTimelineTime(screenXToTime(mpos.x), io.KeyAlt);
-        sliceStartPos = ImVec2(timeToScreenX(snappedStartSec), mpos.y);
-        sliceEndPos = sliceStartPos;
-    }
-    if (isSlicingDrag) {
-        float sliceSec = SnapTimelineTime(screenXToTime(mpos.x), io.KeyAlt);
-        float snappedSliceX = timeToScreenX(sliceSec);
-        sliceEndPos = ImVec2(snappedSliceX, mpos.y);
-        float y_top = std::min(sliceStartPos.y, sliceEndPos.y);
-        float y_bot = std::max(sliceStartPos.y, sliceEndPos.y);
-        if (std::abs(y_bot - y_top) < 12.0f) {
-            y_top -= 20.0f; y_bot += 20.0f;
-        }
-
-        DrawStudioSliceGuideBar(draw, snappedSliceX, track_area_y, tracks_clip_max.y, y_top, y_bot, sliceSec);
-
-        if (ImGui::IsMouseReleased(0)) {
-            isSlicingDrag = false;
-            bool isSingleClickSlice = (std::abs(sliceEndPos.y - sliceStartPos.y) < 6.0f);
-            int initialCount = (int)g_PlaylistClips.size();
-            for (int cIdx = 0; cIdx < initialCount; ++cIdx) {
-                const auto& c = g_PlaylistClips[cIdx];
-                float trTop = 0.0f, trH = 64.0f;
-                if (!getTrackScreenRect(c.trackIdx, trTop, trH)) continue;
-                float trBot = trTop + trH;
-
-                bool trackHit = isSingleClickSlice
-                    ? (c.trackIdx == hoveredTrackIdx)
-                    : (std::max(y_top, trTop) <= std::min(y_bot, trBot));
-
-                if (trackHit) {
-                    if (sliceSec > c.startTimeSec + 0.05f && sliceSec < c.startTimeSec + c.durationSec - 0.05f) {
-                        SliceClipAtTime(cIdx, sliceSec);
-                    }
-                }
-            }
-            SyncAudioPlaybackSpans();
-            RecordUndoHistoryIfChanged();
-        }
-    }
-
-    // 12단계 Part A-3 & A-4: 다중 선택 그룹 이동 원본 상태
+    // 12단계 Part A-3 & A-4: 다중 선택 그룹 이동 원본 상태 및 자석 정렬 가이드
     struct MultiClipDragOrig {
         int clipId = -1;
         float origStartSec = 0.0f;
@@ -3469,6 +3423,61 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
         g_HasActiveAlignGuide = false;
         return SnapTimelineTime(rawSec, false);
     };
+
+    static const std::vector<int> kEmptyIgnoreIdsForSlice;
+    auto computeSliceSnapTime = [&](float rawSec) -> float {
+        rawSec = std::max(0.0f, rawSec);
+        if (!u_snap_enabled || io.KeyAlt) {
+            g_HasActiveAlignGuide = false;
+            return rawSec;
+        }
+        return snapWithMagneticGuides(rawSec, 0.0f, false, false, kEmptyIgnoreIdsForSlice);
+    };
+
+    // Part B-2: Slice([C]Cut / Right-Shift + 드래그) 시 클립 시작·끝 경계 & 플레이헤드 자석 스냅 + 정렬 가이드 표시
+    bool wantSliceMode = rightShiftDown || (u_playlist_tool == 2);
+    if (bodyHovered && wantSliceMode && ImGui::IsMouseClicked(0)) {
+        isSlicingDrag = true;
+        float snappedStartSec = computeSliceSnapTime(screenXToTime(mpos.x));
+        sliceStartPos = ImVec2(timeToScreenX(snappedStartSec), mpos.y);
+        sliceEndPos = sliceStartPos;
+    }
+    if (isSlicingDrag) {
+        float sliceSec = computeSliceSnapTime(screenXToTime(mpos.x));
+        float snappedSliceX = timeToScreenX(sliceSec);
+        sliceEndPos = ImVec2(snappedSliceX, mpos.y);
+        float y_top = std::min(sliceStartPos.y, sliceEndPos.y);
+        float y_bot = std::max(sliceStartPos.y, sliceEndPos.y);
+        if (std::abs(y_bot - y_top) < 12.0f) {
+            y_top -= 20.0f; y_bot += 20.0f;
+        }
+
+        DrawStudioSliceGuideBar(draw, snappedSliceX, track_area_y, tracks_clip_max.y, y_top, y_bot, sliceSec);
+
+        if (ImGui::IsMouseReleased(0)) {
+            isSlicingDrag = false;
+            bool isSingleClickSlice = (std::abs(sliceEndPos.y - sliceStartPos.y) < 6.0f);
+            int initialCount = (int)g_PlaylistClips.size();
+            for (int cIdx = 0; cIdx < initialCount; ++cIdx) {
+                const auto& c = g_PlaylistClips[cIdx];
+                float trTop = 0.0f, trH = 64.0f;
+                if (!getTrackScreenRect(c.trackIdx, trTop, trH)) continue;
+                float trBot = trTop + trH;
+
+                bool trackHit = isSingleClickSlice
+                    ? (c.trackIdx == hoveredTrackIdx)
+                    : (std::max(y_top, trTop) <= std::min(y_bot, trBot));
+
+                if (trackHit) {
+                    if (sliceSec > c.startTimeSec + 0.05f && sliceSec < c.startTimeSec + c.durationSec - 0.05f) {
+                        SliceClipAtTime(cIdx, sliceSec);
+                    }
+                }
+            }
+            SyncAudioPlaybackSpans();
+            RecordUndoHistoryIfChanged();
+        }
+    }
 
     // Part A-3: 전문 타임라인 Paint [B] 브러시 연속 페인팅 / 우클릭 드래그 연속 지우개 상태
     static bool paintDragActive = false;
@@ -4055,28 +4064,55 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 }
             }
         }
-        else if (activeDragMode == 2) { // Trim Left (+ 자석 정렬 가이드, 1 Frame 미세 단위 지원)
+        else if (activeDragMode == 2) { // Trim Left (+ 자석 정렬 가이드, 비디오 원본 시작점 0.0s 한도 클램핑)
             std::vector<int> ignoreIds = { clip.id };
             float newStart = snapWithMagneticGuides(std::max(0.0f, dragOrigStartSec + deltaSec), 0.0f, false, io.KeyAlt, ignoreIds);
             float maxStart = dragOrigStartSec + dragOrigDurSec - minClipDur;
-            newStart = std::min(newStart, maxStart);
-            float diff = newStart - dragOrigStartSec;
-            clip.startTimeSec = newStart;
-            clip.durationSec = dragOrigDurSec - diff;
-            if (clip.clipType == CLIP_AUDIO || clip.clipType == CLIP_VIDEO) {
-                clip.sourceOffsetSec = std::max(0.0f, dragOrigOffsetSec + diff);
+            if (clip.clipType == CLIP_VIDEO) {
+                float vidSpd = 1.0f, fullSrcDur = 0.0f;
+                GetVideoClipSourceLimits(clip, vidSpd, fullSrcDur);
+                // sourceOffsetSec는 원본 영상 초 단위 -> diff * vidSpd >= -dragOrigOffsetSec
+                float minStart = std::max(0.0f, dragOrigStartSec - (dragOrigOffsetSec / vidSpd));
+                newStart = std::clamp(newStart, minStart, maxStart);
+                float diff = newStart - dragOrigStartSec;
+                clip.startTimeSec = newStart;
+                clip.durationSec = std::max(minClipDur, dragOrigDurSec - diff);
+                clip.sourceOffsetSec = std::max(0.0f, dragOrigOffsetSec + diff * vidSpd);
+                clip.origMediaDurationSec = clip.durationSec * vidSpd;
             }
-            else if (clip.clipType == CLIP_AUTOMATION && !dragOrigPoints.empty()) {
-                clip.points = dragOrigPoints;
-                for (auto& pt : clip.points) {
-                    pt.timeOffsetSec = std::clamp(pt.timeOffsetSec - diff, 0.0f, clip.durationSec);
+            else {
+                newStart = std::min(newStart, maxStart);
+                float diff = newStart - dragOrigStartSec;
+                clip.startTimeSec = newStart;
+                clip.durationSec = dragOrigDurSec - diff;
+                if (clip.clipType == CLIP_AUDIO) {
+                    clip.sourceOffsetSec = std::max(0.0f, dragOrigOffsetSec + diff);
+                }
+                else if (clip.clipType == CLIP_AUTOMATION && !dragOrigPoints.empty()) {
+                    clip.points = dragOrigPoints;
+                    for (auto& pt : clip.points) {
+                        pt.timeOffsetSec = std::clamp(pt.timeOffsetSec - diff, 0.0f, clip.durationSec);
+                    }
                 }
             }
         }
-        else if (activeDragMode == 3) { // Trim Right (+ 자석 정렬 가이드, 1 Frame 미세 단위 지원)
+        else if (activeDragMode == 3) { // Trim Right (+ 자석 정렬 가이드, 비디오 원본 끝 한도 클램핑)
             std::vector<int> ignoreIds = { clip.id };
             float newEnd = snapWithMagneticGuides(dragOrigStartSec + dragOrigDurSec + deltaSec, 0.0f, false, io.KeyAlt, ignoreIds);
-            clip.durationSec = std::max(minClipDur, newEnd - clip.startTimeSec);
+            float newDur = std::max(minClipDur, newEnd - clip.startTimeSec);
+            if (clip.clipType == CLIP_VIDEO) {
+                float vidSpd = 1.0f, fullSrcDur = 0.0f;
+                GetVideoClipSourceLimits(clip, vidSpd, fullSrcDur);
+                if (fullSrcDur > 0.05f) {
+                    float maxRightDur = std::max(minClipDur, (fullSrcDur - clip.sourceOffsetSec) / vidSpd);
+                    newDur = std::clamp(newDur, minClipDur, maxRightDur);
+                }
+                clip.durationSec = newDur;
+                clip.origMediaDurationSec = clip.durationSec * vidSpd;
+            }
+            else {
+                clip.durationSec = newDur;
+            }
         }
         else if (activeDragMode == 4 && activePointIdx >= 0 && activePointIdx < (int)clip.points.size()) { // Move Automation Point
             AutomationPoint& pt = clip.points[activePointIdx];
@@ -4100,7 +4136,15 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             EvaluateTimelineAutomationsLiveNow();
         }
         else if (activeDragMode == 6) { // Slip Audio/Video Offset
-            clip.sourceOffsetSec = std::max(0.0f, dragOrigOffsetSec - deltaSec);
+            if (clip.clipType == CLIP_VIDEO) {
+                float vidSpd = 1.0f, fullSrcDur = 0.0f;
+                GetVideoClipSourceLimits(clip, vidSpd, fullSrcDur);
+                float maxOff = (fullSrcDur > 0.05f) ? std::max(0.0f, fullSrcDur - clip.durationSec * vidSpd) : 1e9f;
+                clip.sourceOffsetSec = std::clamp(dragOrigOffsetSec - deltaSec * vidSpd, 0.0f, maxOff);
+            }
+            else {
+                clip.sourceOffsetSec = std::max(0.0f, dragOrigOffsetSec - deltaSec);
+            }
         }
     }
     else if (!ImGui::IsMouseDown(0) && activeDragMode != 0) {
@@ -5349,6 +5393,7 @@ inline void DrawInspectorLayerMapsSection() {
                 wipeSolid.layerType = LAYER_SOLID;
                 wipeSolid.visible = true;
                 wipeSolid.blendMode = LAYER_BLEND_ALPHA;
+                wipeSolid.is3DLayer = false;
                 wipeSolid.hasTimelineClipBound = false;
                 wipeSolid.solidWidth = 2200.0f;
                 wipeSolid.solidHeight = 1300.0f;
@@ -6682,9 +6727,11 @@ inline void DrawInspectorFormLayersBar() {
             }
         }
         float extraBtnW = (lType != LAYER_NULL && !hasTlClip) ? (3.0f + 31.0f) : 0.0f;
-        // 우측 배지가 스크롤바/카드 경계에 절대 잘리지 않도록 실제 폭 합계를 정확히 차감
-        float fixedUsedW = 26.0f + 4.0f + typeBadgeW + 4.0f + extraBtnW + 4.0f + rightBadgeW + 2.0f;
-        float nameBtnW = std::max(56.0f, rowAvailW - fixedUsedW);
+        bool hasDimToggle = (lType != LAYER_ADJUSTMENT && lType != LAYER_NULL);
+        float dimToggleW = hasDimToggle ? (3.0f + 28.0f) : 0.0f;
+        // 우측 2D/3D 스위치 및 배지가 스크롤바/카드 경계에 절대 잘리지 않도록 실제 폭 합계를 정확히 차감
+        float fixedUsedW = 26.0f + 4.0f + typeBadgeW + 4.0f + extraBtnW + dimToggleW + 4.0f + rightBadgeW + 2.0f;
+        float nameBtnW = std::max(52.0f, rowAvailW - fixedUsedW);
         char lblBuf[240];
         snprintf(lblBuf, sizeof(lblBuf), "%s##SelFL", dispName.c_str());
         ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowTopY));
@@ -6698,6 +6745,21 @@ inline void DrawInspectorFormLayersBar() {
             if (DrawStudioButton("+TL##AddLayerTlClip", false, ImVec2(31.0f, 24.0f), BTN_TRANSPORT,
                 Tr("이 씬 레이어의 등장 구간 클립(1칸)을 타임라인에 배치합니다.", "Place a 1-cell timeline timing clip for this scene layer."))) {
                 CreateLayerClipOnTimeline(L, curCompId, -1, false);
+                SyncActiveCompFromGlobals();
+                RecordUndoHistoryIfChanged();
+            }
+        }
+        if (hasDimToggle) {
+            ImGui::SameLine(0, 3.0f);
+            ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowTopY));
+            if (DrawStudioButton(L.is3DLayer ? "3D##DimSw" : "2D##DimSw", L.is3DLayer, ImVec2(28.0f, 24.0f),
+                L.is3DLayer ? BTN_ACTION : BTN_TOOL,
+                L.is3DLayer
+                    ? Tr("3D 레이어 활성: 3D 카메라(Persp/Ortho, Orbit, FOV)와 3D 회전·조명의 영향을 받습니다. 클릭해 2D 화면 고정으로 전환.",
+                         "3D Layer ON: Responds to 3D Camera (Persp/Ortho, Orbit, FOV), 3D rotation, and lights. Click to switch to screen-locked 2D.")
+                    : Tr("2D 레이어 고정: 3D 카메라의 영향을 받지 않고 정면 화면에 고정됩니다(2D 위치/회전Z/스케일·마스크·이펙트 지원). 클릭해 3D로 전환.",
+                         "2D Layer Locked: Unaffected by 3D Camera; stays fixed to the screen (supports 2D Pos/RotZ/Scale, Masks, and FX). Click to switch to 3D."))) {
+                L.is3DLayer = !L.is3DLayer;
                 SyncActiveCompFromGlobals();
                 RecordUndoHistoryIfChanged();
             }
@@ -6788,8 +6850,12 @@ inline void DrawInspectorFormLayersBar() {
     // 공통 3D Transform & Opacity (Null Object는 3D Transform이 핵심이므로 자동 펼침, Adjustment는 Opacity만 표시)
     if (activeType != LAYER_ADJUSTMENT) {
         ImGuiTreeNodeFlags xformFlags = (activeType == LAYER_NULL) ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
-        if (ImGui::TreeNodeEx(Tr("레이어 3D 트랜스폼 (Anchor · Pos · Rot · Scale · Opacity)###LayerXformNode",
-                                 "Layer 3D Transform (Anchor / Pos / Rot / Scale / Opacity)###LayerXformNode"), xformFlags)) {
+        const char* xformHdr = (!activeL.is3DLayer && activeType != LAYER_NULL)
+            ? Tr("레이어 2D 트랜스폼 (Pos X/Y · Rot Z · Scale · Opacity)###LayerXformNode",
+                 "Layer 2D Transform (Pos X/Y / Rot Z / Scale / Opacity)###LayerXformNode")
+            : Tr("레이어 3D 트랜스폼 (Anchor · Pos · Rot · Scale · Opacity)###LayerXformNode",
+                 "Layer 3D Transform (Anchor / Pos / Rot / Scale / Opacity)###LayerXformNode");
+        if (ImGui::TreeNodeEx(xformHdr, xformFlags)) {
             if (DrawStudioButton(Tr("트랜스폼 초기화##ResetLXform", "Reset Transform##ResetLXform"), false, ImVec2(138.0f, 22.0f), BTN_ACTION,
                 Tr("현재 레이어의 Anchor, Position, Rotation, Scale, Opacity를 기본값으로 되돌립니다.",
                    "Reset Anchor, Position, Rotation, Scale, and Opacity of the active layer to defaults."))) {

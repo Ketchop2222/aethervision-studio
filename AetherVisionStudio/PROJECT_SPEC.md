@@ -468,6 +468,21 @@
    - `.OBJ` Surface 샘플링에 결정론적 2D 저불일치 R2 준난수 시퀀스 기반 무게중심 좌표를 적용하고 `MAX_TOTAL_PARTICLES` 상한을 `300,000`으로 확장해 뭉침·빈틈 없는 초균일 표면 분포 구현.
    - `FORM_OBJ_MODEL`에 `Solid Mesh Base (Pre-Disperse)`(`u_obj_solid_base_enabled`) 및 `OBJ Solid Dissolve Threshold`(`u_obj_solid_dissolve_thresh`) 추가: 면적 가중 스무스 법선 `GL_TRIANGLES` VBO와 `objSolidMeshProgram`을 통해 `Disperse == 0` 영역은 3D 조명·2x2 Shadow Atlas·3슬롯 Layer Map이 적용된 매끈한 고체 3D 모델로 표시(내부 파티클 숨김)하고, `Disperse`나 `Slot B` 그라데이션 맵이 상승하면 3D 노이즈 디졸브와 함께 고밀도 가루 입자로 완벽히 크로스페이드 분해.
 
+### AC. Multiply/Additive Glow 렌더링 버그 수정, 레이어별 2D/3D 스위치, 비디오 원본 길이 한도 내 트림/복원 & Slice 경계 자석 스냅
+1. **Part A-1 — `Multiply` 검은색 버그 & `Additive` Optical Glow 과폭발 버그 완전 해결 (`main.cpp`, `Shaders.h`):**
+   - 오프스크린 임시 버퍼(`fxPingFBO[0]`, `layerTempFBO`, `matteTempFBO`)에 개별 레이어 또는 매트 소스를 독립 렌더링할 때 항상 `overrideToAlphaBlend = true`(`LAYER_BLEND_ALPHA`)로 정상 렌더링하고, 최종 `destFbo` 합성 단계(3)에서만 `applyLayerBlendMode(L.blendMode)`를 적용하도록 분리.
+   - `applyLayerBlendMode(LAYER_BLEND_MULTIPLY)`를 `glBlendFuncSeparatei(0/1, GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE)`로 수정해 빈 배경에서는 투명을 유지하고 하위 레이어 위에서만 배경 알파를 보존하며 정확히 Multiply 합성.
+   - `fxGlowExtractFragSrc`에서 `safeA = clamp(sc.a, 0.0, 1.0)` 정규화 및 부드러운 HDR 톤 압축(`rawStraight / (1.0 + rawStraight * 0.25)`)을 적용하고, `fxGlowCompositeFragSrc`에서도 `scA`/`glA`를 `[0.0, 1.0]`으로 클램핑해 `Additive` 모드(및 Adjustment Layer)의 거대 흰 링 폭발 차단.
+2. **Part A-2 — 레이어별 `2D / 3D` 스위치 도입 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `FormLayer::is3DLayer` 추가(`.avproj` `Is3D` 직렬화 및 Undo/Redo 지원): `LAYER_FORM` / `LAYER_NULL`은 기본 `true`(3D), 신규 `LAYER_MEDIA` / `LAYER_SOLID` / `LAYER_PRECOMP`는 기본 `false`(2D 화면 정합 고정, 구버전 `.avproj` 호환 기본값 `true`).
+   - Scene Layer Stack 각 레이어 행(`LAYER_ADJUSTMENT`·`LAYER_NULL` 제외)에 고정 크기 `3D` / `2D` 토글 버튼 배치.
+   - `is3DLayer == false` 레이어는 3D 카메라(`camViewMat`/`camProjMat`/`u_ortho_blend`)·3D 조명·Near/Far 깊이 안개와 깊이 버퍼 클리핑의 영향을 받지 않고 정면 고정 직교 투영(화면 정합 2D 카메라)으로 렌더링하며 2D 위치(`Pos X/Y`), Z회전(`Rot Z`), 스케일(`Scale X/Y`), Opacity, Mask, Track Matte, 이펙트 스택을 완벽히 적용.
+3. **Part B-1 — 비디오 클립(`CLIP_VIDEO`) 원본 길이 한도 내 자유 트림 및 복원 (`GuiPanels.h`, `AudioEngine.h`):**
+   - `findClipEdgeHit()`에서 `CLIP_VIDEO` 차단을 해제해 좌/우 끝단 `ResizeEW` 호버 및 드래그 트림을 활성화.
+   - `GetVideoClipSourceLimits()`로 연결 레이어 배속(`spd`)과 원본 전체 길이(`fullSrcDur`)를 조회해, `Trim Left`는 영상 시작점(`0.0s`, `diff >= -dragOrigOffsetSec / spd`) 이전으로 늘어나지 않도록, `Trim Right`는 남은 원본 끝(`(fullSrcDur - sourceOffsetSec) / spd`)을 초과하지 않도록 정확히 클램핑(줄이기 및 원본 한도 내 복원 자유 허용). `SyncVideoClipDurationsForLayer()`도 배속 변경 시 트림 구간과 오프셋을 한도 내로 안전하게 동기화.
+4. **Part B-2 — Slice(`[C]Cut` / `Right-Shift + 드래그`) 클립 시작·끝 경계 자석 스냅 (`GuiPanels.h`):**
+   - `g_HasActiveAlignGuide` 초기화 및 `snapWithMagneticGuides`를 Slice 처리보다 앞으로 이동하고, `u_snap_enabled && !io.KeyAlt` 상태에서 Slice 시작점·드래그 중 `sliceSec` 계산 시 모든 클립의 시작점(`startTimeSec`)·끝점(`startTimeSec + durationSec`)·플레이헤드 위치를 임계값(`8.0f / u_timeline_zoom`)으로 우선 자석 스냅 + 수직 정렬 가이드선 표시(근처 경계 없을 시 기존 그리드 `SnapTimelineTime()` 폴백).
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)

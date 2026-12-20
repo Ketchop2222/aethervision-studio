@@ -2687,8 +2687,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             glBlendFuncSeparatei(1, GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
         else if (bm == LAYER_BLEND_MULTIPLY) {
-            glBlendFuncSeparatei(0, GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            glBlendFuncSeparatei(1, GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            // 배경 알파를 그대로 보존(GL_ZERO, GL_ONE)하며 곱셈 합성 (빈 배경에서는 투명 유지, 하위 레이어 위에서만 정상 Multiply)
+            glBlendFuncSeparatei(0, GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            glBlendFuncSeparatei(1, GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         }
         else {
             glBlendFuncSeparatei(0, GL_ONE, GL_ONE, GL_ONE, GL_ONE);
@@ -2800,10 +2801,52 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             camOrthoMat = MakeOrthoMatrix(orthoHalfH * current_aspect, orthoHalfH, safeCamNear, safeCamFar);
         }
 
+        // Part A-2: 2D 스위치(is3DLayer == false) 레이어 전용 정면 고정 화면 정합 직교 카메라
+        Vec3f cam2DRightVec, cam2DUpVec, cam2DFwdVec;
+        Vec3f cam2DEyeVec = { 0.0f, 0.0f, DEFAULT_CAM_POS_Z };
+        Vec3f cam2DTgtVec = { 0.0f, 0.0f, 0.0f };
+        Mat4f cam2DViewMat = MakeCameraViewMatrixFromVectors(cam2DEyeVec, cam2DTgtVec, { 0.0f, 1.0f, 0.0f }, 0.0f, cam2DRightVec, cam2DUpVec, cam2DFwdVec);
+        float cam2DTanHalfFov = std::tan(45.0f * 0.5f * (PI_F / 180.0f));
+        float cam2DHalfH = DEFAULT_CAM_POS_Z * cam2DTanHalfFov;
+        Mat4f cam2DOrthoMat = MakeOrthoMatrix(cam2DHalfH * std::max(0.1f, current_aspect), cam2DHalfH, 1.0f, 10000.0f);
+
+        auto computeLayerLocal2DMat = [](const FormLayer& ly) -> Mat4f {
+            float sx = std::max(0.001f, (ly.layerScaleX / 100.0f) * std::max(0.05f, ly.layerScale));
+            float sy = std::max(0.001f, (ly.layerScaleY / 100.0f) * std::max(0.05f, ly.layerScale));
+            Mat4f Tpos = MakeTranslateMatrix(ly.layerPosX, ly.layerPosY, 0.0f);
+            Mat4f Rz = MakeRotateZMatrix(ly.layerRotZ);
+            Mat4f S = MakeScaleMatrix(sx, sy, 1.0f);
+            Mat4f Tanc = MakeTranslateMatrix(-ly.anchorX, -ly.anchorY, 0.0f);
+            return Mat4Mul(Tpos, Mat4Mul(Rz, Mat4Mul(S, Tanc)));
+        };
+
         Mat4f layerModelMats[MAX_FORM_LAYERS];
         float layerEffScales[MAX_FORM_LAYERS];
         for (int li = 0; li < numLayers; ++li) {
-            Mat4f wMat = ComputeLayerWorldMatrixForList(compLayers, li);
+            const FormLayer& L = compLayers[li];
+            bool is2DMode = (!L.is3DLayer && L.layerType != LAYER_NULL && L.layerType != LAYER_ADJUSTMENT);
+            Mat4f wMat;
+            if (is2DMode) {
+                int chain[MAX_SCENE_LAYERS];
+                int chainLen = 0;
+                uint32_t visitedMask = 0u;
+                int curIdx = li;
+                while (curIdx >= 0 && curIdx < numLayers && chainLen < MAX_SCENE_LAYERS) {
+                    uint32_t bit = (1u << (uint32_t)curIdx);
+                    if (visitedMask & bit) break;
+                    visitedMask |= bit;
+                    chain[chainLen++] = curIdx;
+                    int pid = compLayers[curIdx].parentLayerId;
+                    if (pid <= 0) break;
+                    curIdx = FindSceneLayerIndexByIdForList(compLayers, pid);
+                }
+                for (int k = chainLen - 1; k >= 0; --k) {
+                    wMat = Mat4Mul(wMat, computeLayerLocal2DMat(compLayers[chain[k]]));
+                }
+            }
+            else {
+                wMat = ComputeLayerWorldMatrixForList(compLayers, li);
+            }
             layerModelMats[li] = Mat4Mul(sceneBaseMat, wMat);
             float sx = std::sqrt(wMat.m[0] * wMat.m[0] + wMat.m[1] * wMat.m[1] + wMat.m[2] * wMat.m[2]);
             float sy = std::sqrt(wMat.m[4] * wMat.m[4] + wMat.m[5] * wMat.m[5] + wMat.m[6] * wMat.m[6]);
@@ -3268,6 +3311,20 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         auto drawSingleVisualLayer = [&](int li, bool overrideToAlphaBlend) -> bool {
             const FormLayer& L = compLayers[li];
             int effBlend = overrideToAlphaBlend ? LAYER_BLEND_ALPHA : L.blendMode;
+            const bool use2DCam = (!L.is3DLayer && L.layerType != LAYER_NULL && L.layerType != LAYER_ADJUSTMENT);
+            const Mat4f& layerViewMat = use2DCam ? cam2DViewMat : camViewMat;
+            const Mat4f& layerProjMat = use2DCam ? cam2DOrthoMat : camProjMat;
+            const Mat4f& layerOrthoMat = use2DCam ? cam2DOrthoMat : camOrthoMat;
+            const float  layerOrthoBlend = use2DCam ? 1.0f : effOrthoBlend;
+            const Vec3f& layerCamEye = use2DCam ? cam2DEyeVec : camEyeVec;
+            const Vec3f& layerCamRight = use2DCam ? cam2DRightVec : camRightVec;
+            const Vec3f& layerCamUp = use2DCam ? cam2DUpVec : camUpVec;
+            const Vec3f& layerCamFwd = use2DCam ? cam2DFwdVec : camFwdVec;
+            const float  layerTanHalfFov = use2DCam ? cam2DTanHalfFov : effTanHalfFov;
+            const float  layerCamDist = use2DCam ? DEFAULT_CAM_POS_Z : camDistVal;
+            const float  layerCamNear = use2DCam ? 1.0f : effCamNear;
+            const bool   layerDofEn = use2DCam ? false : effDofEnabled;
+            const bool   layerVisEn = use2DCam ? false : u_vis_enabled;
 
             if (L.layerType == LAYER_SOLID || L.layerType == LAYER_PRECOMP || L.layerType == LAYER_MEDIA) {
                 float op = std::clamp(L.layerOpacity / 100.0f, 0.0f, 1.0f);
@@ -3339,12 +3396,13 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 }
 
                 applyLayerBlendMode(effBlend);
+                if (use2DCam) glDisable(GL_DEPTH_TEST);
                 glUseProgram(solidPlaneProgram);
                 glUniformMatrix4fv(g_SolidLoc.u_layer_world_matrix, 1, GL_FALSE, layerModelMats[li].m);
-                glUniformMatrix4fv(g_SolidLoc.u_view, 1, GL_FALSE, camViewMat.m);
-                glUniformMatrix4fv(g_SolidLoc.u_proj, 1, GL_FALSE, camProjMat.m);
-                glUniformMatrix4fv(g_SolidLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform1f(g_SolidLoc.u_ortho_blend, effOrthoBlend);
+                glUniformMatrix4fv(g_SolidLoc.u_view, 1, GL_FALSE, layerViewMat.m);
+                glUniformMatrix4fv(g_SolidLoc.u_proj, 1, GL_FALSE, layerProjMat.m);
+                glUniformMatrix4fv(g_SolidLoc.u_ortho_proj, 1, GL_FALSE, layerOrthoMat.m);
+                glUniform1f(g_SolidLoc.u_ortho_blend, layerOrthoBlend);
                 glUniform2f(g_SolidLoc.u_solid_size, planeW, planeH);
                 glUniform4fv(g_SolidLoc.u_solid_color, 1, L.solidColor);
                 glUniform4fv(g_SolidLoc.u_solid_color2, 1, L.solidColor2);
@@ -3359,14 +3417,14 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1i(g_SolidLoc.u_plane_bright_tex, 7);
                 glUniform1f(g_SolidLoc.u_layer_opacity, op);
                 glUniform1f(g_SolidLoc.u_layer_glow_weight, L.glowWeight);
-                glUniform1i(g_SolidLoc.u_vis_enabled, u_vis_enabled ? 1 : 0);
+                glUniform1i(g_SolidLoc.u_vis_enabled, layerVisEn ? 1 : 0);
                 glUniform1f(g_SolidLoc.u_vis_near_vanish, u_vis_near_vanish);
                 glUniform1f(g_SolidLoc.u_vis_near_fade, u_vis_near_fade);
                 glUniform1f(g_SolidLoc.u_vis_far_fade, u_vis_far_fade);
                 glUniform1f(g_SolidLoc.u_vis_far_vanish, u_vis_far_vanish);
                 glUniform1i(g_SolidLoc.u_vis_far_color_fog, u_vis_far_color_fog ? 1 : 0);
                 glUniform3fv(g_SolidLoc.u_vis_fog_color, 1, u_vis_fog_color);
-                glUniform1i(g_SolidLoc.u_lights_active, anyLightActive ? 1 : 0);
+                glUniform1i(g_SolidLoc.u_lights_active, (!use2DCam && anyLightActive) ? 1 : 0);
                 glUniform3fv(g_SolidLoc.u_ambient_color, 1, u_ambient_color);
                 glUniform1f(g_SolidLoc.u_ambient_intensity, u_ambient_intensity);
                 glUniform1iv(g_SolidLoc.u_light_enabled, 4, ltEn);
@@ -3380,6 +3438,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1fv(g_SolidLoc.u_light_feather, 4, ltFea);
                 glBindVertexArray(unitQuadVAO);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                if (use2DCam) glEnable(GL_DEPTH_TEST);
                 return true;
             }
 
@@ -3398,15 +3457,15 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 applyLayerBlendMode(LAYER_BLEND_ALPHA);
                 glUseProgram(objSolidMeshProgram);
                 glUniformMatrix4fv(g_ObjSolidLoc.u_layer_world_matrix, 1, GL_FALSE, layerModelMats[li].m);
-                glUniformMatrix4fv(g_ObjSolidLoc.u_view, 1, GL_FALSE, camViewMat.m);
-                glUniformMatrix4fv(g_ObjSolidLoc.u_proj, 1, GL_FALSE, camProjMat.m);
-                glUniformMatrix4fv(g_ObjSolidLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform1f(g_ObjSolidLoc.u_ortho_blend, effOrthoBlend);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_view, 1, GL_FALSE, layerViewMat.m);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_proj, 1, GL_FALSE, layerProjMat.m);
+                glUniformMatrix4fv(g_ObjSolidLoc.u_ortho_proj, 1, GL_FALSE, layerOrthoMat.m);
+                glUniform1f(g_ObjSolidLoc.u_ortho_blend, layerOrthoBlend);
                 glUniform1f(g_ObjSolidLoc.u_obj_scale, L.objScale);
                 glUniform4f(g_ObjSolidLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
                 glUniform1f(g_ObjSolidLoc.u_layer_opacity, 1.0f);
                 glUniform1f(g_ObjSolidLoc.u_layer_glow_weight, L.glowWeight);
-                glUniform3f(g_ObjSolidLoc.u_cam_pos, camEyeVec.x, camEyeVec.y, camEyeVec.z);
+                glUniform3f(g_ObjSolidLoc.u_cam_pos, layerCamEye.x, layerCamEye.y, layerCamEye.z);
 
                 glUniform1f(g_ObjSolidLoc.u_disperse_amount, L.disperseAmount);
                 glUniform1f(g_ObjSolidLoc.u_disperse_seed, L.disperseSeed);
@@ -3457,7 +3516,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1i(g_ObjSolidLoc.u_shadow_light_mask, shadowLightMask);
                 glUniform1i(g_ObjSolidLoc.u_shadow_map_ready, shadowMapReadyNow ? 1 : 0);
 
-                glUniform1i(g_ObjSolidLoc.u_vis_enabled, u_vis_enabled ? 1 : 0);
+                glUniform1i(g_ObjSolidLoc.u_vis_enabled, layerVisEn ? 1 : 0);
                 glUniform1f(g_ObjSolidLoc.u_vis_near_vanish, u_vis_near_vanish);
                 glUniform1f(g_ObjSolidLoc.u_vis_near_fade, u_vis_near_fade);
                 glUniform1f(g_ObjSolidLoc.u_vis_far_fade, u_vis_far_fade);
@@ -3499,7 +3558,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_QuadLoc.u_frame_dt_sec, frameDtSec);
                 glUniform1f(g_QuadLoc.u_particle_size_random, L.particleSizeRandom);
                 glUniform1f(g_QuadLoc.u_particle_opacity_random, L.particleOpacityRandom);
-                glUniform1f(g_QuadLoc.u_ortho_blend, effOrthoBlend);
+                glUniform1f(g_QuadLoc.u_ortho_blend, layerOrthoBlend);
                 glUniform1f(g_QuadLoc.u_pt_size, L.ptSize);
                 glUniform4f(g_QuadLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
                 glUniform1f(g_QuadLoc.u_lmap_color_mix, pl.effColorMix);
@@ -3518,21 +3577,21 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_QuadLoc.u_screen_height, (float)destH);
                 glUniform1i(g_QuadLoc.u_particle_stride, activeParticleStride);
                 glUniform1i(g_QuadLoc.u_total_particles, pl.totalPts);
-                glUniformMatrix4fv(g_QuadLoc.u_view, 1, GL_FALSE, camViewMat.m);
-                glUniformMatrix4fv(g_QuadLoc.u_proj, 1, GL_FALSE, camProjMat.m);
-                glUniformMatrix4fv(g_QuadLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform3f(g_QuadLoc.u_cam_pos, camEyeVec.x, camEyeVec.y, camEyeVec.z);
-                glUniform3f(g_QuadLoc.u_cam_right, camRightVec.x, camRightVec.y, camRightVec.z);
-                glUniform3f(g_QuadLoc.u_cam_up, camUpVec.x, camUpVec.y, camUpVec.z);
-                glUniform3f(g_QuadLoc.u_cam_forward, camFwdVec.x, camFwdVec.y, camFwdVec.z);
-                glUniform1f(g_QuadLoc.u_cam_tan_half_fov, effTanHalfFov);
-                glUniform1f(g_QuadLoc.u_cam_dist, camDistVal);
-                glUniform1f(g_QuadLoc.u_cam_near, effCamNear);
-                glUniform1i(g_QuadLoc.u_cam_dof_enabled, effDofEnabled ? 1 : 0);
+                glUniformMatrix4fv(g_QuadLoc.u_view, 1, GL_FALSE, layerViewMat.m);
+                glUniformMatrix4fv(g_QuadLoc.u_proj, 1, GL_FALSE, layerProjMat.m);
+                glUniformMatrix4fv(g_QuadLoc.u_ortho_proj, 1, GL_FALSE, layerOrthoMat.m);
+                glUniform3f(g_QuadLoc.u_cam_pos, layerCamEye.x, layerCamEye.y, layerCamEye.z);
+                glUniform3f(g_QuadLoc.u_cam_right, layerCamRight.x, layerCamRight.y, layerCamRight.z);
+                glUniform3f(g_QuadLoc.u_cam_up, layerCamUp.x, layerCamUp.y, layerCamUp.z);
+                glUniform3f(g_QuadLoc.u_cam_forward, layerCamFwd.x, layerCamFwd.y, layerCamFwd.z);
+                glUniform1f(g_QuadLoc.u_cam_tan_half_fov, layerTanHalfFov);
+                glUniform1f(g_QuadLoc.u_cam_dist, layerCamDist);
+                glUniform1f(g_QuadLoc.u_cam_near, layerCamNear);
+                glUniform1i(g_QuadLoc.u_cam_dof_enabled, layerDofEn ? 1 : 0);
                 glUniform1f(g_QuadLoc.u_cam_focus_dist, u_cam_focus_dist);
                 glUniform1f(g_QuadLoc.u_cam_aperture, u_cam_aperture);
                 glUniform1f(g_QuadLoc.u_cam_dof_blur_scale, u_cam_dof_blur_scale);
-                glUniform1i(g_QuadLoc.u_vis_enabled, u_vis_enabled ? 1 : 0);
+                glUniform1i(g_QuadLoc.u_vis_enabled, layerVisEn ? 1 : 0);
                 glUniform1f(g_QuadLoc.u_vis_near_vanish, u_vis_near_vanish);
                 glUniform1f(g_QuadLoc.u_vis_near_fade, u_vis_near_fade);
                 glUniform1f(g_QuadLoc.u_vis_far_fade, u_vis_far_fade);
@@ -3580,7 +3639,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_MbLoc.u_particle_rotation, L.particleRotation);
                 glUniform1f(g_MbLoc.u_particle_rot_random, L.particleRotRandom);
                 glUniform1f(g_MbLoc.u_layer_glow_weight, L.glowWeight);
-                glUniform1f(g_MbLoc.u_ortho_blend, effOrthoBlend);
+                glUniform1f(g_MbLoc.u_ortho_blend, layerOrthoBlend);
                 glUniform1f(g_MbLoc.u_pt_size, L.ptSize);
                 glUniform1f(g_MbLoc.u_core_ratio, L.coreRatio);
                 glUniform4f(g_MbLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
@@ -3602,17 +3661,17 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1i(g_MbLoc.u_total_particles, pl.totalPts);
                 glUniform1f(g_MbLoc.u_motion_blur_shutter, L.motionBlurShutter);
                 glUniform1i(g_MbLoc.u_motion_blur_samples, std::clamp(L.motionBlurSamples, 2, 8));
-                glUniformMatrix4fv(g_MbLoc.u_view, 1, GL_FALSE, camViewMat.m);
-                glUniformMatrix4fv(g_MbLoc.u_proj, 1, GL_FALSE, camProjMat.m);
-                glUniformMatrix4fv(g_MbLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform1f(g_MbLoc.u_cam_tan_half_fov, effTanHalfFov);
-                glUniform1f(g_MbLoc.u_cam_dist, camDistVal);
-                glUniform1f(g_MbLoc.u_cam_near, effCamNear);
-                glUniform1i(g_MbLoc.u_cam_dof_enabled, effDofEnabled ? 1 : 0);
+                glUniformMatrix4fv(g_MbLoc.u_view, 1, GL_FALSE, layerViewMat.m);
+                glUniformMatrix4fv(g_MbLoc.u_proj, 1, GL_FALSE, layerProjMat.m);
+                glUniformMatrix4fv(g_MbLoc.u_ortho_proj, 1, GL_FALSE, layerOrthoMat.m);
+                glUniform1f(g_MbLoc.u_cam_tan_half_fov, layerTanHalfFov);
+                glUniform1f(g_MbLoc.u_cam_dist, layerCamDist);
+                glUniform1f(g_MbLoc.u_cam_near, layerCamNear);
+                glUniform1i(g_MbLoc.u_cam_dof_enabled, layerDofEn ? 1 : 0);
                 glUniform1f(g_MbLoc.u_cam_focus_dist, u_cam_focus_dist);
                 glUniform1f(g_MbLoc.u_cam_aperture, u_cam_aperture);
                 glUniform1f(g_MbLoc.u_cam_dof_blur_scale, u_cam_dof_blur_scale);
-                glUniform1i(g_MbLoc.u_vis_enabled, u_vis_enabled ? 1 : 0);
+                glUniform1i(g_MbLoc.u_vis_enabled, layerVisEn ? 1 : 0);
                 glUniform1f(g_MbLoc.u_vis_near_vanish, u_vis_near_vanish);
                 glUniform1f(g_MbLoc.u_vis_near_fade, u_vis_near_fade);
                 glUniform1f(g_MbLoc.u_vis_far_fade, u_vis_far_fade);
@@ -3660,7 +3719,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_PartLoc.u_particle_rotation, L.particleRotation);
                 glUniform1f(g_PartLoc.u_particle_rot_random, L.particleRotRandom);
                 glUniform1f(g_PartLoc.u_layer_glow_weight, L.glowWeight);
-                glUniform1f(g_PartLoc.u_ortho_blend, effOrthoBlend);
+                glUniform1f(g_PartLoc.u_ortho_blend, layerOrthoBlend);
                 glUniform1f(g_PartLoc.u_pt_size, L.ptSize);
                 glUniform1f(g_PartLoc.u_core_ratio, L.coreRatio);
                 glUniform4f(g_PartLoc.u_color, pl.rgb[0], pl.rgb[1], pl.rgb[2], pl.alpha);
@@ -3681,17 +3740,17 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glUniform1f(g_PartLoc.u_screen_height, (float)destH);
                 glUniform1i(g_PartLoc.u_particle_stride, activeParticleStride);
                 glUniform1i(g_PartLoc.u_total_particles, pl.totalPts);
-                glUniformMatrix4fv(g_PartLoc.u_view, 1, GL_FALSE, camViewMat.m);
-                glUniformMatrix4fv(g_PartLoc.u_proj, 1, GL_FALSE, camProjMat.m);
-                glUniformMatrix4fv(g_PartLoc.u_ortho_proj, 1, GL_FALSE, camOrthoMat.m);
-                glUniform1f(g_PartLoc.u_cam_tan_half_fov, effTanHalfFov);
-                glUniform1f(g_PartLoc.u_cam_dist, camDistVal);
-                glUniform1f(g_PartLoc.u_cam_near, effCamNear);
-                glUniform1i(g_PartLoc.u_cam_dof_enabled, effDofEnabled ? 1 : 0);
+                glUniformMatrix4fv(g_PartLoc.u_view, 1, GL_FALSE, layerViewMat.m);
+                glUniformMatrix4fv(g_PartLoc.u_proj, 1, GL_FALSE, layerProjMat.m);
+                glUniformMatrix4fv(g_PartLoc.u_ortho_proj, 1, GL_FALSE, layerOrthoMat.m);
+                glUniform1f(g_PartLoc.u_cam_tan_half_fov, layerTanHalfFov);
+                glUniform1f(g_PartLoc.u_cam_dist, layerCamDist);
+                glUniform1f(g_PartLoc.u_cam_near, layerCamNear);
+                glUniform1i(g_PartLoc.u_cam_dof_enabled, layerDofEn ? 1 : 0);
                 glUniform1f(g_PartLoc.u_cam_focus_dist, u_cam_focus_dist);
                 glUniform1f(g_PartLoc.u_cam_aperture, u_cam_aperture);
                 glUniform1f(g_PartLoc.u_cam_dof_blur_scale, u_cam_dof_blur_scale);
-                glUniform1i(g_PartLoc.u_vis_enabled, u_vis_enabled ? 1 : 0);
+                glUniform1i(g_PartLoc.u_vis_enabled, layerVisEn ? 1 : 0);
                 glUniform1f(g_PartLoc.u_vis_near_vanish, u_vis_near_vanish);
                 glUniform1f(g_PartLoc.u_vis_near_fade, u_vis_near_fade);
                 glUniform1f(g_PartLoc.u_vis_far_fade, u_vis_far_fade);
@@ -3978,7 +4037,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_FALSE); glEnable(GL_BLEND);
                         glActiveTexture(GL_TEXTURE5);
                         glBindTexture(GL_TEXTURE_2D, shadowMapReadyNow ? shadowMapDepthTex : dummyWhiteTex);
-                        drawSingleVisualLayer(matteSrcIdx, false);
+                        drawSingleVisualLayer(matteSrcIdx, true);
                     }
                     if (!hasFx) adjTargetFbo = layerTempFBO;
                 }
@@ -4074,10 +4133,12 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_FALSE); glEnable(GL_BLEND);
                     glActiveTexture(GL_TEXTURE5);
                     glBindTexture(GL_TEXTURE_2D, shadowMapReadyNow ? shadowMapDepthTex : dummyWhiteTex);
-                    drawSingleVisualLayer(matteSrcIdx, false);
+                    drawSingleVisualLayer(matteSrcIdx, true);
                 }
 
                 // (2) 대상 레이어를 오프스크린 버퍼(fxPingFBO[0] 또는 layerTempFBO)에 독립 렌더링
+                // Part A-1(a): 빈 오프스크린 버퍼에 Multiply/Screen/Additive 누적 왜곡이 발생하지 않도록 내부는 Alpha 블렌드로 정상 렌더하고,
+                // 최종 destFbo 합성 단계(3)에서만 L.blendMode를 적용!
                 GLuint offTargetFbo = hasFx ? fxPingFBO[0] : layerTempFBO;
                 glBindFramebuffer(GL_FRAMEBUFFER, offTargetFbo);
                 glDrawBuffers(2, dstAtt);
@@ -4087,7 +4148,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_FALSE); glEnable(GL_BLEND);
                 glActiveTexture(GL_TEXTURE5);
                 glBindTexture(GL_TEXTURE_2D, shadowMapReadyNow ? shadowMapDepthTex : dummyWhiteTex);
-                bool drewLayer = drawSingleVisualLayer(li, false);
+                bool drewLayer = drawSingleVisualLayer(li, true);
 
                 // (2.5) 11단계: 활성 Per-Layer Effect Stack Ping-Pong GPU 순차 실행
                 int fxReadIdx = 0;

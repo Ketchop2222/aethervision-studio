@@ -2979,11 +2979,14 @@ void main() {
         FragColor = vec4(0.0);
         return;
     }
-    vec3 straight = clamp(sc.rgb / sc.a, 0.0, 4.0);
+    // Part A-1(b): Additive 누적 알파(sc.a > 1.0) 및 극단 HDR로 인한 광학 글로우 과폭발 원천 차단
+    float safeA = clamp(sc.a, 0.0, 1.0);
+    vec3 rawStraight = max(sc.rgb / max(sc.a, 0.0001), vec3(0.0));
+    vec3 straight = min(rawStraight / (vec3(1.0) + rawStraight * 0.25), vec3(2.0));
     float thresh = max(u_threshold, 0.0);
     if (thresh <= 0.001) {
-        // 임계값 0: 레이어 전체 에너지를 100% 광학 글로우 소스로 추출
-        FragColor = vec4(straight * u_tint * sc.a, sc.a);
+        // 임계값 0: 정규화된 레이어 에너지를 광학 글로우 소스로 추출
+        FragColor = vec4(straight * u_tint * safeA, safeA);
         return;
     }
     float lum = max(max(straight.r, straight.g), straight.b) * 0.65
@@ -2992,7 +2995,7 @@ void main() {
     float contrib = smoothstep(max(thresh - softKnee, 0.0), thresh + softKnee + 0.001, lum);
     float boost = max(lum - thresh * 0.5, 0.0) / max(lum, 0.0001);
     vec3 extracted = straight * (contrib * max(boost, 0.35)) * u_tint;
-    FragColor = vec4(extracted * sc.a, sc.a * contrib);
+    FragColor = vec4(extracted * safeA, safeA * contrib);
 }
 )";
 
@@ -3018,34 +3021,36 @@ void main() {
     vec4 gl = texture(u_glow_tex, TexCoords);
 
     float scA = clamp(sc.a, 0.0, 1.0);
+    float glA = clamp(gl.a, 0.0, 1.0);
     vec3 straightSc = (sc.a > 0.0001) ? clamp(sc.rgb / sc.a, 0.0, 2.0) : vec3(0.0);
     vec3 straightGl = (gl.a > 0.0001) ? clamp((gl.rgb / gl.a) * u_tint, 0.0, 2.0) : vec3(0.0);
+    vec3 scPremul = straightSc * scA;
 
     int mode = (u_glow_mode >= 1 && u_glow_mode <= 5) ? u_glow_mode : ((u_blend_mode == 1) ? 2 : 1);
-    float blurOpacity = (mode == 4) ? (1.0 - exp(-gl.a * 0.85)) : clamp(gl.a, 0.0, 1.0);
+    float blurOpacity = (mode == 4) ? (1.0 - exp(-glA * 0.85)) : glA;
     float glowEnergy = blurOpacity * max(u_intensity, 0.0);
     float shadowA = clamp(blurOpacity * max(u_shadow_opacity, 0.0), 0.0, 0.96);
 
-    vec3 outPremul = sc.rgb;
+    vec3 outPremul = scPremul;
     float outA = scA;
 
     if (mode == 1) {
         // Mode 1: Additive (Linear Optical Glow)
         vec3 glow = straightGl * glowEnergy;
         float glowVisA = clamp(max(max(glow.r, glow.g), glow.b), 0.0, 1.0);
-        outPremul = sc.rgb + glow;
+        outPremul = scPremul + glow;
         outA = clamp(max(scA, shadowA) + glowVisA * (1.0 - max(scA, shadowA)), 0.0, 1.0);
     }
     else if (mode == 2) {
         // Mode 2: Screen (Soft Neon)
         vec3 glow = clamp(straightGl * glowEnergy, 0.0, 1.0);
         float glowVisA = clamp(max(max(glow.r, glow.g), glow.b), 0.0, 1.0);
-        outPremul = sc.rgb + glow - clamp(sc.rgb, 0.0, 1.0) * glow;
+        outPremul = scPremul + glow - clamp(scPremul, 0.0, 1.0) * glow;
         outA = clamp(max(scA, shadowA) + glowVisA * (1.0 - max(scA, shadowA)), 0.0, 1.0);
     }
     else if (mode == 3) {
         // Mode 3: Dark Shadow Aura (Alpha Matte behind layer)
-        outPremul = sc.rgb;
+        outPremul = scPremul;
         outA = clamp(shadowA + scA * (1.0 - shadowA), 0.0, 1.0);
     }
     else if (mode == 4) {
@@ -3056,12 +3061,12 @@ void main() {
         if (maxDeep > 0.0001) deepPrimaryCol *= (maxOrig / maxDeep);
 
         vec3 neonBloom = clamp(deepPrimaryCol * glowEnergy * 0.95 + straightGl * pow(glowEnergy, 1.35) * 0.45, 0.0, 1.0);
-        float localHotness = (sc.a * 0.55 + gl.a * 0.35) * (0.35 + max(u_intensity, 0.0) * 0.55) * max(u_white_hot_mix, 0.0);
+        float localHotness = (scA * 0.55 + glA * 0.35) * (0.35 + max(u_intensity, 0.0) * 0.55) * max(u_white_hot_mix, 0.0);
         float hotFactor = clamp(pow(max(0.0, localHotness - 0.65), 1.45) * 0.75, 0.0, 1.0);
 
         vec3 overexposedPt = mix(straightSc, pow(max(straightSc, 0.001), vec3(0.30)), clamp(hotFactor * 1.4, 0.0, 1.0));
         overexposedPt = mix(overexposedPt, vec3(1.0), clamp((hotFactor - 0.25) * 1.3, 0.0, 1.0) * maxOrig);
-        float rimHotHalo = clamp(pow(max(0.0, gl.a * max(u_intensity, 0.0) * 0.5 * max(u_white_hot_mix, 0.0) - 0.75), 1.8) * 0.45, 0.0, 0.85) * maxOrig;
+        float rimHotHalo = clamp(pow(max(0.0, glA * max(u_intensity, 0.0) * 0.5 * max(u_white_hot_mix, 0.0) - 0.75), 1.8) * 0.45, 0.0, 0.85) * maxOrig;
 
         vec3 haloRgb = clamp(neonBloom + mix(straightGl, vec3(1.0), 0.65) * rimHotHalo, 0.0, 1.0);
         float glowVisA = clamp(max(haloRgb.r, max(haloRgb.g, haloRgb.b)), 0.0, 1.0);

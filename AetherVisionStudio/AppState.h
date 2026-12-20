@@ -1072,6 +1072,9 @@ struct FormLayer {
 	float layerScaleX = 100.0f, layerScaleY = 100.0f, layerScaleZ = 100.0f;
 	float layerOpacity = 100.0f;
 	float glowWeight = 1.0f;
+	// 레이어별 2D / 3D 스위치: true = 3D 카메라(Persp/Ortho, FOV, Orbit/Dolly) 적용, false = 화면 정합 2D 고정 평면
+	// (구버전 프로젝트 호환을 위해 구조체 기본값은 3D, 신규 Media/Solid/Pre-Comp 생성 시 2D로 초기화)
+	bool  is3DLayer = true;
 
 	// Solid Layer 속성 (LAYER_SOLID)
 	float solidWidth = 500.0f;
