@@ -404,6 +404,27 @@
    - **Inspector UI & 원클릭 텍스트 분해 세팅 업그레이드:**
      - `DrawInspectorLayerMapsSection()`에 활성 LED 표시가 포함된 `Slot A | Slot B | Slot C` 전환 탭과 9개 채널 우측 슬롯 콤보, `Apply Text Disintegration Setup (Slot A + B)` 원클릭 버튼(Slot A: Built-in Text → Color & Alpha, Slot B: 자동 생성/연결되는 `"Wipe Gradient Pre-Comp"` → Disperse + Fractal + Opacity Invert)을 구축.
 
+### Z. 상용 스타일 실시간 창 자석 스냅, UI 전수 정비, 모드별 Snap, 순수 3D 격자 초기 상태 & 2단계 레이어 ID 기반 독립 바인딩/최적화
+1. **Part A-1 — 상용 워크스테이션 방식의 실시간 Sticky Magnetic Snap (`GuiPanels.h`):**
+   - 기존의 튀는 Cyan 반투명 박스·굵은 테두리·교차점 원형 마커 및 마우스 해제 시 뒤늦게 튀는 스냅 동작을 전면 제거.
+   - 드래그 시작 앵커(`dragAnchorMouse`/`dragAnchorPos`/`dragAnchorSize`) 기반 **실시간 Sticky Snap(임계값 `10.0px`, `Alt` 임시 해제)**을 구현해 이동/리사이즈 중 경계 접근 시 부드럽게 밀착되고 임계값 초과 시 즉시 이탈하며, 스냅이 걸린 맞닿은 경계 구간에만 현재 `StudioThemePalette`와 조화되는 **`1.0px` 단일 헤어라인 가이드선**만 은은하게 표시.
+2. **Part A-2 — 전체 창·패널·모달 UI 잘림/겹침/수직 정렬/LED 전수 수정 (`GuiPanels.h`, `main.cpp`):**
+   - `BeginInspectorDepthSection()` / `EndInspectorDepthSection()`이 내부 `WorkRect.Max.x` 및 카드 우측 테두리에 스크롤바 안전 여백을 확보하고, Inspector 내 모든 안내·경고 문구에 `DrawWrappedHintText()`(`ImGui::TextWrapped`)를 적용해 어떤 창 폭에서도 우측 잘림을 차단.
+   - `DrawInspectorFormLayersBar()`의 생성 버튼 1줄/2줄(3+3) 균등 분배 및 실제 배지 폭 합계 기반 `nameBtnW` 동적 계산 + 20px 배지/24px 버튼 수직 중앙 정렬로 우측 배지(`ADD`/`NRM`/`3D`/`FX`) 잘림 완전 제거.
+   - `Composition View` 상단 헤더 바(`22.0px`)·멀티뷰 미니 헤더 바(`19.0px`)·하단 바(`24.0px`) 내 모든 콤보박스의 `FramePadding.y`를 폰트 높이에 맞춰 정밀 보정해 버튼과 동일한 높이·수직 중앙선으로 통일하고, `Active Camera` 콤보 폭을 `136px`로 확장.
+   - `DrawStudioButton()`이 `size.x == 0` 자동 폭 계산을 지원하고, 좁은 버튼에서는 `1.5px` 하단 미니멀 LED 라인 + 텍스트 `1px` 상향 보정 및 클리핑으로 글자·LED 겹침을 완전 제거했으며, `Audio DSP Chain` 3모듈 스트립 및 상태 배지 줄바꿈·`Modulation Matrix`/`Expression Editor` 정렬도 정비.
+3. **Part A-3 — 타임라인 타임베이스별 Snap 필터링 및 `None` ↔ `SNAP ON/OFF` 자동 연동 (`AppState.h`, `GuiPanels.h`, `main.cpp`):**
+   - `BPM (Bars)` 모드에서는 박자 단위(`None`, `Line`, `Cell`, `1/4 Step`, `1/2 Step`, `Step`, `1/6 Beat`, `1/4 Beat`, `1/3 Beat`, `1/2 Beat`, `Beat`, `Bar`)만, `Time & FPS` 모드에서는 시간/프레임 단위(`None`, `Line`, `Cell`, `1 Frame`, `0.1 Sec`, `1.0 Sec`)만 콤보박스에 표시.
+   - `None` 선택 시 `SNAP: OFF` 자동 전환, `SNAP: OFF` → `SNAP: ON`(버튼/`Backspace`/상단 메뉴) 시 BPM=`Line` / Time=`1.0 Sec` 자동 복원, `SNAP: OFF` 시 콤보=`None` 동기화, 타임베이스 전환 시 비호환 단위 자동 기본값 전환(`SetTimelineSnapEnabled` / `SetTimelineSnapMode` / `OnTimelineGridModeChanged`).
+4. **Part A-4 — 순수 3D 파티클 격자 초기 상태 정비 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - 앱 최초 시작 및 신규 `LAYER_FORM` 생성 기본값을 전문 3D 파티클 격자 표준(`FORM_BOX_GRID`, `400×400×200`, `100×100×3`, 순수 흰색 `#FFFFFF` `H/S/V=0/0/100%`, `ptSize=2.0px`, `Core Sharpness=0.5`, Spherical Fields 4슬롯 모두 비활성, `Base Displace`/`React: Fractal`/`React: Sphere`/`React: Jitter`/`Base Jitter`/`Disperse`/`Glow Intensity`/`Shadow Opacity` = `0.0f`)으로 통일(기존 `.avproj`/`.avpreset` 파일 로드 시 저장값 100% 그대로 복원).
+5. **Part B-1 — 2단계: 레이어 ID 기반 독립 오토메이션·모듈레이션·표현식 바인딩 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - 레이어 종속 파라미터에 `Layer#<layerId>::<ParamName>` 고유 식별 키와 `targetLayerId`/`targetCompId` 메타데이터를 도입하고, UI에는 레이어 이름 변경에도 실시간 반영되는 `[레이어 이름] 파라미터명`(`FormatScopedParamDisplayName`) 형식으로 표시.
+   - `EvaluateTimelineAutomations()`가 레이어 ID별로 독립 평가해 해당 `FormLayer` 필드에 직접 반영하며, `renderCompStack`이 깊이별 재사용 버퍼(`s_EvalLayersByDepth`) 위에서 `EvaluateLayerNonDestructiveBindings()`를 실행해 각 레이어의 모듈레이션 라우트 → 수식 표현식(`fx`)을 비파괴 독립 평가(구버전 `.avproj` 비스코프 키는 첫 번째 레이어/전역으로 자동 폴백).
+6. **Part B-2 — 코드 최적화 및 리소스·스레드 안전성 보강 (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`, `main.cpp`):**
+   - `AutomatableParamDesc` O(1) 해시 맵 조회(`g_AutomatableParamByNameMap`/`PtrMap`), `ParamExpression::cachedGlobalPtr` 기반 무할당 슬라이더 조회(`GetParamModEval`, `FindParamExpressionByPtr`), `DrawStudioButton`/`DrawStudioKnob`의 `FindRenderedTextEnd` 무할당 렌더링, `ApplyMagneticSnap`/`renderCompStack` 정적 재사용 버퍼로 매 프레임 힙 할당 제거.
+   - `DeleteActiveFormLayer()` 및 `DeletePreComp()`에 `CleanupOrphanedBindingsForLayer()`를 통합해 삭제된 레이어/컴프의 오토메이션 클립·모듈레이션 라우트·표현식·비디오 디코더·Pre-Comp 참조가 고아 상태로 남지 않도록 정리.
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)

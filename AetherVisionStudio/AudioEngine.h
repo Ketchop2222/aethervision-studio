@@ -373,40 +373,393 @@ struct AutomatableParamDesc {
     float maxVal;
     float defaultVal;
     std::string unitFmt;
+    bool isLayerScoped = false;
 };
 
 inline std::vector<AutomatableParamDesc> g_AutomatableParams;
+inline std::unordered_map<std::string, size_t> g_AutomatableParamByNameMap;
+inline std::unordered_map<float*, size_t> g_AutomatableParamByPtrMap;
 
-inline void RegisterAutomatableParam(const std::string& name, float* ptr, float minVal, float maxVal, float defaultVal, const char* unitFmt = "%.2f") {
-    for (auto& p : g_AutomatableParams) {
-        if (p.ptr == ptr) {
-            if (!name.empty()) p.name = name;
-            p.minVal = minVal;
-            p.maxVal = maxVal;
-            p.defaultVal = defaultVal;
-            if (unitFmt) p.unitFmt = unitFmt;
-            return;
+inline bool InferIsLayerScopedParamPtr(float* ptr) {
+    if (!ptr) return false;
+    return (ptr == &u_layer_anchor_x || ptr == &u_layer_anchor_y || ptr == &u_layer_anchor_z ||
+            ptr == &u_layer_pos_x || ptr == &u_layer_pos_y || ptr == &u_layer_pos_z ||
+            ptr == &u_layer_rot_x || ptr == &u_layer_rot_y || ptr == &u_layer_rot_z ||
+            ptr == &u_layer_scale || ptr == &u_layer_scale_x || ptr == &u_layer_scale_y || ptr == &u_layer_scale_z ||
+            ptr == &u_layer_opacity || ptr == &u_layer_glow_weight ||
+            ptr == &u_solid_w || ptr == &u_solid_h ||
+            ptr == &u_adj_brightness || ptr == &u_adj_contrast || ptr == &u_adj_hue_shift ||
+            ptr == &u_adj_saturation || ptr == &u_adj_exposure || ptr == &u_adj_glow_boost ||
+            ptr == &u_mask_feather || ptr == &u_mask_expansion || ptr == &u_mask_opacity ||
+            ptr == &u_mask_pos_x || ptr == &u_mask_pos_y || ptr == &u_mask_scale_x || ptr == &u_mask_scale_y || ptr == &u_mask_rotation ||
+            ptr == &u_fx_cc_exposure || ptr == &u_fx_cc_brightness || ptr == &u_fx_cc_contrast || ptr == &u_fx_cc_saturation || ptr == &u_fx_cc_hue ||
+            ptr == &u_fx_blur_radius || ptr == &u_fx_dirblur_amount || ptr == &u_fx_dirblur_angle ||
+            ptr == &u_fx_glow_threshold || ptr == &u_fx_glow_radius || ptr == &u_fx_glow_intensity ||
+            ptr == &u_fx_chroma_amount || ptr == &u_fx_turb_amount || ptr == &u_fx_turb_evolution ||
+            ptr == &u_fx_glitch_amount || ptr == &u_fx_dmap_h || ptr == &u_fx_dmap_v ||
+            ptr == &u_form_size_x || ptr == &u_form_size_y || ptr == &u_form_size_z ||
+            ptr == &u_form_sphere_radius || ptr == &u_form_sphere_hollow || ptr == &u_form_strings_density ||
+            ptr == &u_string_taper_size || ptr == &u_string_taper_opacity || ptr == &u_string_taper_curve || ptr == &u_obj_scale ||
+            ptr == &u_pt_size || ptr == &u_core_ratio || ptr == &u_particle_feather ||
+            ptr == &u_particle_size_random || ptr == &u_particle_opacity_random || ptr == &u_particle_rotation || ptr == &u_particle_rot_random ||
+            ptr == &u_pt_rot_x || ptr == &u_pt_rot_y || ptr == &u_pt_rot_z ||
+            ptr == &u_pt_rot_random_x || ptr == &u_pt_rot_random_y || ptr == &u_pt_rot_random_z ||
+            ptr == &u_pt_rot_speed_x || ptr == &u_pt_rot_speed_y || ptr == &u_pt_rot_speed_z ||
+            ptr == &u_qmap_color_strength ||
+            ptr == &u_lmap_color_strength || ptr == &u_lmap_opacity_strength || ptr == &u_lmap_size_strength ||
+            ptr == &u_lmap_disp_x || ptr == &u_lmap_disp_y || ptr == &u_lmap_disp_z ||
+            ptr == &u_lmap_fractal_strength || ptr == &u_disperse_lmap_strength ||
+            ptr == &u_lmap_rot_strength || ptr == &u_lmap_twist_strength || ptr == &u_lmap_audio_strength ||
+            ptr == &u_lmap_uv_scale || ptr == &u_lmap_uv_offset_x || ptr == &u_lmap_uv_offset_y || ptr == &u_lmap_freeze_time ||
+            ptr == &u_lmap_slots[1].uvScale || ptr == &u_lmap_slots[1].uvOffsetX || ptr == &u_lmap_slots[1].uvOffsetY || ptr == &u_lmap_slots[1].freezeTime ||
+            ptr == &u_lmap_slots[2].uvScale || ptr == &u_lmap_slots[2].uvOffsetX || ptr == &u_lmap_slots[2].uvOffsetY || ptr == &u_lmap_slots[2].freezeTime ||
+            ptr == &u_media_playback_speed || ptr == &u_media_time_offset ||
+            ptr == &u_flow_speed || ptr == &u_flow_x || ptr == &u_flow_y || ptr == &u_flow_z ||
+            ptr == &u_fractal_loop_seconds || ptr == &u_fractal_affect_size || ptr == &u_fractal_affect_opacity ||
+            ptr == &u_motion_blur_shutter || ptr == &u_noise_scale || ptr == &u_frac_displace || ptr == &u_react_frac ||
+            ptr == &u_base_jitter || ptr == &u_react_jitter || ptr == &u_disperse_amount || ptr == &u_twist_amount ||
+            ptr == &u_wind_x || ptr == &u_wind_y || ptr == &u_wind_z || ptr == &u_fluid_strength || ptr == &u_fluid_swirl ||
+            ptr == &u_sph_radius || ptr == &u_sph_feather || ptr == &u_react_sph ||
+            ptr == &u_pt_hue || ptr == &u_pt_sat || ptr == &u_pt_val || ptr == &u_pt_alpha);
+}
+
+inline void ParseScopedParamKey(const std::string& key, int& outLayerId, std::string& outBaseName) {
+    outLayerId = -1;
+    if (key.rfind("Layer#", 0) == 0) {
+        size_t sep = key.find("::", 6);
+        if (sep != std::string::npos && sep > 6) {
+            int parsedId = std::atoi(key.substr(6, sep - 6).c_str());
+            if (parsedId > 0) {
+                outLayerId = parsedId;
+                outBaseName = key.substr(sep + 2);
+                if (outBaseName == "Visualizer Gamma") outBaseName = "Master Gamma";
+                return;
+            }
         }
     }
+    outBaseName = (key == "Visualizer Gamma") ? std::string("Master Gamma") : key;
+}
+
+inline void RegisterAutomatableParam(const std::string& name, float* ptr, float minVal, float maxVal, float defaultVal, const char* unitFmt = "%.2f") {
+    bool scoped = InferIsLayerScopedParamPtr(ptr);
+    auto itPtr = g_AutomatableParamByPtrMap.find(ptr);
+    if (itPtr != g_AutomatableParamByPtrMap.end() && itPtr->second < g_AutomatableParams.size()) {
+        AutomatableParamDesc& p = g_AutomatableParams[itPtr->second];
+        if (!name.empty() && p.name != name) {
+            g_AutomatableParamByNameMap[name] = itPtr->second;
+            p.name = name;
+        }
+        p.minVal = minVal;
+        p.maxVal = maxVal;
+        p.defaultVal = defaultVal;
+        if (unitFmt) p.unitFmt = unitFmt;
+        p.isLayerScoped = scoped;
+        return;
+    }
     if (name.empty()) return;
-    g_AutomatableParams.push_back({ name, ptr, minVal, maxVal, defaultVal, unitFmt ? unitFmt : "%.2f" });
+    size_t newIdx = g_AutomatableParams.size();
+    g_AutomatableParams.push_back({ name, ptr, minVal, maxVal, defaultVal, unitFmt ? unitFmt : "%.2f", scoped });
+    g_AutomatableParamByNameMap[name] = newIdx;
+    if (ptr) g_AutomatableParamByPtrMap[ptr] = newIdx;
 }
 
 inline AutomatableParamDesc* FindAutomatableParamByName(const std::string& name) {
-    // 구버전 .avproj 하위 호환 별칭: "Visualizer Gamma" -> "Master Gamma"
-    const std::string lookup = (name == "Visualizer Gamma") ? std::string("Master Gamma") : name;
-    for (auto& p : g_AutomatableParams) {
-        if (p.name == lookup) return &p;
+    int parsedLayerId = -1;
+    std::string baseName;
+    ParseScopedParamKey(name, parsedLayerId, baseName);
+    auto it = g_AutomatableParamByNameMap.find(baseName);
+    if (it != g_AutomatableParamByNameMap.end() && it->second < g_AutomatableParams.size()) {
+        return &g_AutomatableParams[it->second];
+    }
+    static const std::unordered_map<std::string, std::string> kAliasMap = {
+        { "FX CC Exposure", "FX Exposure" },
+        { "FX CC Brightness", "FX Brightness" },
+        { "FX CC Contrast", "FX Contrast" },
+        { "FX CC Saturation", "FX Saturation" },
+        { "FX CC Hue", "FX Hue Shift" },
+        { "FX DirBlur Amount", "FX Motion/Zoom Blur" },
+        { "FX DirBlur Angle", "FX Blur Angle" },
+        { "FX Chroma Amount", "FX Chromatic Aberration" },
+        { "FX Turb Amount", "FX Turbulent Amount" },
+        { "FX Turb Evolution", "FX Turbulent Evolution" },
+        { "FX DMap Horiz", "FX DispMap Horiz" },
+        { "FX DMap Vert", "FX DispMap Vert" }
+    };
+    auto ait = kAliasMap.find(baseName);
+    if (ait != kAliasMap.end()) {
+        auto it2 = g_AutomatableParamByNameMap.find(ait->second);
+        if (it2 != g_AutomatableParamByNameMap.end() && it2->second < g_AutomatableParams.size()) {
+            return &g_AutomatableParams[it2->second];
+        }
     }
     return nullptr;
 }
 
 inline AutomatableParamDesc* FindAutomatableParamByPtr(float* ptr) {
     if (!ptr) return nullptr;
-    for (auto& p : g_AutomatableParams) {
-        if (p.ptr == ptr) return &p;
+    auto it = g_AutomatableParamByPtrMap.find(ptr);
+    if (it != g_AutomatableParamByPtrMap.end() && it->second < g_AutomatableParams.size()) {
+        return &g_AutomatableParams[it->second];
     }
     return nullptr;
+}
+
+inline int GetActiveLayerIdSafe() {
+    if (g_FormLayers.empty()) return -1;
+    int idx = std::clamp(active_form_layer_idx, 0, (int)g_FormLayers.size() - 1);
+    return g_FormLayers[idx].layerId;
+}
+
+inline int GetActiveCompIdSafe() {
+    if (g_Compositions.empty()) return 1;
+    int idx = std::clamp(g_ActiveCompIdx, 0, (int)g_Compositions.size() - 1);
+    return g_Compositions[idx].compId;
+}
+
+inline std::string MakeScopedParamKey(const std::string& paramNameOrKey, int layerId) {
+    int existingId = -1;
+    std::string baseName;
+    ParseScopedParamKey(paramNameOrKey, existingId, baseName);
+    if (existingId > 0) return paramNameOrKey;
+    const AutomatableParamDesc* desc = FindAutomatableParamByName(baseName);
+    if (desc && desc->isLayerScoped && layerId > 0) {
+        return "Layer#" + std::to_string(layerId) + "::" + desc->name;
+    }
+    return desc ? desc->name : baseName;
+}
+
+inline std::string ResolveScopedParamKeyForActiveLayer(float* ptr, const char* fallbackBaseName) {
+    if (const AutomatableParamDesc* desc = FindAutomatableParamByPtr(ptr)) {
+        if (desc->isLayerScoped) {
+            int lid = GetActiveLayerIdSafe();
+            if (lid > 0) return "Layer#" + std::to_string(lid) + "::" + desc->name;
+        }
+        return desc->name;
+    }
+    if (fallbackBaseName && fallbackBaseName[0] != '\0') {
+        return MakeScopedParamKey(fallbackBaseName, GetActiveLayerIdSafe());
+    }
+    return "";
+}
+
+inline std::string FindLayerDisplayNameById(int layerId) {
+    if (layerId <= 0) return "";
+    for (const auto& L : g_FormLayers) {
+        if (L.layerId == layerId) return L.name;
+    }
+    for (const auto& comp : g_Compositions) {
+        for (const auto& L : comp.layers) {
+            if (L.layerId == layerId) return L.name;
+        }
+    }
+    return "Layer #" + std::to_string(layerId);
+}
+
+inline std::string FormatScopedParamDisplayName(const std::string& scopedKey) {
+    int layerId = -1;
+    std::string baseName;
+    ParseScopedParamKey(scopedKey, layerId, baseName);
+    if (layerId > 0) {
+        return "[" + FindLayerDisplayNameById(layerId) + "] " + baseName;
+    }
+    return baseName;
+}
+
+inline FormLayer* FindSceneLayerPtrByIdAcrossComps(int layerId, bool* outIsActiveLayer = nullptr) {
+    if (outIsActiveLayer) *outIsActiveLayer = false;
+    if (layerId <= 0) return nullptr;
+    for (int i = 0; i < (int)g_FormLayers.size(); ++i) {
+        if (g_FormLayers[i].layerId == layerId) {
+            if (outIsActiveLayer) *outIsActiveLayer = (i == active_form_layer_idx);
+            return &g_FormLayers[i];
+        }
+    }
+    for (auto& comp : g_Compositions) {
+        for (auto& L : comp.layers) {
+            if (L.layerId == layerId) return &L;
+        }
+    }
+    return nullptr;
+}
+
+inline float* ResolveLayerEffectFieldPtr(FormLayer& L, int fxType, float LayerEffect::*memberPtr) {
+    if (L.effects.empty()) return nullptr;
+    if (L.selectedEffectIdx >= 0 && L.selectedEffectIdx < (int)L.effects.size() && L.effects[L.selectedEffectIdx].type == fxType) {
+        return &(L.effects[L.selectedEffectIdx].*memberPtr);
+    }
+    for (auto& fx : L.effects) {
+        if (fx.enabled && fx.type == fxType) return &(fx.*memberPtr);
+    }
+    for (auto& fx : L.effects) {
+        if (fx.type == fxType) return &(fx.*memberPtr);
+    }
+    return nullptr;
+}
+
+inline float* ResolveLayerFieldPtr(FormLayer& L, const std::string& baseName) {
+    if (baseName == "Layer Anchor X") return &L.anchorX;
+    if (baseName == "Layer Anchor Y") return &L.anchorY;
+    if (baseName == "Layer Anchor Z") return &L.anchorZ;
+    if (baseName == "Layer Pos X") return &L.layerPosX;
+    if (baseName == "Layer Pos Y") return &L.layerPosY;
+    if (baseName == "Layer Pos Z") return &L.layerPosZ;
+    if (baseName == "Layer Rot X") return &L.layerRotX;
+    if (baseName == "Layer Rot Y") return &L.layerRotY;
+    if (baseName == "Layer Rot Z") return &L.layerRotZ;
+    if (baseName == "Layer Scale") return &L.layerScale;
+    if (baseName == "Layer Scale X") return &L.layerScaleX;
+    if (baseName == "Layer Scale Y") return &L.layerScaleY;
+    if (baseName == "Layer Scale Z") return &L.layerScaleZ;
+    if (baseName == "Layer Opacity") return &L.layerOpacity;
+    if (baseName == "Layer Glow Weight") return &L.glowWeight;
+    if (baseName == "Solid Width") return &L.solidWidth;
+    if (baseName == "Solid Height") return &L.solidHeight;
+    if (baseName == "Adj Brightness") return &L.adjBrightness;
+    if (baseName == "Adj Contrast") return &L.adjContrast;
+    if (baseName == "Adj Hue Shift") return &L.adjHueShift;
+    if (baseName == "Adj Saturation") return &L.adjSaturation;
+    if (baseName == "Adj Exposure") return &L.adjExposure;
+    if (baseName == "Adj Glow Boost") return &L.adjGlowBoost;
+    if (baseName == "Mask Feather") return &L.maskFeather;
+    if (baseName == "Mask Expansion") return &L.maskExpansion;
+    if (baseName == "Mask Opacity") return &L.maskOpacity;
+    if (baseName == "Mask Pos X") return &L.maskPosX;
+    if (baseName == "Mask Pos Y") return &L.maskPosY;
+    if (baseName == "Mask Scale X") return &L.maskScaleX;
+    if (baseName == "Mask Scale Y") return &L.maskScaleY;
+    if (baseName == "Mask Rotation") return &L.maskRotation;
+    if (baseName == "Media Playback Speed") return &L.mediaPlaybackSpeed;
+    if (baseName == "Media Time Offset") return &L.mediaTimeOffset;
+    if (baseName == "FX Exposure" || baseName == "FX CC Exposure") return ResolveLayerEffectFieldPtr(L, FX_COLOR_CORRECTION, &LayerEffect::ccExposure);
+    if (baseName == "FX Brightness" || baseName == "FX CC Brightness") return ResolveLayerEffectFieldPtr(L, FX_COLOR_CORRECTION, &LayerEffect::ccBrightness);
+    if (baseName == "FX Contrast" || baseName == "FX CC Contrast") return ResolveLayerEffectFieldPtr(L, FX_COLOR_CORRECTION, &LayerEffect::ccContrast);
+    if (baseName == "FX Saturation" || baseName == "FX CC Saturation") return ResolveLayerEffectFieldPtr(L, FX_COLOR_CORRECTION, &LayerEffect::ccSaturation);
+    if (baseName == "FX Hue Shift" || baseName == "FX CC Hue") return ResolveLayerEffectFieldPtr(L, FX_COLOR_CORRECTION, &LayerEffect::ccHueShift);
+    if (baseName == "FX Blur Radius") return ResolveLayerEffectFieldPtr(L, FX_GAUSSIAN_BLUR, &LayerEffect::blurRadius);
+    if (baseName == "FX Motion/Zoom Blur" || baseName == "FX DirBlur Amount") return ResolveLayerEffectFieldPtr(L, FX_DIR_RADIAL_BLUR, &LayerEffect::dirBlurAmount);
+    if (baseName == "FX Blur Angle" || baseName == "FX DirBlur Angle") return ResolveLayerEffectFieldPtr(L, FX_DIR_RADIAL_BLUR, &LayerEffect::dirBlurAngle);
+    if (baseName == "FX Glow Threshold") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowThreshold);
+    if (baseName == "FX Glow Radius") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowRadius);
+    if (baseName == "FX Glow Intensity") return ResolveLayerEffectFieldPtr(L, FX_GLOW, &LayerEffect::glowIntensity);
+    if (baseName == "FX Chromatic Aberration" || baseName == "FX Chroma Amount") return ResolveLayerEffectFieldPtr(L, FX_CHROMATIC_ABERRATION, &LayerEffect::chromaAmount);
+    if (baseName == "FX Turbulent Amount" || baseName == "FX Turb Amount") return ResolveLayerEffectFieldPtr(L, FX_TURBULENT_DISPLACE, &LayerEffect::turbAmount);
+    if (baseName == "FX Turbulent Evolution" || baseName == "FX Turb Evolution") return ResolveLayerEffectFieldPtr(L, FX_TURBULENT_DISPLACE, &LayerEffect::turbEvolution);
+    if (baseName == "FX Glitch Amount") return ResolveLayerEffectFieldPtr(L, FX_TURBULENT_DISPLACE, &LayerEffect::glitchAmount);
+    if (baseName == "FX DispMap Horiz" || baseName == "FX DMap Horiz") return ResolveLayerEffectFieldPtr(L, FX_DISPLACEMENT_MAP, &LayerEffect::dmapMaxH);
+    if (baseName == "FX DispMap Vert" || baseName == "FX DMap Vert") return ResolveLayerEffectFieldPtr(L, FX_DISPLACEMENT_MAP, &LayerEffect::dmapMaxV);
+    if (baseName == "Form Size X") return &L.formSizeX;
+    if (baseName == "Form Size Y") return &L.formSizeY;
+    if (baseName == "Form Size Z") return &L.formSizeZ;
+    if (baseName == "Form Sphere Radius") return &L.formSphereRadius;
+    if (baseName == "Sphere Hollow") return &L.formSphereHollow;
+    if (baseName == "Strings Density") return &L.formStringsDensity;
+    if (baseName == "String Taper Size") return &L.stringTaperSize;
+    if (baseName == "String Taper Opacity") return &L.stringTaperOpacity;
+    if (baseName == "String Taper Curve") return &L.stringTaperCurve;
+    if (baseName == "OBJ Model Scale") return &L.objScale;
+    if (baseName == "Particle Size") return &L.ptSize;
+    if (baseName == "Core Sharpness") return &L.coreRatio;
+    if (baseName == "Particle Feather") return &L.particleFeather;
+    if (baseName == "Size Random") return &L.particleSizeRandom;
+    if (baseName == "Opacity Random") return &L.particleOpacityRandom;
+    if (baseName == "Particle Rotation") return &L.particleRotation;
+    if (baseName == "Rotation Random") return &L.particleRotRandom;
+    if (baseName == "3D Rot X") return &L.ptRotX;
+    if (baseName == "3D Rot Y") return &L.ptRotY;
+    if (baseName == "3D Rot Z") return &L.ptRotZ;
+    if (baseName == "3D Rot Rand X") return &L.ptRotRandomX;
+    if (baseName == "3D Rot Rand Y") return &L.ptRotRandomY;
+    if (baseName == "3D Rot Rand Z") return &L.ptRotRandomZ;
+    if (baseName == "3D Rot Speed X") return &L.ptRotSpeedX;
+    if (baseName == "3D Rot Speed Y") return &L.ptRotSpeedY;
+    if (baseName == "3D Rot Speed Z") return &L.ptRotSpeedZ;
+    if (baseName == "Color Hue (H)") return &L.ptHue;
+    if (baseName == "Color Saturation (S)") return &L.ptSat;
+    if (baseName == "Color Brightness (V)") return &L.ptVal;
+    if (baseName == "Color Alpha (A)") return &L.ptAlpha;
+    if (baseName == "Quick Map Color Mix") return &L.quickMap.colorStrength;
+    if (baseName == "Map Color Strength") return &L.lmapColorStrength;
+    if (baseName == "Map Opacity Strength") return &L.lmapOpacityStrength;
+    if (baseName == "Map Size Strength") return &L.lmapSizeStrength;
+    if (baseName == "Map Displace X") return &L.lmapDispX;
+    if (baseName == "Map Displace Y") return &L.lmapDispY;
+    if (baseName == "Map Displace Z") return &L.lmapDispZ;
+    if (baseName == "Map Fractal Strength") return &L.lmapFractalStrength;
+    if (baseName == "Disperse Layer Map") return &L.disperseLmapStrength;
+    if (baseName == "Map Rotation Strength") return &L.lmapRotStrength;
+    if (baseName == "Map Twist Strength") return &L.lmapTwistStrength;
+    if (baseName == "Map Audio Strength") return &L.lmapAudioStrength;
+    if (baseName == "Layer Map UV Scale") return &L.lmapSlots[0].uvScale;
+    if (baseName == "Layer Map UV Offset X") return &L.lmapSlots[0].uvOffsetX;
+    if (baseName == "Layer Map UV Offset Y") return &L.lmapSlots[0].uvOffsetY;
+    if (baseName == "Map Freeze Time") return &L.lmapSlots[0].freezeTime;
+    if (baseName == "Map B UV Scale") return &L.lmapSlots[1].uvScale;
+    if (baseName == "Map B UV Offset X") return &L.lmapSlots[1].uvOffsetX;
+    if (baseName == "Map B UV Offset Y") return &L.lmapSlots[1].uvOffsetY;
+    if (baseName == "Map B Freeze Time") return &L.lmapSlots[1].freezeTime;
+    if (baseName == "Map C UV Scale") return &L.lmapSlots[2].uvScale;
+    if (baseName == "Map C UV Offset X") return &L.lmapSlots[2].uvOffsetX;
+    if (baseName == "Map C UV Offset Y") return &L.lmapSlots[2].uvOffsetY;
+    if (baseName == "Map C Freeze Time") return &L.lmapSlots[2].freezeTime;
+    if (baseName == "Fractal Flow") return &L.flowSpeed;
+    if (baseName == "Flow Dir X") return &L.flowX;
+    if (baseName == "Flow Dir Y") return &L.flowY;
+    if (baseName == "Flow Dir Z") return &L.flowZ;
+    if (baseName == "Fractal Loop Seconds") return &L.fractalLoopSeconds;
+    if (baseName == "Fractal Affect Size") return &L.fractalAffectSize;
+    if (baseName == "Fractal Affect Opacity") return &L.fractalAffectOpacity;
+    if (baseName == "Motion Blur Shutter") return &L.motionBlurShutter;
+    if (baseName == "Noise Scale") return &L.noiseScale;
+    if (baseName == "Base Displace") return &L.fracDisplace;
+    if (baseName == "React: Fractal") return &L.reactFrac;
+    if (baseName == "Base Jitter (Static)") return &L.baseJitter;
+    if (baseName == "React: Jitter (Audio)") return &L.reactJitter;
+    if (baseName == "Disperse Amount") return &L.disperseAmount;
+    if (baseName == "Twist Amount") return &L.twistAmount;
+    if (baseName == "Wind X") return &L.windX;
+    if (baseName == "Wind Y") return &L.windY;
+    if (baseName == "Wind Z") return &L.windZ;
+    if (baseName == "Fluid Strength") return &L.fluidStrength;
+    if (baseName == "Fluid Swirl") return &L.fluidSwirl;
+    if (baseName == "Sphere Radius") return &L.sphericalFields[0].radius;
+    if (baseName == "Sphere Feather") return &L.sphericalFields[0].feather;
+    if (baseName == "React: Sphere") return &L.reactSph;
+    return nullptr;
+}
+
+inline void CleanupOrphanedBindingsForLayer(int deletedLayerId) {
+    if (deletedLayerId <= 0) return;
+    g_PlaylistClips.erase(
+        std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
+            [&](const PlaylistClip& c) {
+                if (c.clipType != CLIP_AUTOMATION) return false;
+                if (c.linkedLayerId == deletedLayerId) return true;
+                int lid = -1; std::string bn;
+                ParseScopedParamKey(c.targetParamName, lid, bn);
+                return (lid == deletedLayerId);
+            }),
+        g_PlaylistClips.end());
+    g_ModulationRoutes.erase(
+        std::remove_if(g_ModulationRoutes.begin(), g_ModulationRoutes.end(),
+            [&](const ModulationRoute& r) {
+                if (r.targetLayerId == deletedLayerId) return true;
+                int lid = -1; std::string bn;
+                ParseScopedParamKey(r.targetParamId, lid, bn);
+                return (lid == deletedLayerId);
+            }),
+        g_ModulationRoutes.end());
+    g_ParamExpressions.erase(
+        std::remove_if(g_ParamExpressions.begin(), g_ParamExpressions.end(),
+            [&](const ParamExpression& e) {
+                if (e.targetLayerId == deletedLayerId) return true;
+                int lid = -1; std::string bn;
+                ParseScopedParamKey(e.paramName, lid, bn);
+                return (lid == deletedLayerId);
+            }),
+        g_ParamExpressions.end());
+    int actLid = -1; std::string actBn;
+    ParseScopedParamKey(g_ActiveExprParamName, actLid, actBn);
+    if (actLid == deletedLayerId) g_ActiveExprParamName.clear();
 }
 
 // 꺾임(Kink) 없이 C1 연속성을 보장하는 유리함수(Rational) 텐션 보간 수식
@@ -478,9 +831,12 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
         if (!tr.disabled && tr.solo) { anySolo = true; break; }
     }
 
-    // 12단계 Part A-2: 동일 파라미터별로 활성 클립 평가 + 클립 경계 밖 구간 값 유지(Boundary Hold)
+    // 2단계 Part B-1: 레이어 ID 기반 독립 키(Layer#<id>::<ParamName> 또는 전역 <ParamName>)별 평가 + Boundary Hold
     struct ParamAutoEval {
-        float* ptr = nullptr;
+        std::string key;
+        int targetLayerId = -1;
+        std::string baseName;
+        float* globalPtr = nullptr;
         bool hasInside = false;
         float insideStart = -1e9f;
         float insideVal = 0.0f;
@@ -494,11 +850,11 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
     static std::vector<ParamAutoEval> evals;
     evals.clear();
 
-    auto getOrAddEval = [&](float* ptr) -> ParamAutoEval& {
+    auto getOrAddEval = [&](const std::string& key, int layerId, const std::string& baseName, float* gPtr) -> ParamAutoEval& {
         for (auto& e : evals) {
-            if (e.ptr == ptr) return e;
+            if (e.targetLayerId == layerId && e.baseName == baseName) return e;
         }
-        evals.push_back(ParamAutoEval{ ptr });
+        evals.push_back(ParamAutoEval{ key, layerId, baseName, gPtr });
         return evals.back();
     };
 
@@ -509,16 +865,24 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
             if (IsTrackEffectivelyDisabled(clip.trackIdx) || IsTrackEffectivelyMuted(clip.trackIdx)) continue;
             if (anySolo && !tr.solo) continue;
         }
-        if (!clip.targetParamPtr && !clip.targetParamName.empty()) {
-            if (auto* desc = FindAutomatableParamByName(clip.targetParamName)) {
-                clip.targetParamPtr = desc->ptr;
-                clip.paramMin = desc->minVal;
-                clip.paramMax = desc->maxVal;
-            }
-        }
-        if (!clip.targetParamPtr) continue;
 
-        ParamAutoEval& pe = getOrAddEval(clip.targetParamPtr);
+        int parsedLid = -1;
+        std::string baseName;
+        ParseScopedParamKey(clip.targetParamName, parsedLid, baseName);
+        if (parsedLid <= 0 && clip.linkedLayerId > 0) parsedLid = clip.linkedLayerId;
+        else if (parsedLid > 0 && clip.linkedLayerId <= 0) clip.linkedLayerId = parsedLid;
+
+        AutomatableParamDesc* desc = FindAutomatableParamByName(baseName);
+        if (!clip.targetParamPtr && desc) {
+            clip.targetParamPtr = desc->ptr;
+            clip.paramMin = desc->minVal;
+            clip.paramMax = desc->maxVal;
+        }
+        if (!desc && !clip.targetParamPtr) continue;
+
+        float* gPtr = desc ? desc->ptr : clip.targetParamPtr;
+        std::string canonKey = (parsedLid > 0) ? ("Layer#" + std::to_string(parsedLid) + "::" + baseName) : baseName;
+        ParamAutoEval& pe = getOrAddEval(canonKey, parsedLid, baseName, gPtr);
         float cStart = clip.startTimeSec;
         float cEnd = clip.startTimeSec + clip.durationSec;
 
@@ -557,11 +921,38 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
         if (pe.hasInside) { finalVal = pe.insideVal; apply = true; }
         else if (pe.hasBefore) { finalVal = pe.beforeEndVal; apply = true; }
         else if (pe.hasAfter) { finalVal = pe.afterStartVal; apply = true; }
+        if (!apply) continue;
 
-        if (apply && pe.ptr) {
-            *pe.ptr = finalVal;
-            if (pe.ptr == &u_pt_hue || pe.ptr == &u_pt_sat ||
-                pe.ptr == &u_pt_val || pe.ptr == &u_pt_alpha) {
+        if (pe.targetLayerId > 0) {
+            bool isActiveL = false;
+            if (FormLayer* tL = FindSceneLayerPtrByIdAcrossComps(pe.targetLayerId, &isActiveL)) {
+                if (float* fieldPtr = ResolveLayerFieldPtr(*tL, pe.baseName)) {
+                    *fieldPtr = finalVal;
+                    if (fieldPtr == &tL->ptHue || fieldPtr == &tL->ptSat || fieldPtr == &tL->ptVal || fieldPtr == &tL->ptAlpha) {
+                        float h = std::fmod(std::max(0.0f, tL->ptHue), 360.0f) / 360.0f;
+                        float s = std::clamp(tL->ptSat / 100.0f, 0.0f, 1.0f);
+                        float v = std::clamp(tL->ptVal / 100.0f, 0.0f, 1.0f);
+                        ImGui::ColorConvertHSVtoRGB(h, s, v, tL->color[0], tL->color[1], tL->color[2]);
+                        tL->color[3] = std::clamp(tL->ptAlpha / 100.0f, 0.0f, 1.0f);
+                    }
+                    if (fieldPtr == &tL->lmapSlots[0].uvScale) tL->lmapUvScale = finalVal;
+                    else if (fieldPtr == &tL->lmapSlots[0].uvOffsetX) tL->lmapUvOffsetX = finalVal;
+                    else if (fieldPtr == &tL->lmapSlots[0].uvOffsetY) tL->lmapUvOffsetY = finalVal;
+                    else if (fieldPtr == &tL->lmapSlots[0].freezeTime) tL->lmapFreezeTime = finalVal;
+                }
+                if (isActiveL && pe.globalPtr) {
+                    *pe.globalPtr = finalVal;
+                    if (pe.globalPtr == &u_pt_hue || pe.globalPtr == &u_pt_sat ||
+                        pe.globalPtr == &u_pt_val || pe.globalPtr == &u_pt_alpha) {
+                        hsvaModified = true;
+                    }
+                }
+            }
+        }
+        else if (pe.globalPtr) {
+            *pe.globalPtr = finalVal;
+            if (pe.globalPtr == &u_pt_hue || pe.globalPtr == &u_pt_sat ||
+                pe.globalPtr == &u_pt_val || pe.globalPtr == &u_pt_alpha) {
                 hsvaModified = true;
             }
         }
@@ -583,8 +974,22 @@ inline void EvaluateTimelineAutomationsLiveNow() {
 
 inline void RecordUndoHistoryIfChanged();
 
-inline void CreateAutomationClipOnTimeline(const std::string& paramName, float* paramPtr, float minVal, float maxVal, float defaultVal, const char* unitFmt = "%.2f", int preferredTrack = -1) {
-    RegisterAutomatableParam(paramName, paramPtr, minVal, maxVal, defaultVal, unitFmt);
+inline void CreateAutomationClipOnTimeline(const std::string& paramNameOrKey, float* paramPtr, float minVal, float maxVal, float defaultVal, const char* unitFmt = "%.2f", int preferredTrack = -1, int explicitLayerId = -1) {
+    int parsedLid = -1;
+    std::string baseName;
+    ParseScopedParamKey(paramNameOrKey, parsedLid, baseName);
+    RegisterAutomatableParam(baseName, paramPtr, minVal, maxVal, defaultVal, unitFmt);
+
+    const AutomatableParamDesc* desc = FindAutomatableParamByPtr(paramPtr);
+    if (!desc) desc = FindAutomatableParamByName(baseName);
+    int boundLayerId = (explicitLayerId > 0) ? explicitLayerId : parsedLid;
+    if (boundLayerId <= 0 && desc && desc->isLayerScoped) {
+        boundLayerId = GetActiveLayerIdSafe();
+    }
+    std::string canonicalKey = (boundLayerId > 0 && desc && desc->isLayerScoped)
+        ? ("Layer#" + std::to_string(boundLayerId) + "::" + desc->name)
+        : (desc ? desc->name : baseName);
+    std::string friendlyName = FormatScopedParamDisplayName(canonicalKey);
 
     if (g_PlaylistTracks.empty()) {
         for (int t = 1; t <= 6; ++t) g_PlaylistTracks.push_back({ "Track " + std::to_string(t), 0, false, false, 64.0f });
@@ -610,7 +1015,6 @@ inline void CreateAutomationClipOnTimeline(const std::string& paramName, float* 
 
     float curVal = paramPtr ? *paramPtr : defaultVal;
     float normVal = std::clamp((curVal - minVal) / std::max(0.0001f, maxVal - minVal), 0.0f, 1.0f);
-    // 12단계 Part A-2: 신규 오토메이션 클립 기본 길이 = 타임라인 그리드 1칸(1 Bar / 1 Cell)
     float clipDur = GetDefaultNewClipDurationSec();
     float startSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
     if (startSec < 0.01f) startSec = 0.0f;
@@ -619,11 +1023,13 @@ inline void CreateAutomationClipOnTimeline(const std::string& paramName, float* 
     clip.id = g_NextClipId++;
     clip.trackIdx = targetTrackIdx;
     clip.clipType = CLIP_AUTOMATION;
-    clip.name = paramName + " (Auto)";
+    clip.name = friendlyName + " (Auto)";
     clip.startTimeSec = startSec;
     clip.durationSec = clipDur;
-    clip.targetParamName = paramName;
+    clip.targetParamName = canonicalKey;
     clip.targetParamPtr = paramPtr;
+    clip.linkedLayerId = (boundLayerId > 0 && desc && desc->isLayerScoped) ? boundLayerId : -1;
+    clip.linkedCompId = (clip.linkedLayerId > 0) ? GetActiveCompIdSafe() : -1;
     clip.paramMin = minVal;
     clip.paramMax = maxVal;
 
@@ -642,7 +1048,7 @@ inline void CreateAutomationClipOnTimeline(const std::string& paramName, float* 
     g_PlaylistClips.push_back(clip);
     SelectSingleClip(clip.id);
     RecordUndoHistoryIfChanged();
-    g_SaveStatusText = "Created Automation Clip: " + paramName;
+    g_SaveStatusText = "Created Automation Clip: " + friendlyName;
     g_SaveStatusTimer = 3.0f;
 }
 
@@ -3185,6 +3591,17 @@ inline void DeletePreComp(int compIdx) {
     SyncActiveCompFromGlobals();
 
     int deletedCompId = g_Compositions[compIdx].compId;
+    for (const auto& delL : g_Compositions[compIdx].layers) {
+        ReleaseVideoDecoderForLayer(delL.layerId);
+        CleanupOrphanedBindingsForLayer(delL.layerId);
+        if (u_cam_parent_layer_id == delL.layerId) u_cam_parent_layer_id = -1;
+    }
+    g_PlaylistClips.erase(
+        std::remove_if(g_PlaylistClips.begin(), g_PlaylistClips.end(),
+            [&](const PlaylistClip& c) {
+                return (c.linkedCompId == deletedCompId && (c.clipType == CLIP_LAYER || c.clipType == CLIP_IMAGE || c.clipType == CLIP_VIDEO || c.clipType == CLIP_AUTOMATION));
+            }),
+        g_PlaylistClips.end());
     CleanupCompositionFBO(g_Compositions[compIdx]);
     for (int l = 0; l < MAX_FORM_LAYERS; ++l) {
         CleanupSingleFormLayerGpuCache(g_CompLayerGpu[compIdx][l]);
@@ -3199,6 +3616,12 @@ inline void DeletePreComp(int compIdx) {
         for (auto& L : comp.layers) {
             if (L.precompSourceCompId == deletedCompId) L.precompSourceCompId = -1;
             if (L.lmapPrecompId == deletedCompId) L.lmapPrecompId = -1;
+            for (int s = 0; s < MAX_LMAP_SLOTS; ++s) {
+                if (L.lmapSlots[s].precompId == deletedCompId) L.lmapSlots[s].precompId = -1;
+            }
+            for (auto& fx : L.effects) {
+                if (fx.dmapPrecompId == deletedCompId) fx.dmapPrecompId = -1;
+            }
         }
     }
     int nextActive = (g_ActiveCompIdx == compIdx) ? 0 : ((g_ActiveCompIdx > compIdx) ? g_ActiveCompIdx - 1 : g_ActiveCompIdx);
@@ -3230,14 +3653,13 @@ inline void AddNewSceneLayer(int layerType) {
     if (nl.layerType == LAYER_FORM) {
         int idx = typeCount;
         nl.name = "Form Layer " + std::to_string(idx + 1);
-        const float presetHues[4] = { 92.0f, 205.0f, 315.0f, 38.0f };
-        nl.ptHue = presetHues[idx % 4];
-        nl.ptSat = 85.0f;
+        // 순수 3D 흰색 파티클 격자 표준 초기값
+        nl.ptHue = 0.0f;
+        nl.ptSat = 0.0f;
         nl.ptVal = 100.0f;
         nl.ptAlpha = 100.0f;
-        ImGui::ColorConvertHSVtoRGB(nl.ptHue / 360.0f, 0.85f, 1.0f, nl.color[0], nl.color[1], nl.color[2]);
-        nl.color[3] = 1.0f;
-        nl.baseFormType = (idx % 2 == 1) ? FORM_SPHERE : FORM_BOX_GRID;
+        nl.color[0] = 1.0f; nl.color[1] = 1.0f; nl.color[2] = 1.0f; nl.color[3] = 1.0f;
+        nl.baseFormType = FORM_BOX_GRID;
         nl.layerPosZ = -80.0f * (float)idx;
         nl.blendMode = LAYER_BLEND_ADDITIVE;
     }
@@ -3522,6 +3944,7 @@ inline void DeleteActiveFormLayer() {
         }
     }
     ReleaseVideoDecoderForLayer(deletedId);
+    CleanupOrphanedBindingsForLayer(deletedId);
     if (u_cam_parent_layer_id == deletedId) u_cam_parent_layer_id = -1;
     int delCompId = g_Compositions[g_ActiveCompIdx].compId;
     g_PlaylistClips.erase(
@@ -3960,22 +4383,29 @@ inline void UpdateModulationSources(float dtSec) {
     }
 }
 
-inline void AddModulationRoute(int source, const std::string& targetParamId, float amount = 0.25f) {
-    if (targetParamId.empty()) return;
+inline void AddModulationRoute(int source, const std::string& targetParamIdOrName, float amount = 0.25f) {
+    if (targetParamIdOrName.empty()) return;
     if (source < 0 || source >= (int)MOD_SOURCE_COUNT) return;
     int clampedSrc = source;
+    std::string canonicalKey = MakeScopedParamKey(targetParamIdOrName, GetActiveLayerIdSafe());
+    int parsedLid = -1; std::string baseName;
+    ParseScopedParamKey(canonicalKey, parsedLid, baseName);
+    std::string dispName = FormatScopedParamDisplayName(canonicalKey);
+
     for (auto& r : g_ModulationRoutes) {
-        if (r.source == clampedSrc && r.targetParamId == targetParamId) {
+        if (r.source == clampedSrc && r.targetParamId == canonicalKey) {
             r.enabled = true;
             g_SaveStatusText = std::string(Tr("모듈레이션 이미 연결됨: ", "Modulation already linked: "))
-                + GetModSourceShortName(clampedSrc) + " -> " + targetParamId;
+                + GetModSourceShortName(clampedSrc) + " -> " + dispName;
             g_SaveStatusTimer = 2.0f;
             return;
         }
     }
     ModulationRoute nr;
     nr.source = clampedSrc;
-    nr.targetParamId = targetParamId;
+    nr.targetParamId = canonicalKey;
+    nr.targetLayerId = parsedLid;
+    nr.targetCompId = (parsedLid > 0) ? GetActiveCompIdSafe() : -1;
     nr.amount = std::clamp(amount, -1.0f, 1.0f);
     nr.bipolar = false;
     nr.smoothing = 0.18f;
@@ -3984,7 +4414,7 @@ inline void AddModulationRoute(int source, const std::string& targetParamId, flo
     g_ModulationRoutes.push_back(nr);
     RecordUndoHistoryIfChanged();
     g_SaveStatusText = std::string(Tr("모듈레이션 연결: ", "Linked Modulator: "))
-        + GetModSourceShortName(clampedSrc) + " -> " + targetParamId;
+        + GetModSourceShortName(clampedSrc) + " -> " + dispName;
     g_SaveStatusTimer = 2.4f;
 }
 
@@ -3996,10 +4426,32 @@ inline void RemoveModulationRoutesForTarget(const std::string& targetParamId) {
     RecordUndoHistoryIfChanged();
 }
 
+inline const ModParamEvalInfo* GetParamModEvalByKey(const std::string& targetKey) {
+    if (targetKey.empty() || g_ModParamEvals.empty()) return nullptr;
+    for (const auto& e : g_ModParamEvals) {
+        if (e.targetKey == targetKey) return &e;
+    }
+    return nullptr;
+}
+
 inline const ModParamEvalInfo* GetParamModEval(float* ptr) {
     if (!ptr || g_ModParamEvals.empty()) return nullptr;
+    // 매 프레임 std::string 힙 할당 없이 포인터 + 활성 layerId 정수 비교로 O(K) 조회
+    const AutomatableParamDesc* desc = FindAutomatableParamByPtr(ptr);
+    int activeLid = (desc && desc->isLayerScoped) ? GetActiveLayerIdSafe() : -1;
     for (const auto& e : g_ModParamEvals) {
-        if (e.ptr == ptr) return &e;
+        if (e.ptr != ptr) continue;
+        if (activeLid > 0) {
+            if (e.targetLayerId == activeLid) return &e;
+        }
+        else if (e.targetLayerId <= 0) {
+            return &e;
+        }
+    }
+    if (activeLid > 0 && active_form_layer_idx == 0) {
+        for (const auto& e : g_ModParamEvals) {
+            if (e.ptr == ptr && e.targetLayerId <= 0) return &e;
+        }
     }
     return nullptr;
 }
@@ -4019,8 +4471,26 @@ inline void EvaluateModulationRoutes(float dtSec) {
         r.smoothedSrc = r.smoothedSrc + (srcRaw - r.smoothedSrc) * alpha;
         if (!r.enabled || std::abs(r.amount) < 0.0001f) continue;
 
-        auto* desc = FindAutomatableParamByName(r.targetParamId);
+        int parsedLid = -1;
+        std::string baseName;
+        ParseScopedParamKey(r.targetParamId, parsedLid, baseName);
+        if (parsedLid > 0) r.targetLayerId = parsedLid;
+        else if (r.targetLayerId > 0) parsedLid = r.targetLayerId;
+
+        auto* desc = FindAutomatableParamByName(baseName);
         if (!desc || !desc->ptr) continue;
+
+        float baseValNow = *desc->ptr;
+        if (parsedLid > 0) {
+            if (FormLayer* tL = FindSceneLayerPtrByIdAcrossComps(parsedLid)) {
+                if (float* fPtr = ResolveLayerFieldPtr(*tL, baseName)) {
+                    baseValNow = *fPtr;
+                }
+            }
+            else {
+                continue;
+            }
+        }
 
         float span = desc->maxVal - desc->minVal;
         float modNorm = r.bipolar ? (r.smoothedSrc * 2.0f - 1.0f) : r.smoothedSrc;
@@ -4030,12 +4500,14 @@ inline void EvaluateModulationRoutes(float dtSec) {
 
         ModParamEvalInfo* slot = nullptr;
         for (auto& e : g_ModParamEvals) {
-            if (e.ptr == desc->ptr) { slot = &e; break; }
+            if (e.targetKey == r.targetParamId) { slot = &e; break; }
         }
         if (!slot) {
             ModParamEvalInfo ne;
+            ne.targetKey = r.targetParamId;
+            ne.targetLayerId = parsedLid;
             ne.ptr = desc->ptr;
-            ne.baseVal = *desc->ptr;
+            ne.baseVal = baseValNow;
             ne.effectiveVal = ne.baseVal;
             ne.minModVal = ne.baseVal;
             ne.maxModVal = ne.baseVal;
@@ -4436,15 +4908,42 @@ inline ParamExpression* FindParamExpressionByName(const std::string& paramName) 
 
 inline ParamExpression* FindParamExpressionByPtr(float* ptr) {
     if (!ptr || g_ParamExpressions.empty()) return nullptr;
+    // 매 프레임 std::string 힙 할당 없이 캐시된 전역 포인터 + 활성 layerId 정수 비교로 고속 조회
     const AutomatableParamDesc* desc = FindAutomatableParamByPtr(ptr);
-    if (!desc) return nullptr;
-    return FindParamExpressionByName(desc->name);
+    int activeLid = (desc && desc->isLayerScoped) ? GetActiveLayerIdSafe() : -1;
+    for (auto& ex : g_ParamExpressions) {
+        if (!ex.cachedGlobalPtr) {
+            if (const AutomatableParamDesc* ed = FindAutomatableParamByName(ex.paramName)) {
+                ex.cachedGlobalPtr = ed->ptr;
+            }
+        }
+        if (ex.cachedGlobalPtr != ptr) continue;
+        if (activeLid > 0) {
+            if (ex.targetLayerId == activeLid) return &ex;
+        }
+        else if (ex.targetLayerId <= 0) {
+            return &ex;
+        }
+    }
+    if (activeLid > 0 && active_form_layer_idx == 0) {
+        for (auto& ex : g_ParamExpressions) {
+            if (ex.cachedGlobalPtr == ptr && ex.targetLayerId <= 0) return &ex;
+        }
+    }
+    return nullptr;
 }
 
-inline ParamExpression& GetOrCreateParamExpression(const std::string& paramName) {
-    if (auto* ex = FindParamExpressionByName(paramName)) return *ex;
+inline ParamExpression& GetOrCreateParamExpression(const std::string& paramNameOrKey) {
+    std::string canonicalKey = MakeScopedParamKey(paramNameOrKey, GetActiveLayerIdSafe());
+    if (auto* ex = FindParamExpressionByName(canonicalKey)) return *ex;
+    int parsedLid = -1; std::string baseName;
+    ParseScopedParamKey(canonicalKey, parsedLid, baseName);
+    const AutomatableParamDesc* desc = FindAutomatableParamByName(baseName);
     ParamExpression ne;
-    ne.paramName = paramName;
+    ne.paramName = canonicalKey;
+    ne.targetLayerId = parsedLid;
+    ne.targetCompId = (parsedLid > 0) ? GetActiveCompIdSafe() : -1;
+    ne.cachedGlobalPtr = desc ? desc->ptr : nullptr;
     ne.code = "value";
     ne.enabled = true;
     CompileParamExpression(ne);
@@ -4452,9 +4951,9 @@ inline ParamExpression& GetOrCreateParamExpression(const std::string& paramName)
     return g_ParamExpressions.back();
 }
 
-inline void OpenExpressionEditorForParam(const std::string& paramName) {
-    g_ActiveExprParamName = paramName;
-    ParamExpression& ex = GetOrCreateParamExpression(paramName);
+inline void OpenExpressionEditorForParam(const std::string& paramNameOrKey) {
+    ParamExpression& ex = GetOrCreateParamExpression(paramNameOrKey);
+    g_ActiveExprParamName = ex.paramName;
     snprintf(g_ExprEditorBuf, sizeof(g_ExprEditorBuf), "%s", ex.code.c_str());
     show_expression_editor = true;
 }
@@ -4475,11 +4974,11 @@ inline void BeginNonDestructiveModulationFrame(float exprTimeSec = 0.0f) {
     g_ModSavedBaseValues.clear();
     g_ModSavedHsvaTouched = false;
 
-    bool hasAnyActiveExpr = false;
+    bool hasAnyGlobalExpr = false;
     for (const auto& ex : g_ParamExpressions) {
-        if (ex.enabled) { hasAnyActiveExpr = true; break; }
+        if (ex.enabled && ex.targetLayerId <= 0) { hasAnyGlobalExpr = true; break; }
     }
-    if (g_ModParamEvals.empty() && !hasAnyActiveExpr) return;
+    if (g_ModParamEvals.empty() && !hasAnyGlobalExpr) return;
 
     auto savePtrOnce = [&](float* ptr) {
         for (const auto& kv : g_ModSavedBaseValues) {
@@ -4490,7 +4989,9 @@ inline void BeginNonDestructiveModulationFrame(float exprTimeSec = 0.0f) {
 
     g_ModSavedBaseValues.reserve(g_ModParamEvals.size() + g_ParamExpressions.size());
     for (const auto& e : g_ModParamEvals) {
-        if (!e.ptr) continue;
+        if (!e.ptr || e.targetLayerId > 0) continue;
+        const AutomatableParamDesc* d = FindAutomatableParamByPtr(e.ptr);
+        if (d && d->isLayerScoped) continue;
         savePtrOnce(e.ptr);
         *e.ptr = e.effectiveVal;
         if (e.ptr == &u_pt_hue || e.ptr == &u_pt_sat || e.ptr == &u_pt_val || e.ptr == &u_pt_alpha) {
@@ -4498,7 +4999,7 @@ inline void BeginNonDestructiveModulationFrame(float exprTimeSec = 0.0f) {
         }
     }
 
-    if (hasAnyActiveExpr) {
+    if (hasAnyGlobalExpr) {
         float fpsVal = (float)std::max(1, target_render_fps);
         float frameNum = (currentMode == MODE_RENDER) ? (float)render_current_frame : (exprTimeSec * fpsVal);
         float bpmVal = std::max(20.0f, u_bpm);
@@ -4509,9 +5010,9 @@ inline void BeginNonDestructiveModulationFrame(float exprTimeSec = 0.0f) {
         float highVal = g_ModSourceValues[MOD_AUDIO_HIGH];
 
         for (auto& ex : g_ParamExpressions) {
-            if (!ex.enabled || !ex.valid || ex.bytecode.empty()) continue;
+            if (!ex.enabled || !ex.valid || ex.bytecode.empty() || ex.targetLayerId > 0) continue;
             const AutomatableParamDesc* desc = FindAutomatableParamByName(ex.paramName);
-            if (!desc || !desc->ptr) continue;
+            if (!desc || !desc->ptr || desc->isLayerScoped) continue;
 
             float baseNow = *(desc->ptr);
             bool runtimeErr = false;
@@ -4533,6 +5034,95 @@ inline void BeginNonDestructiveModulationFrame(float exprTimeSec = 0.0f) {
     }
 
     if (g_ModSavedHsvaTouched) SyncHSVAToRGB();
+}
+
+// 2단계 Part B-1: 각 씬 레이어(evalL)에 대해 해당 layerId의 모듈레이션 + 수식 표현식(fx)을 비파괴 독립 평가
+inline void EvaluateLayerNonDestructiveBindings(FormLayer& evalL, float exprTimeSec, bool acceptLegacyUnscoped) {
+    if (g_ModulationRoutes.empty() && g_ParamExpressions.empty()) return;
+
+    bool hsvaTouched = false;
+    auto markIfHsvaOrLmap = [&](float* fPtr, float val) {
+        if (fPtr == &evalL.ptHue || fPtr == &evalL.ptSat || fPtr == &evalL.ptVal || fPtr == &evalL.ptAlpha) {
+            hsvaTouched = true;
+        }
+        else if (fPtr == &evalL.lmapSlots[0].uvScale) evalL.lmapUvScale = val;
+        else if (fPtr == &evalL.lmapSlots[0].uvOffsetX) evalL.lmapUvOffsetX = val;
+        else if (fPtr == &evalL.lmapSlots[0].uvOffsetY) evalL.lmapUvOffsetY = val;
+        else if (fPtr == &evalL.lmapSlots[0].freezeTime) evalL.lmapFreezeTime = val;
+    };
+
+    for (const auto& r : g_ModulationRoutes) {
+        if (!r.enabled || std::abs(r.amount) < 0.0001f) continue;
+        bool matchThisLayer = (r.targetLayerId == evalL.layerId);
+        if (!matchThisLayer && acceptLegacyUnscoped && r.targetLayerId <= 0) {
+            const AutomatableParamDesc* dChk = FindAutomatableParamByName(r.targetParamId);
+            if (dChk && dChk->isLayerScoped) matchThisLayer = true;
+        }
+        if (!matchThisLayer) continue;
+
+        int parsedLid = -1; std::string baseName;
+        ParseScopedParamKey(r.targetParamId, parsedLid, baseName);
+        const AutomatableParamDesc* desc = FindAutomatableParamByName(baseName);
+        if (!desc) continue;
+        float* fPtr = ResolveLayerFieldPtr(evalL, desc->name);
+        if (!fPtr) continue;
+
+        float span = desc->maxVal - desc->minVal;
+        float modNorm = r.bipolar ? (r.smoothedSrc * 2.0f - 1.0f) : r.smoothedSrc;
+        float nextVal = std::clamp(*fPtr + modNorm * r.amount * span, desc->minVal, desc->maxVal);
+        *fPtr = nextVal;
+        markIfHsvaOrLmap(fPtr, nextVal);
+    }
+
+    if (!g_ParamExpressions.empty()) {
+        float fpsVal = (float)std::max(1, target_render_fps);
+        float frameNum = (currentMode == MODE_RENDER) ? (float)render_current_frame : (exprTimeSec * fpsVal);
+        float bpmVal = std::max(20.0f, u_bpm);
+        float beatVal = exprTimeSec * (bpmVal / 60.0f);
+        float audioLvl = std::max(g_ModSourceValues[MOD_AUDIO_RMS], g_ModSourceValues[MOD_AUDIO_PEAK]);
+        float bassVal = std::max(g_ModSourceValues[MOD_AUDIO_BASS], g_ModSourceValues[MOD_AUDIO_SUB]);
+        float midVal = g_ModSourceValues[MOD_AUDIO_MID];
+        float highVal = g_ModSourceValues[MOD_AUDIO_HIGH];
+
+        for (auto& ex : g_ParamExpressions) {
+            if (!ex.enabled || !ex.valid || ex.bytecode.empty()) continue;
+            bool matchThisLayer = (ex.targetLayerId == evalL.layerId);
+            if (!matchThisLayer && acceptLegacyUnscoped && ex.targetLayerId <= 0) {
+                const AutomatableParamDesc* dChk = FindAutomatableParamByName(ex.paramName);
+                if (dChk && dChk->isLayerScoped) matchThisLayer = true;
+            }
+            if (!matchThisLayer) continue;
+
+            int parsedLid = -1; std::string baseName;
+            ParseScopedParamKey(ex.paramName, parsedLid, baseName);
+            const AutomatableParamDesc* desc = FindAutomatableParamByName(baseName);
+            if (!desc) continue;
+            float* fPtr = ResolveLayerFieldPtr(evalL, desc->name);
+            if (!fPtr) continue;
+
+            float baseNow = *fPtr;
+            bool runtimeErr = false;
+            float res = EvalCompiledExpression(ex, exprTimeSec, frameNum, bpmVal, beatVal, baseNow, audioLvl, bassVal, midVal, highVal, &runtimeErr);
+            ex.lastBaseVal = baseNow;
+            if (!runtimeErr && std::isfinite(res)) {
+                float clamped = std::clamp(res, desc->minVal, desc->maxVal);
+                ex.lastEvalVal = clamped;
+                *fPtr = clamped;
+                markIfHsvaOrLmap(fPtr, clamped);
+            }
+            else {
+                ex.lastEvalVal = baseNow;
+            }
+        }
+    }
+
+    if (hsvaTouched) {
+        float h = std::fmod(std::max(0.0f, evalL.ptHue), 360.0f) / 360.0f;
+        float s = std::clamp(evalL.ptSat / 100.0f, 0.0f, 1.0f);
+        float v = std::clamp(evalL.ptVal / 100.0f, 0.0f, 1.0f);
+        ImGui::ColorConvertHSVtoRGB(h, s, v, evalL.color[0], evalL.color[1], evalL.color[2]);
+        evalL.color[3] = std::clamp(evalL.ptAlpha / 100.0f, 0.0f, 1.0f);
+    }
 }
 
 inline void EndNonDestructiveModulationFrame() {
@@ -7266,7 +7856,7 @@ inline void RegisterAllCoreAutomatableParams() {
     R("String Taper Opacity", &u_string_taper_opacity, 0.0f, 1.0f, 0.0f, "%.2f");
     R("String Taper Curve", &u_string_taper_curve, 0.5f, 4.0f, 1.5f, "%.2f");
     R("OBJ Model Scale", &u_obj_scale, 20.0f, 1500.0f, 260.0f, "%.1f");
-    R("Particle Size", &u_pt_size, 0.5f, 40.0f, 1.8f, "%.2f px");
+    R("Particle Size", &u_pt_size, 0.5f, 40.0f, 2.0f, "%.2f px");
     R("Core Sharpness", &u_core_ratio, 0.01f, 1.0f, 0.5f, "%.2f");
     R("Particle Feather", &u_particle_feather, 0.0f, 1.0f, 0.5f, "%.2f");
     R("Size Random", &u_particle_size_random, 0.0f, 1.0f, 0.0f, "%.2f");
@@ -7319,9 +7909,9 @@ inline void RegisterAllCoreAutomatableParams() {
     R("Motion Blur Shutter", &u_motion_blur_shutter, 0.0f, 2.0f, 1.0f, "%.2f");
     R("Noise Scale", &u_noise_scale, 0.0001f, 0.01f, 0.006f, "%.4f");
     R("Base Displace", &u_frac_displace, 0.0f, 300.0f, 0.0f, "%.1f");
-    R("React: Fractal", &u_react_frac, 0.0f, 200.0f, 100.0f, "%.1f");
+    R("React: Fractal", &u_react_frac, 0.0f, 200.0f, 0.0f, "%.1f");
     R("Base Jitter (Static)", &u_base_jitter, 0.0f, 20.0f, 0.0f, "%.2f");
-    R("React: Jitter (Audio)", &u_react_jitter, 0.0f, 60.0f, 15.0f, "%.2f");
+    R("React: Jitter (Audio)", &u_react_jitter, 0.0f, 60.0f, 0.0f, "%.2f");
     R("Disperse Amount", &u_disperse_amount, 0.0f, 500.0f, 0.0f, "%.1f");
     R("Twist Amount", &u_twist_amount, -360.0f, 360.0f, 0.0f, "%.1f deg");
     R("Wind X", &u_wind_x, -500.0f, 500.0f, 0.0f, "%.1f /s");
@@ -7331,7 +7921,7 @@ inline void RegisterAllCoreAutomatableParams() {
     R("Fluid Swirl", &u_fluid_swirl, 0.0f, 3.0f, 1.0f, "%.2f");
     R("Sphere Radius", &u_sph_radius, 0.0f, 600.0f, 290.0f, "%.1f");
     R("Sphere Feather", &u_sph_feather, 1.0f, 300.0f, 150.0f, "%.1f");
-    R("React: Sphere", &u_react_sph, 0.0f, 150.0f, 60.0f, "%.1f");
+    R("React: Sphere", &u_react_sph, 0.0f, 150.0f, 0.0f, "%.1f");
     R("Audio Sense", &u_audio_sense, 0.1f, 5.0f, 2.0f, "%.2f");
     R("Camera Pos X", &u_cam_pos_x, -3000.0f, 3000.0f, 0.0f, "%.1f");
     R("Camera Pos Y", &u_cam_pos_y, -3000.0f, 3000.0f, 0.0f, "%.1f");
@@ -7346,13 +7936,13 @@ inline void RegisterAllCoreAutomatableParams() {
     R("Vis Far Vanish", &u_vis_far_vanish, 100.0f, 10000.0f, 3000.0f, "%.1f");
     R("Light 1 Intensity", &g_SceneLights[0].intensity, 0.0f, 5.0f, 1.8f, "%.2f");
     R("Ambient Intensity", &u_ambient_intensity, 0.0f, 2.0f, 0.18f, "%.2f");
-    R("Color Hue (H)", &u_pt_hue, 0.0f, 360.0f, 92.0f, "%.1f deg");
-    R("Color Saturation (S)", &u_pt_sat, 0.0f, 100.0f, 85.0f, "%.1f%%");
+    R("Color Hue (H)", &u_pt_hue, 0.0f, 360.0f, 0.0f, "%.1f deg");
+    R("Color Saturation (S)", &u_pt_sat, 0.0f, 100.0f, 0.0f, "%.1f%%");
     R("Color Brightness (V)", &u_pt_val, 0.0f, 100.0f, 100.0f, "%.1f%%");
     R("Color Alpha (A)", &u_pt_alpha, 0.0f, 100.0f, 100.0f, "%.1f%%");
     R("Master Gamma", &u_gamma, 0.1f, 3.0f, 1.0f, "%.2f");
-    R("Glow Intensity", &u_glow_int, 0.0f, 10.0f, 1.5f, "%.2f");
-    R("Shadow Opacity", &u_shadow_opacity, 0.0f, 2.0f, 0.75f, "%.2f");
+    R("Glow Intensity", &u_glow_int, 0.0f, 10.0f, 0.0f, "%.2f");
+    R("Shadow Opacity", &u_shadow_opacity, 0.0f, 2.0f, 0.0f, "%.2f");
     R("Chromatic Shift (1=None, 20=Max)", &u_chroma_shift, 1.0f, 20.0f, 5.5f, "%.2f");
     R("Media Opacity", &u_bg_img_alpha, 0.0f, 1.0f, 1.0f, "%.2f");
 }
@@ -8195,8 +8785,11 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
     }
     if (loadedModRoutes) {
         g_ModulationRoutes.clear();
-        for (const auto& r : parsedModRoutes) {
+        for (auto r : parsedModRoutes) {
             if (r.source >= 0 && r.source < (int)MOD_SOURCE_COUNT && !r.targetParamId.empty()) {
+                int lid = -1; std::string bn;
+                ParseScopedParamKey(r.targetParamId, lid, bn);
+                r.targetLayerId = lid;
                 g_ModulationRoutes.push_back(r);
             }
         }
@@ -8227,6 +8820,9 @@ inline void ApplyParamStringInMemory(const std::string& stateText) {
         g_ParamExpressions.clear();
         for (auto& ex : parsedExpressions) {
             if (!ex.paramName.empty()) {
+                int lid = -1; std::string bn;
+                ParseScopedParamKey(ex.paramName, lid, bn);
+                ex.targetLayerId = lid;
                 CompileParamExpression(ex);
                 g_ParamExpressions.push_back(ex);
             }

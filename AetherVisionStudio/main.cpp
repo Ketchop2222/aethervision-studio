@@ -693,7 +693,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         ImGui::Begin("Composition (Render Preview)", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         ApplyMagneticSnap(window_width, window_height);
 
-        // Part A-3 + 10단계: 비디오 캔버스 바깥 전용 상단 헤더 바 (Pre-Comp 탭 + 멀티뷰/3D 기즈모, 좁은 폭 2줄 자동 전환으로 겹침/사라짐 차단)
+        // Part A-3 + 10단계: 비디오 캔버스 바깥 전용 상단 헤더 바 (Pre-Comp 탭 + 멀티뷰/3D 기즈모, 정확 22px 높이 & 완벽 수직 중앙 정렬)
         EnsureCompositionsInitialized();
         float hdrAvailW = std::max(120.0f, ImGui::GetContentRegionAvail().x);
         float leftTabsReqW = 8.0f;
@@ -703,32 +703,42 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         if ((int)g_Compositions.size() < MAX_COMPOSITIONS) {
             leftTabsReqW += 5.0f + 86.0f;
         }
-        const float viewLayoutW = (u_viewport_layout == VIEW_LAYOUT_1) ? 208.0f : 86.0f;
-        const float gzBlockW = 302.0f;
+        const float layoutComboW = 88.0f;
+        const float camComboW = 136.0f;
+        const float viewLayoutW = (u_viewport_layout == VIEW_LAYOUT_1) ? (layoutComboW + 5.0f + camComboW) : layoutComboW;
+        const float gzBlockW = 306.0f;
         const float rightTotalW = viewLayoutW + 10.0f + gzBlockW;
         bool topBarTwoRows = (leftTabsReqW + 14.0f + rightTotalW > hdrAvailW);
-        float top_bar_height = topBarTwoRows ? 62.0f : 34.0f;
+        const float topRowH = 30.0f;
+        float top_bar_height = topBarTwoRows ? (topRowH * 2.0f + 4.0f) : (topRowH + 4.0f);
 
         // 하단 바 1줄 vs 2줄 자동 계산 (Custom W/H 활성 또는 좁은 폭에서 겹침 원천 차단)
-        float bottomRow1ReqW = 78.0f + 128.0f + ((u_aspect_ratio_idx == 4) ? 186.0f : 0.0f);
-        float bottomRow2ReqW = 60.0f + 112.0f + 10.0f + 50.0f + 12.0f + 150.0f;
+        float bottomRow1ReqW = 82.0f + 128.0f + ((u_aspect_ratio_idx == 4) ? 190.0f : 0.0f);
+        float bottomRow2ReqW = 62.0f + 114.0f + 10.0f + 50.0f + 12.0f + 150.0f;
         bool bottomBarTwoRows = (bottomRow1ReqW + 14.0f + bottomRow2ReqW > hdrAvailW);
         float bottom_bar_height = bottomBarTwoRows ? 72.0f : 40.0f;
         {
+            const float ctrlH = 22.0f;
+            const float fontH = ImGui::GetFontSize();
+            const float comboPadY = std::max(1.0f, std::floor((ctrlH - fontH) * 0.5f));
             ImVec2 hdrMin = ImGui::GetCursorScreenPos();
             float hdrW = hdrAvailW;
-            ImVec2 hdrMax(hdrMin.x + hdrW, hdrMin.y + top_bar_height - 3.0f);
+            float hdrBoxH = topBarTwoRows ? (topRowH * 2.0f) : topRowH;
+            ImVec2 hdrMax(hdrMin.x + hdrW, hdrMin.y + hdrBoxH);
             DrawGlassPanelSurface(ImGui::GetWindowDrawList(), hdrMin, hdrMax, T.depth1, T.border, 4.0f, T.sheenAlpha);
 
-            ImGui::SetCursorScreenPos(ImVec2(hdrMin.x + 5.0f, hdrMin.y + 4.0f));
-            // 좌측: Composition / Pre-Comp 전환 탭 (고정 크기 버튼)
+            float row1Y = std::floor(hdrMin.y + (topRowH - ctrlH) * 0.5f);
+            float row2Y = std::floor(hdrMin.y + topRowH + (topRowH - ctrlH) * 0.5f);
+
+            ImGui::SetCursorScreenPos(ImVec2(hdrMin.x + 6.0f, row1Y));
+            // 좌측: Composition / Pre-Comp 전환 탭 (정확 22px 높이)
             for (int ci = 0; ci < (int)g_Compositions.size(); ++ci) {
                 if (ci > 0) ImGui::SameLine(0, 4.0f);
                 bool isCurComp = (ci == g_ActiveCompIdx);
                 char tabLbl[96];
                 snprintf(tabLbl, sizeof(tabLbl), "%s##CompTab%d", g_Compositions[ci].name.c_str(), ci);
                 float tabW = (ci == 0) ? 84.0f : 86.0f;
-                if (DrawStudioButton(tabLbl, isCurComp, ImVec2(tabW, 22.0f),
+                if (DrawStudioButton(tabLbl, isCurComp, ImVec2(tabW, ctrlH),
                     isCurComp ? BTN_ACTION : BTN_TOOL,
                     (ci == 0) ? Tr("메인 컴포지션으로 전환합니다.", "Switch to Main Composition.")
                               : Tr("클릭: 이 Pre-Comp 편집 · 우클릭: Pre-Comp 삭제 메뉴.", "Left-click: edit Pre-Comp. Right-click: delete Pre-Comp."))) {
@@ -747,21 +757,22 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             }
             if ((int)g_Compositions.size() < MAX_COMPOSITIONS) {
                 ImGui::SameLine(0, 5.0f);
-                if (DrawStudioButton("+ Pre-Comp##NewPreCompTop", false, ImVec2(86.0f, 22.0f), BTN_TRANSPORT,
+                if (DrawStudioButton("+ Pre-Comp##NewPreCompTop", false, ImVec2(86.0f, ctrlH), BTN_TRANSPORT,
                     Tr("새 중첩 Pre-Composition을 생성하고 편집 탭을 엽니다.", "Create a new nested Pre-Composition and open its tab."))) {
                     AddNewPreComp(true);
                 }
             }
 
-            // 우측(또는 좁은 폭일 때 2행): 12단계 멀티 카메라 레이아웃 전환 + 3D 기즈모 툴바
+            // 우측(또는 좁은 폭일 때 2행): 12단계 멀티 카메라 레이아웃 전환 + 3D 기즈모 툴바 (모든 콤보/버튼 정확 22px & 수직 정중앙)
             float leftEndX = ImGui::GetItemRectMax().x;
             float rightStartX = topBarTwoRows
-                ? (hdrMin.x + 5.0f)
+                ? (hdrMin.x + 6.0f)
                 : std::max(leftEndX + 12.0f, hdrMax.x - rightTotalW - 6.0f);
-            float rightStartY = topBarTwoRows ? (hdrMin.y + 32.0f) : (hdrMin.y + 4.0f);
+            float rightStartY = topBarTwoRows ? row2Y : row1Y;
 
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, comboPadY));
             ImGui::SetCursorScreenPos(ImVec2(rightStartX, rightStartY));
-            ImGui::SetNextItemWidth(84.0f);
+            ImGui::SetNextItemWidth(layoutComboW);
             const char* layoutItems[] = { "1 View", "2 Views", "4 Views" };
             ImGui::Combo("##ViewLayoutCombo", &u_viewport_layout, layoutItems, IM_ARRAYSIZE(layoutItems));
             SetHoverHint(Tr("3D 분할 뷰포트 레이아웃 전환 (1 View 기본값은 추가 렌더 비용 0 · Export는 항상 Active Camera 1개만 출력).",
@@ -769,39 +780,42 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
             if (u_viewport_layout == VIEW_LAYOUT_1) {
                 ImGui::SameLine(0, 5.0f);
-                ImGui::SetNextItemWidth(118.0f);
+                ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rightStartY));
+                ImGui::SetNextItemWidth(camComboW);
                 const char* camItems[] = { "Active Camera", "Front", "Top", "Left", "Right", "Custom 3D View" };
                 ImGui::Combo("##SingleViewCam", &g_ViewportPanes[0].camType, camItems, IM_ARRAYSIZE(camItems));
                 SetHoverHint(Tr("단일 뷰 카메라 시점 선택 (Active Camera / 직교 뷰 / Custom 3D 자유 뷰).",
                                 "Select camera view for the viewport (Active Camera, Ortho views, or free Custom 3D View)."));
             }
+            ImGui::PopStyleVar();
 
             if (hdrMax.x - ImGui::GetItemRectMax().x >= gzBlockW + 8.0f) {
                 ImGui::SameLine(0, 10.0f);
-                if (DrawStudioButton("[Q] Off##GzNone", u_gizmo_mode == GIZMO_NONE, ImVec2(52.0f, 22.0f),
+                ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rightStartY));
+                if (DrawStudioButton("[Q] Off##GzNone", u_gizmo_mode == GIZMO_NONE, ImVec2(52.0f, ctrlH),
                     u_gizmo_mode == GIZMO_NONE ? BTN_ACTION : BTN_TOOL, Tr("기즈모 끄기 / 일반 선택 [Q]", "Hide 3D Gizmo / Select [Q]"))) {
                     u_gizmo_mode = GIZMO_NONE;
                 }
                 ImGui::SameLine(0, 4.0f);
-                if (DrawStudioButton("[W] Move##GzMove", u_gizmo_mode == GIZMO_MOVE, ImVec2(62.0f, 22.0f),
+                if (DrawStudioButton("[W] Move##GzMove", u_gizmo_mode == GIZMO_MOVE, ImVec2(62.0f, ctrlH),
                     u_gizmo_mode == GIZMO_MOVE ? BTN_TRANSPORT : BTN_TOOL, Tr("3D 이동 기즈모 [W]", "3D Move Gizmo [W]"))) {
                     u_gizmo_mode = GIZMO_MOVE;
                     u_show_gizmo = true;
                 }
                 ImGui::SameLine(0, 4.0f);
-                if (DrawStudioButton("[E] Rot##GzRot", u_gizmo_mode == GIZMO_ROTATE, ImVec2(56.0f, 22.0f),
+                if (DrawStudioButton("[E] Rot##GzRot", u_gizmo_mode == GIZMO_ROTATE, ImVec2(56.0f, ctrlH),
                     u_gizmo_mode == GIZMO_ROTATE ? BTN_STATE : BTN_TOOL, Tr("3D 회전 기즈모 [E]", "3D Rotate Gizmo [E]"))) {
                     u_gizmo_mode = GIZMO_ROTATE;
                     u_show_gizmo = true;
                 }
                 ImGui::SameLine(0, 4.0f);
-                if (DrawStudioButton("[R] Scale##GzScale", u_gizmo_mode == GIZMO_SCALE, ImVec2(60.0f, 22.0f),
+                if (DrawStudioButton("[R] Scale##GzScale", u_gizmo_mode == GIZMO_SCALE, ImVec2(60.0f, ctrlH),
                     u_gizmo_mode == GIZMO_SCALE ? BTN_ACTION : BTN_TOOL, Tr("3D 크기 기즈모 [R]", "3D Scale Gizmo [R]"))) {
                     u_gizmo_mode = GIZMO_SCALE;
                     u_show_gizmo = true;
                 }
                 ImGui::SameLine(0, 5.0f);
-                if (DrawStudioButton(u_show_gizmo ? "Eye ON##GzEye" : "Eye OFF##GzEye", u_show_gizmo, ImVec2(54.0f, 22.0f),
+                if (DrawStudioButton(u_show_gizmo ? "Eye ON##GzEye" : "Eye OFF##GzEye", u_show_gizmo, ImVec2(56.0f, ctrlH),
                     u_show_gizmo ? BTN_TRANSPORT : BTN_TOOL, Tr("뷰포트 3D 기즈모 표시/숨김 토글", "Show or hide 3D Gizmo handles in viewport."))) {
                     u_show_gizmo = !u_show_gizmo;
                 }
@@ -855,7 +869,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             int rows = (u_viewport_layout == VIEW_LAYOUT_4) ? 2 : 1;
             int paneCount = cols * rows;
             const float gap = 4.0f;
-            const float paneBarH = 22.0f;
+            const float paneBarH = 24.0f;
+            const float paneCtrlH = 19.0f;
+            const float paneComboPadY = std::max(1.0f, std::floor((paneCtrlH - ImGui::GetFontSize()) * 0.5f));
             float cellW = std::max(60.0f, (avail.x - gap * (cols - 1)) / (float)cols);
             float cellH = std::max(60.0f, (avail.y - gap * (rows - 1)) / (float)rows);
             const char* camItems[] = { "Active Camera", "Front", "Top", "Left", "Right", "Custom 3D View" };
@@ -869,24 +885,28 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ViewportPaneState& pane = g_ViewportPanes[pi];
                 bool isActivePane = (u_active_viewport_pane == pi);
 
-                // 셀 전용 미니 헤더 바 (영상 바깥쪽 상단 22px)
+                // 셀 전용 미니 헤더 바 (영상 바깥쪽 상단 24px, 정확 19px 수직 중앙 정렬)
                 ImVec2 barMax(cellMax.x, cellMin.y + paneBarH);
                 DrawGlassPanelSurface(vpDl, cellMin, barMax, isActivePane ? T.controlHover : T.depth1, isActivePane ? T.accent : T.border, 3.0f, T.sheenAlpha);
 
+                float paneItemY = std::floor(cellMin.y + (paneBarH - paneCtrlH) * 0.5f);
                 ImGui::PushID(6100 + pi);
-                ImGui::SetCursorScreenPos(ImVec2(cellMin.x + 4.0f, cellMin.y + 1.5f));
-                ImGui::SetNextItemWidth(std::min(122.0f, std::max(72.0f, cellW - 110.0f)));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, paneComboPadY));
+                ImGui::SetCursorScreenPos(ImVec2(cellMin.x + 4.0f, paneItemY));
+                ImGui::SetNextItemWidth(std::min(136.0f, std::max(84.0f, cellW - 88.0f)));
                 if (ImGui::Combo("##PaneCam", &pane.camType, camItems, IM_ARRAYSIZE(camItems))) {
                     u_active_viewport_pane = pi;
                 }
+                ImGui::PopStyleVar();
                 if (pane.camType != VCAM_ACTIVE) {
                     ImGui::SameLine(0, 4.0f);
-                    if (DrawStudioButton("Rst##PaneRst", false, ImVec2(32.0f, 19.0f), BTN_TOOL,
+                    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, paneItemY));
+                    if (DrawStudioButton("Rst##PaneRst", false, ImVec2(32.0f, paneCtrlH), BTN_TOOL,
                         Tr("이 보조 뷰의 카메라 시점을 초기화합니다.", "Reset this auxiliary viewport camera."))) {
                         ResetViewportPaneCamera(pane);
                     }
                     ImGui::SameLine(0, 3.0f);
-                    if (DrawStudioButton(g_ShowViewportGuides ? "Grid##PaneG" : "NoGd##PaneG", g_ShowViewportGuides, ImVec2(38.0f, 19.0f), BTN_TOOL,
+                    if (DrawStudioButton(g_ShowViewportGuides ? "Grid##PaneG" : "NoGd##PaneG", g_ShowViewportGuides, ImVec2(38.0f, paneCtrlH), BTN_TOOL,
                         Tr("보조 뷰의 3D 가이드(카메라 절두체·Null·바운딩 박스) 표시 전환.", "Toggle 3D spatial guides (camera frustum, Nulls, bounding boxes)."))) {
                         g_ShowViewportGuides = !g_ShowViewportGuides;
                     }
@@ -936,8 +956,11 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
         ImGui::SetCursorPosY(ImGui::GetWindowHeight() - bottom_bar_height);
         ImGui::Separator();
+        const float botCtrlH = 24.0f;
+        const float botPadY = std::max(1.0f, std::floor((botCtrlH - ImGui::GetFontSize()) * 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, botPadY));
         ImGui::AlignTextToFramePadding();
-        ImGui::Text("Aspect Ratio:"); ImGui::SameLine(0, 6.0f); ImGui::SetNextItemWidth(126.0f);
+        ImGui::Text("Aspect Ratio:"); ImGui::SameLine(0, 6.0f); ImGui::SetNextItemWidth(128.0f);
         const char* comp_aspect_ratios[] = { "16:9", "4:3", "1:1", "User (Free)", "Custom (Pixels)" };
         ImGui::Combo("##CompAspect", &u_aspect_ratio_idx, comp_aspect_ratios, IM_ARRAYSIZE(comp_aspect_ratios));
         SetHoverHint(Tr("화면 비율: 표준 영상 비율, 자유 크기 또는 사용자 지정 픽셀(64px ~ 7680px)을 선택합니다.",
@@ -968,7 +991,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         ImGui::AlignTextToFramePadding();
         ImGui::Text("%s", Tr("프리뷰:", "Preview:"));
         ImGui::SameLine(0, 6.0f);
-        ImGui::SetNextItemWidth(110.0f);
+        ImGui::SetNextItemWidth(114.0f);
         const char* preview_res_opts[] = { "Full (100%)", "Half (50%)", "Third (33%)", "Quarter (25%)" };
         if (ImGui::Combo("##CompPreviewRes", &u_preview_res_scale, preview_res_opts, IM_ARRAYSIZE(preview_res_opts))) {
             g_ActivePreviewScaleIdx = u_preview_res_scale;
@@ -980,7 +1003,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             "Composition preview FBO resolution scale. Final video export always renders at 100% full resolution."));
 
         ImGui::SameLine(0, 10.0f);
-        if (DrawStudioButton("HUD##CompHudToggle", u_show_perf_hud, ImVec2(50.0f, 24.0f), BTN_STATE,
+        if (DrawStudioButton("HUD##CompHudToggle", u_show_perf_hud, ImVec2(50.0f, botCtrlH), BTN_STATE,
             Tr("Composition 우측 상단 실시간 성능 HUD를 켜거나 끕니다.", "Toggle the real-time Performance HUD overlay in the top-right of Composition View."))) {
             u_show_perf_hud = !u_show_perf_hud;
             SaveAppSettings();
@@ -990,9 +1013,10 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         float contentRightLocalX = ImGui::GetWindowContentRegionMax().x;
         float fsBtnLocalX = std::max(afterHudLocalX, contentRightLocalX - 150.0f);
         ImGui::SameLine(fsBtnLocalX);
-        if (DrawStudioButton("[F] Fullscreen", false, ImVec2(150.0f, 24.0f), BTN_ACTION, "Fullscreen [F]: Expand render preview across the viewport.")) {
+        if (DrawStudioButton("[F] Fullscreen", false, ImVec2(150.0f, botCtrlH), BTN_ACTION, "Fullscreen [F]: Expand render preview across the viewport.")) {
             isPreviewFullscreen = true;
         }
+        ImGui::PopStyleVar();
         ImGui::End();
     }
 
@@ -1570,7 +1594,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             }
             else {
                 ImGui::Spacing();
-                ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+                DrawWrappedHintText(T.textSecondary,
                     Tr("* Base Form · Particle · Layer Maps 섹션은 Form 레이어 선택 시 표시됩니다.",
                        "* Base Form, Particle, and Layer Maps sections appear when a Form Layer is selected."));
                 ImGui::Spacing();
@@ -1631,7 +1655,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 SliderFloatAuto("Noise Scale", &u_noise_scale, 0.0001f, 0.01f, 0.006f, "%.4f");
                 SliderFloatAuto("Base Displace", &u_frac_displace, 0.0f, 300.0f, 0.0f, "%.1f",
                     Tr("정적 프랙탈 변위 강도 (무음 시에도 기본 적용).", "Base static fractal displacement intensity."));
-                SliderFloatAuto("React: Fractal", &u_react_frac, 0.0f, 200.0f, 100.0f, "%.1f",
+                SliderFloatAuto("React: Fractal", &u_react_frac, 0.0f, 200.0f, 0.0f, "%.1f",
                     Tr("오디오 신호 강도에 비례해 추가되는 프랙탈 변위 감도 (감지 모드: Audio & Mod 탭에서 Peak/RMS 전환).",
                        "Audio-reactive fractal displacement sensitivity (Peak/RMS Detection Mode is configured in Audio & Mod)."));
                 SliderFloatAuto("Fractal Affect Size", &u_fractal_affect_size, 0.0f, 2.0f, 0.0f, "%.2f",
@@ -1648,7 +1672,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 SetHoverHint("Choose Organic Grid to enable static Base Jitter and real-time Audio-Reactive Jitter.");
                 if (u_form_generation_mode == 0) {
                     SliderFloatAuto("Base Jitter (Static)", &u_base_jitter, 0.0f, 20.0f, 0.0f, "%.2f", "Static jitter when silent (0.0 = Perfectly aligned when no sound plays).");
-                    SliderFloatAuto("React: Jitter (Audio)", &u_react_jitter, 0.0f, 60.0f, 15.0f, "%.2f", "Audio-reactive jitter intensity: 0 when silent, scatters dynamically with audio!");
+                    SliderFloatAuto("React: Jitter (Audio)", &u_react_jitter, 0.0f, 60.0f, 0.0f, "%.2f", "Audio-reactive jitter intensity: 0 when silent, scatters dynamically with audio!");
                 }
                 EndInspectorDepthSection(secFrac);
             }
@@ -1682,14 +1706,16 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     RecordUndoHistoryIfChanged();
                 }
                 SetHoverHint(glow_mode_descriptions[combo_glow_idx]);
-                ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", glow_mode_descriptions[combo_glow_idx]);
+                ImGui::PushStyleColor(ImGuiCol_Text, ColU32ToVec4(T.textSecondary));
+                ImGui::TextWrapped("%s", glow_mode_descriptions[combo_glow_idx]);
+                ImGui::PopStyleColor();
 
                 ImGui::SliderInt("Glow Radius (px)", &u_glow_rad, 0, 100);
                 DrawGlossySliderGrabInt("Glow Radius (px)", u_glow_rad, 0, 100, "%d");
                 HandleAltClickResetInt(&u_glow_rad, 35);
                 if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
-                SliderFloatAuto("Glow Intensity", &u_glow_int, 0.0f, 10.0f, 1.5f, "%.2f");
-                SliderFloatAuto("Shadow Opacity", &u_shadow_opacity, 0.0f, 2.0f, 0.75f, "%.2f");
+                SliderFloatAuto("Glow Intensity", &u_glow_int, 0.0f, 10.0f, 0.0f, "%.2f");
+                SliderFloatAuto("Shadow Opacity", &u_shadow_opacity, 0.0f, 2.0f, 0.0f, "%.2f");
 
                 if (u_glow_mode == 4) {
                     SliderFloatAuto("White-Hot Core Intensity", &u_white_hot_mix, 0.1f, 2.5f, 1.0f, "%.2f", "Controls White-Hot Core ignition intensity on dense particle rims.");
@@ -1772,7 +1798,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     }
                 }
                 else {
-                    ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+                    DrawWrappedHintText(T.textSecondary,
                         Tr("이미지나 비디오를 가져오면 독립 3D 미디어 레이어(LAYER_MEDIA)로 배치되어 여러 개를 동시에 합성·변환·크롭할 수 있습니다.",
                            "Import images or videos as independent 3D Media Layers (LAYER_MEDIA) to composite, transform, mask, and crop multiple clips simultaneously."));
                     if (DrawStudioButton(Tr("+ 3D 미디어 레이어 추가...##AddMediaPostTab", "+ Import 3D Media Layer...##AddMediaPostTab"), false, ImVec2(226, 26), BTN_ACTION,
@@ -1806,7 +1832,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
                 ImDrawList* draw = ImGui::GetWindowDrawList();
                 ImVec2 stripPos = ImGui::GetCursorScreenPos();
-                float stripW = std::max(366.0f, ImGui::GetContentRegionAvail().x);
+                float stripW = std::max(280.0f, ImGui::GetContentRegionAvail().x);
                 float stripH = 36.0f;
                 DrawGlassPanelSurface(draw, stripPos, ImVec2(stripPos.x + stripW, stripPos.y + stripH),
                     T.depth3, T.depth3Border, 5.0f, T.sheenAlpha);
@@ -1820,43 +1846,50 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 float cy = stripPos.y + stripH * 0.5f;
                 float btnY = stripPos.y + (stripH - 24.0f) * 0.5f;
                 float curX = stripPos.x + 8.0f;
+                float inTxtW = ImGui::CalcTextSize("IN").x + 4.0f;
+                float modTxtW = ImGui::CalcTextSize("MOD").x + 6.0f;
+                float fixedSpan = 16.0f + inTxtW + modTxtW + 12.0f * 4.0f;
+                float remForBtns = std::max(180.0f, stripW - fixedSpan);
+                float wVst = std::floor(remForBtns * 0.31f);
+                float wFlt = std::floor(remForBtns * 0.32f);
+                float wLim = std::max(60.0f, remForBtns - wVst - wFlt);
 
                 ImVec2 inSz = ImGui::CalcTextSize("IN");
-                draw->AddText(ImVec2(curX, cy - inSz.y * 0.5f), T.textSecondary, "IN");
-                curX += 18.0f;
+                draw->AddText(ImVec2(curX, std::floor(cy - inSz.y * 0.5f)), T.textSecondary, "IN");
+                curX += inTxtW;
                 drawChevron(curX + 5.0f, cy);
                 curX += 12.0f;
 
                 ImGui::SetCursorScreenPos(ImVec2(curX, btnY));
-                if (DrawSignalChainModuleButton("##ChainVst3", "1. VST3", show_vst_rack_window, vstActive, ImVec2(84.0f, 24.0f),
+                if (DrawSignalChainModuleButton("##ChainVst3", "1. VST3", show_vst_rack_window, vstActive, ImVec2(wVst, 24.0f),
                     Tr("1단계: 외부 64-bit VST3 이펙트 랙 (클릭하여 창 열기/닫기)", "Stage 1: External 64-bit VST3 Effects Rack (Click to open/close window)."))) {
                     show_vst_rack_window = !show_vst_rack_window;
                 }
-                curX += 84.0f;
+                curX += wVst;
                 drawChevron(curX + 5.0f, cy);
                 curX += 12.0f;
 
                 ImGui::SetCursorScreenPos(ImVec2(curX, btnY));
-                if (DrawSignalChainModuleButton("##ChainFilter", "2. Filter", show_filter_window, fltActive, ImVec2(86.0f, 24.0f),
+                if (DrawSignalChainModuleButton("##ChainFilter", "2. Filter", show_filter_window, fltActive, ImVec2(wFlt, 24.0f),
                     Tr("2단계: Core 12/24dB 필터 (클릭하여 창 열기/닫기)", "Stage 2: Core 12/24dB Filter (Click to open/close window)."))) {
                     show_filter_window = !show_filter_window;
                 }
-                curX += 86.0f;
+                curX += wFlt;
                 drawChevron(curX + 5.0f, cy);
                 curX += 12.0f;
 
                 ImGui::SetCursorScreenPos(ImVec2(curX, btnY));
-                if (DrawSignalChainModuleButton("##ChainLimiter", "3. Limiter", show_limiter_window, limActive, ImVec2(96.0f, 24.0f),
+                if (DrawSignalChainModuleButton("##ChainLimiter", "3. Limiter", show_limiter_window, limActive, ImVec2(wLim, 24.0f),
                     Tr("3단계: 오디오 리액티브용 Dynamics Limiter & Compressor (클릭하여 창 열기/닫기)", "Stage 3: Dynamics Limiter & Compressor feeding Audio Modulator (Click to open/close window)."))) {
                     show_limiter_window = !show_limiter_window;
                 }
-                curX += 96.0f;
+                curX += wLim;
                 drawChevron(curX + 5.0f, cy);
                 curX += 12.0f;
 
                 bool modLit = (current_bass.load(std::memory_order_relaxed) > 0.01f);
                 ImVec2 modSz = ImGui::CalcTextSize("MOD");
-                draw->AddText(ImVec2(curX, cy - modSz.y * 0.5f),
+                draw->AddText(ImVec2(curX, std::floor(cy - modSz.y * 0.5f)),
                     modLit ? T.accent : T.textSecondary, "MOD");
 
                 ImGui::SetCursorScreenPos(ImVec2(stripPos.x, stripPos.y + stripH + 6.0f));
@@ -1864,15 +1897,20 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ImGui::Checkbox("Monitor DSP Chain Audio", &u_monitor_dsp_audio);
                 SetHoverHint(Tr("기본(해제): 스피커는 원본(Dry) 출력, Core Filter는 오디오 모듈레이터에만 적용. 체크 시: DSP 체인(VST3 + Core Filter) 오디오를 스피커로 청취.",
                     "Default (OFF): Original Dry audio on speakers (Core Filter feeds Audio Modulator only). Checked (ON): Audition DSP Chain (VST3 + Core Filter)."));
-                ImGui::SameLine(0, 8.0f);
+                const char* dspBadgeTxt = u_monitor_dsp_audio
+                    ? Tr("DSP ON · 체인 청취", "DSP ON · Chain Audio")
+                    : ((u_monitor_vst_audio && vstActive) ? Tr("VST3 · 스테레오 청취", "VST3 · Stereo Audio") : Tr("DRY · 원본 출력", "DRY · Original Audio"));
+                float dspBadgeNeedW = ImGui::CalcTextSize(dspBadgeTxt).x + 24.0f;
+                float dspRowRemainW = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - ImGui::GetItemRectMax().x;
+                if (dspRowRemainW >= dspBadgeNeedW + 8.0f) ImGui::SameLine(0, 8.0f);
                 if (u_monitor_dsp_audio) {
-                    DrawGlassStatusBadge(Tr("DSP ON · 체인 청취", "DSP ON · Chain Audio"), T.accent, T.tintAccentBg, ((T.accent & 0x00FFFFFF) | 0x90000000));
+                    DrawGlassStatusBadge(dspBadgeTxt, T.accent, T.tintAccentBg, ((T.accent & 0x00FFFFFF) | 0x90000000));
                 }
                 else if (u_monitor_vst_audio && vstActive) {
-                    DrawGlassStatusBadge(Tr("VST3 · 스테레오 청취", "VST3 · Stereo Audio"), T.semPlay, T.tintPlayBg, ((T.semPlay & 0x00FFFFFF) | 0x90000000));
+                    DrawGlassStatusBadge(dspBadgeTxt, T.semPlay, T.tintPlayBg, ((T.semPlay & 0x00FFFFFF) | 0x90000000));
                 }
                 else {
-                    DrawGlassStatusBadge(Tr("DRY · 원본 출력", "DRY · Original Audio"), T.textSecondary, T.controlBg, T.border);
+                    DrawGlassStatusBadge(dspBadgeTxt, T.textSecondary, T.controlBg, T.border);
                 }
 
                 if (ImGui::Checkbox("Monitor VST3 Rack Output (Stereo L/R)", &u_monitor_vst_audio)) {
@@ -1890,22 +1928,24 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", Tr("오디오 감지 모드:", "Detection Mode:"));
                 ImGui::SameLine(0, 8.0f);
-                if (DrawStudioButton("Peak##AudioDetPeak", u_audio_detect_mode == 0, ImVec2(64.0f, 23.0f), BTN_TOOL,
+                if (DrawStudioButton("Peak##AudioDetPeak", u_audio_detect_mode == 0, ImVec2(60.0f, 23.0f), BTN_TOOL,
                     Tr("Peak 모드: 오디오 순간 최대 진폭(트랜지언트/어택) 기준으로 Displace·Radius 등이 강하고 빠르게 반응합니다.",
                        "Peak Mode: Audio React (Displace, Radius, Jitter) tracks instantaneous peak transients with punchy attack."))) {
                     u_audio_detect_mode = 0;
                     RecordUndoHistoryIfChanged();
                 }
                 ImGui::SameLine(0, 4.0f);
-                if (DrawStudioButton("RMS##AudioDetRms", u_audio_detect_mode == 1, ImVec2(64.0f, 23.0f), BTN_TOOL,
+                if (DrawStudioButton("RMS##AudioDetRms", u_audio_detect_mode == 1, ImVec2(60.0f, 23.0f), BTN_TOOL,
                     Tr("RMS 모드: 오디오 실효 평균 에너지(Root-Mean-Square) 기준으로 부드럽고 안정적으로 반응합니다.",
                        "RMS Mode: Audio React (Displace, Radius, Jitter) tracks smooth root-mean-square average energy."))) {
                     u_audio_detect_mode = 1;
                     RecordUndoHistoryIfChanged();
                 }
-                ImGui::SameLine(0, 8.0f);
-                DrawGlassStatusBadge(
-                    (u_audio_detect_mode == 0) ? Tr("PEAK · 타격감", "PEAK · Transient") : Tr("RMS · 평균에너지", "RMS · Avg Energy"),
+                const char* detBadgeTxt = (u_audio_detect_mode == 0) ? Tr("PEAK · 타격감", "PEAK · Transient") : Tr("RMS · 평균에너지", "RMS · Avg Energy");
+                float detBadgeNeedW = ImGui::CalcTextSize(detBadgeTxt).x + 24.0f;
+                float detRowRemainW = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - ImGui::GetItemRectMax().x;
+                if (detRowRemainW >= detBadgeNeedW + 8.0f) ImGui::SameLine(0, 8.0f);
+                DrawGlassStatusBadge(detBadgeTxt,
                     (u_audio_detect_mode == 0) ? T.semState : T.semPlay,
                     (u_audio_detect_mode == 0) ? T.tintStateBg : T.tintPlayBg, T.border);
                 EndInspectorDepthSection(secDsp);
@@ -2538,8 +2578,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     };
 
     // ------------------------------------------------------------------------------------
-    // 10~12단계: 재귀적 Pre-Comp + Parent-Child 3D World Matrix + Mask + Track Matte + Per-Layer FX + Multi-View
+    // 10~12단계 + 2단계 Part B: 재귀적 Pre-Comp + 레이어 ID별 독립 비파괴 평가 + Parent-Child 3D + Mask/Matte + FX
     // ------------------------------------------------------------------------------------
+    static std::vector<FormLayer> s_EvalLayersByDepth[6];
     std::function<bool(int, GLuint, int, int, int, bool*, const CameraRenderOverride*)> renderCompStack;
     renderCompStack = [&](int compIdx, GLuint destFbo, int destW, int destH, int depth, bool renderedFlags[MAX_COMPOSITIONS], const CameraRenderOverride* camOverride) -> bool {
         if (compIdx < 0 || compIdx >= (int)g_Compositions.size() || depth > 4) return false;
@@ -2547,9 +2588,22 @@ inline void RenderSingleFrame(GLFWwindow* window) {
         const bool isAuxCamPass = (camOverride != nullptr && camOverride->enabled);
         const bool skipComputeUpdate = isAuxCamPass;
 
-        const std::vector<FormLayer>& compLayers = (compIdx == g_ActiveCompIdx) ? g_FormLayers : g_Compositions[compIdx].layers;
-        int numLayers = std::min((int)compLayers.size(), MAX_FORM_LAYERS);
+        const std::vector<FormLayer>& srcCompLayers = (compIdx == g_ActiveCompIdx) ? g_FormLayers : g_Compositions[compIdx].layers;
+        int numLayers = std::min((int)srcCompLayers.size(), MAX_FORM_LAYERS);
         const int curCompIdForTl = g_Compositions[compIdx].compId;
+
+        // 각 레이어에 해당 layerId의 모듈레이션 + 수식 표현식(fx)을 비파괴 독립 평가 (원본 g_FormLayers 불변 유지)
+        const bool needPerLayerEval = (!g_ModulationRoutes.empty() || !g_ParamExpressions.empty());
+        const std::vector<FormLayer>* activeLayersPtr = &srcCompLayers;
+        if (needPerLayerEval && numLayers > 0) {
+            std::vector<FormLayer>& evalBuf = s_EvalLayersByDepth[std::clamp(depth, 0, 5)];
+            evalBuf.assign(srcCompLayers.begin(), srcCompLayers.begin() + numLayers);
+            for (int li = 0; li < numLayers; ++li) {
+                EvaluateLayerNonDestructiveBindings(evalBuf[li], exprEvalTimeSec, (compIdx == 0 && li == 0));
+            }
+            activeLayersPtr = &evalBuf;
+        }
+        const std::vector<FormLayer>& compLayers = *activeLayersPtr;
 
         auto resolveMediaLayerTexture = [&](const FormLayer& mL, bool ignoreTimelineClip, int& outW, int& outH) -> GLuint {
             outW = 1; outH = 1;
@@ -4050,7 +4104,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     RecordUndoHistoryIfChanged();
                 }
                 if (ImGui::MenuItem(Tr("그리드 스냅 전환 (Snap)", "Toggle Grid Snap"), "Backspace", u_snap_enabled)) {
-                    u_snap_enabled = !u_snap_enabled;
+                    SetTimelineSnapEnabled(!u_snap_enabled);
                 }
                 ImGui::EndMenu();
             }

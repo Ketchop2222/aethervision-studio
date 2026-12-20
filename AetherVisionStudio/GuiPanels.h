@@ -198,8 +198,18 @@ inline void ApplyGlassChromeToAllWindows() {
 // ====================================================================================
 struct InspectorDepthScope {
     ImVec2 bodyMin = ImVec2(0, 0);
+    float boxRightX = 0.0f;
+    float prevWorkRectMaxX = 0.0f;
+    float prevContentMaxX = 0.0f;
     bool open = false;
 };
+
+inline void DrawWrappedHintText(ImU32 col, const char* text) {
+    if (!text || text[0] == '\0') return;
+    ImGui::PushStyleColor(ImGuiCol_Text, ColU32ToVec4(col));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
 
 inline InspectorDepthScope BeginInspectorDepthSection(const char* label) {
     const StudioThemePalette& T = GetTheme();
@@ -212,6 +222,16 @@ inline InspectorDepthScope BeginInspectorDepthSection(const char* label) {
     ImGui::PopStyleColor(3);
     if (s.open) {
         s.bodyMin = ImGui::GetCursorScreenPos();
+        float availW = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+        s.boxRightX = s.bodyMin.x + availW - 3.0f;
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        if (win) {
+            s.prevWorkRectMaxX = win->WorkRect.Max.x;
+            s.prevContentMaxX = win->ContentRegionRect.Max.x;
+            float innerMaxX = std::max(s.bodyMin.x + 60.0f, s.boxRightX - 7.0f);
+            win->WorkRect.Max.x = std::min(win->WorkRect.Max.x, innerMaxX);
+            win->ContentRegionRect.Max.x = std::min(win->ContentRegionRect.Max.x, innerMaxX);
+        }
         ImGui::Indent(11.0f);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ColU32ToVec4(T.depth3));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ColU32ToVec4(T.depth2));
@@ -226,16 +246,21 @@ inline void EndInspectorDepthSection(const InspectorDepthScope& s) {
     ImGui::Dummy(ImVec2(0.0f, 3.0f));
     ImGui::PopStyleColor(2);
     ImGui::Unindent(11.0f);
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    if (win) {
+        win->WorkRect.Max.x = s.prevWorkRectMaxX;
+        win->ContentRegionRect.Max.x = s.prevContentMaxX;
+    }
     ImVec2 bodyMax = ImGui::GetCursorScreenPos();
-    float availW = std::max(40.0f, ImGui::GetContentRegionAvail().x);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float xLeft = s.bodyMin.x + 2.0f;
+    float xRight = std::max(xLeft + 24.0f, s.boxRightX);
     float yTop = s.bodyMin.y;
     float yBot = std::max(yTop + 4.0f, bodyMax.y - 2.0f);
     ImU32 accentBar = (T.accent & 0x00FFFFFF) | (T.isLight ? 0xCC000000 : 0xDC000000);
     ImU32 subTint = (T.depth2 & 0x00FFFFFF) | (T.isLight ? 0x26000000 : 0x24000000);
-    dl->AddRectFilled(ImVec2(xLeft + 3.0f, yTop), ImVec2(s.bodyMin.x + availW, yBot), subTint, 4.0f);
-    dl->AddRect(ImVec2(xLeft + 3.0f, yTop), ImVec2(s.bodyMin.x + availW, yBot), (T.depth3Border & 0x00FFFFFF) | 0x80000000, 4.0f, 0, 1.0f);
+    dl->AddRectFilled(ImVec2(xLeft + 3.0f, yTop), ImVec2(xRight, yBot), subTint, 4.0f);
+    dl->AddRect(ImVec2(xLeft + 3.0f, yTop), ImVec2(xRight, yBot), (T.depth3Border & 0x00FFFFFF) | 0x80000000, 4.0f, 0, 1.0f);
     dl->AddRectFilled(ImVec2(xLeft, yTop + 2.0f), ImVec2(xLeft + 2.0f, yBot - 2.0f), accentBar, 1.0f);
     ImGui::Dummy(ImVec2(0.0f, 3.0f));
 }
@@ -431,17 +456,28 @@ inline void DrawClassicGlossyButtonSurface(ImDrawList* draw, ImVec2 p_min, ImVec
 
 inline bool DrawStudioButton(const char* label, bool active, ImVec2 size, int role = BTN_TOOL, const char* hint_desc = nullptr, bool enabled = true) {
     const StudioThemePalette& T = GetTheme();
+    // 매 프레임 std::string 힙 할당 제거: FindRenderedTextEnd로 라벨 표시 범위만 계산
+    const char* dispBegin = label ? label : "";
+    const char* dispEnd = ImGui::FindRenderedTextEnd(dispBegin);
+    ImVec2 t_sz = ImGui::CalcTextSize(dispBegin, dispEnd);
+
+    if (size.x < 0.0f) {
+        size.x = std::max(24.0f, ImGui::GetContentRegionAvail().x);
+    }
+    else if (size.x == 0.0f) {
+        size.x = std::ceil(t_sz.x + 18.0f);
+    }
+    if (size.y <= 0.0f) {
+        size.y = ImGui::GetFrameHeight();
+    }
+
     ImVec2 pos = ImGui::GetCursorScreenPos();
     if (!enabled) ImGui::BeginDisabled();
-    ImGui::InvisibleButton(label, size);
+    ImGui::InvisibleButton(dispBegin, size);
     bool clicked = enabled && ImGui::IsItemClicked(0);
     bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
     bool held = enabled && ImGui::IsItemActive();
     if (!enabled) ImGui::EndDisabled();
-
-    std::string disp(label);
-    size_t hp = disp.find("##");
-    if (hp != std::string::npos) disp = disp.substr(0, hp);
 
     ImU32 text_col = enabled ? T.textPrimary : T.textDisabled;
     ImU32 led_col = 0;
@@ -479,33 +515,39 @@ inline bool DrawStudioButton(const char* label, bool active, ImVec2 size, int ro
     ImVec2 p_max = ImVec2(pos.x + size.x, pos.y + size.y);
     DrawClassicGlossyButtonSurface(draw, pos, p_max, hovered, held, active, enabled, role, 4.5f);
 
-    ImVec2 t_sz = ImGui::CalcTextSize(disp.c_str());
     float textOffsetX = 0.0f;
+    float textOffsetY = 0.0f;
     float pressOffsetY = (enabled && held) ? 0.5f : 0.0f;
+    float clipLeft = pos.x + 3.0f;
+    float clipRight = p_max.x - 3.0f;
+    float clipBot = p_max.y - 1.5f;
 
     if (show_led && enabled) {
-        bool canPlaceSideDot = (size.x - t_sz.x >= 20.0f) && (size.x >= 46.0f);
+        bool canPlaceSideDot = (size.x - t_sz.x >= 22.0f) && (size.x >= 48.0f);
         if (canPlaceSideDot) {
-            ImVec2 ledC(pos.x + 8.5f, pos.y + size.y * 0.5f + pressOffsetY);
+            ImVec2 ledC(pos.x + 7.5f, pos.y + size.y * 0.5f + pressOffsetY);
             if (led_lit) {
-                draw->AddCircleFilled(ledC, 4.5f, (led_col & 0x00FFFFFF) | 0x3C000000, 12);
+                draw->AddCircleFilled(ledC, 3.5f, (led_col & 0x00FFFFFF) | 0x36000000, 12);
             }
-            draw->AddCircleFilled(ledC, 2.3f, led_col, 12);
-            textOffsetX = 4.5f;
+            draw->AddCircleFilled(ledC, 2.0f, led_col, 12);
+            textOffsetX = 4.0f;
+            clipLeft = pos.x + 12.5f;
         }
         else {
-            float barW = std::clamp(size.x * 0.44f, 8.0f, 18.0f);
-            float bx1 = pos.x + (size.x - barW) * 0.5f;
-            float by = p_max.y - 3.0f;
-            if (led_lit) {
-                draw->AddRectFilled(ImVec2(bx1 - 1.5f, by - 1.0f), ImVec2(bx1 + barW + 1.5f, by + 2.5f), (led_col & 0x00FFFFFF) | 0x3C000000, 1.5f);
-            }
-            draw->AddRectFilled(ImVec2(bx1, by), ImVec2(bx1 + barW, by + 1.8f), led_col, 1.0f);
+            // 좁은 버튼: 글자 밑단과 절대 겹치지 않도록 1.5px 미니멀 하단 엣지 라인 + 텍스트 1px 상향 보정
+            float barW = std::clamp(size.x * 0.36f, 6.0f, 14.0f);
+            float bx1 = std::floor(pos.x + (size.x - barW) * 0.5f);
+            float by = p_max.y - 2.6f;
+            draw->AddRectFilled(ImVec2(bx1, by), ImVec2(bx1 + barW, by + 1.5f), led_col, 0.75f);
+            textOffsetY = -1.0f;
+            clipBot = by - 0.5f;
         }
     }
 
-    draw->PushClipRect(ImVec2(pos.x + 2.0f, pos.y + 1.0f), ImVec2(p_max.x - 2.0f, p_max.y - 1.0f), true);
-    draw->AddText(ImVec2(pos.x + (size.x - t_sz.x) * 0.5f + textOffsetX, pos.y + (size.y - t_sz.y) * 0.5f + pressOffsetY), text_col, disp.c_str());
+    draw->PushClipRect(ImVec2(clipLeft, pos.y + 1.0f), ImVec2(clipRight, clipBot), true);
+    float tx = std::floor(pos.x + (size.x - t_sz.x) * 0.5f + textOffsetX);
+    float ty = std::floor(pos.y + (size.y - t_sz.y) * 0.5f + textOffsetY + pressOffsetY);
+    draw->AddText(ImVec2(tx, ty), text_col, dispBegin, dispEnd);
     draw->PopClipRect();
 
     if (hovered && hint_desc) g_HoverHintText = hint_desc;
@@ -613,10 +655,12 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
     ImGuiID winId = win ? win->ID : 0;
     ImVec2 pos = ImGui::GetWindowPos();
     ImVec2 size = ImGui::GetWindowSize();
+    size_t myRectIdx = g_CurrRects.size();
     g_CurrRects.push_back({ winId, pos.x, pos.y, pos.x + size.x, pos.y + size.y });
 
     if (!win) return;
 
+    ImGuiIO& io = ImGui::GetIO();
     ImGuiContext* g = ImGui::GetCurrentContext();
     ImGuiID activeId = g ? g->ActiveId : 0;
     bool is_moving_this = (g && g->MovingWindow == win);
@@ -641,7 +685,7 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
                 for (int c = 0; c < 4; ++c) {
                     if (activeId == ImGui::GetWindowResizeCornerID(win, c)) {
                         is_resizing_this = true;
-                        ImVec2 clickPos = ImGui::GetIO().MouseClickedPos[0];
+                        ImVec2 clickPos = io.MouseClickedPos[0];
                         ImVec2 center(pos.x + size.x * 0.5f, pos.y + size.y * 0.5f);
                         if (clickPos.x < center.x) curMoveL = true; else curMoveR = true;
                         if (clickPos.y < center.y) curMoveT = true; else curMoveB = true;
@@ -656,11 +700,19 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
     static int snapMode = 0; // 0: None, 1: Move, 2: Resize
     static ImGuiID snapResizeActiveId = 0;
     static bool snapMoveL = false, snapMoveR = false, snapMoveT = false, snapMoveB = false;
+    static ImVec2 dragAnchorMouse = ImVec2(0.0f, 0.0f);
+    static ImVec2 dragAnchorPos = ImVec2(0.0f, 0.0f);
+    static ImVec2 dragAnchorSize = ImVec2(0.0f, 0.0f);
 
     if (is_moving_this) {
-        snapWinId = winId;
-        snapMode = 1;
-        snapResizeActiveId = 0;
+        if (snapWinId != winId || snapMode != 1) {
+            snapWinId = winId;
+            snapMode = 1;
+            snapResizeActiveId = 0;
+            dragAnchorMouse = io.MousePos;
+            dragAnchorPos = pos;
+            dragAnchorSize = size;
+        }
     }
     else if (is_resizing_this) {
         if (snapWinId != winId || snapMode != 2 || snapResizeActiveId != activeId) {
@@ -671,6 +723,9 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
             snapMoveR = curMoveR;
             snapMoveT = curMoveT;
             snapMoveB = curMoveB;
+            dragAnchorMouse = io.MousePos;
+            dragAnchorPos = pos;
+            dragAnchorSize = size;
         }
     }
 
@@ -684,8 +739,8 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
     }
 
     bool activeNow = (snapMode == 1 && is_moving_this) || (snapMode == 2 && is_resizing_this);
-    if (!activeNow && !is_released) {
-        if (!ImGui::IsMouseDown(0)) {
+    if (!activeNow) {
+        if (is_released || !ImGui::IsMouseDown(0)) {
             snapWinId = 0;
             snapMode = 0;
             snapResizeActiveId = 0;
@@ -693,17 +748,20 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
         return;
     }
 
-    const float snapDist = 14.0f;
+    // Alt 키를 누르면 일시적으로 자석 스냅 해제
+    if (io.KeyAlt) return;
+
+    const float snapDist = 10.0f;
     float workLeft = 0.0f;
     float workRight = (float)screen_w;
     float workTop = ImGui::GetFrameHeight();
     float workBottom = (float)screen_h;
 
     struct SnapAxisLine { float coord; float spanA; float spanB; };
-    std::vector<SnapAxisLine> xLines;
-    std::vector<SnapAxisLine> yLines;
-    xLines.reserve(2 + g_PrevRects.size() * 2);
-    yLines.reserve(2 + g_PrevRects.size() * 2);
+    static std::vector<SnapAxisLine> xLines;
+    static std::vector<SnapAxisLine> yLines;
+    xLines.clear();
+    yLines.clear();
 
     xLines.push_back({ workLeft, workTop, workBottom });
     xLines.push_back({ workRight, workTop, workBottom });
@@ -718,6 +776,8 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
         yLines.push_back({ other.y2, other.x1, other.x2 });
     }
 
+    float dx = io.MousePos.x - dragAnchorMouse.x;
+    float dy = io.MousePos.y - dragAnchorMouse.y;
     float nx1 = pos.x, ny1 = pos.y, nx2 = pos.x + size.x, ny2 = pos.y + size.y;
     bool snappedX = false, snappedY = false;
     float guideX = 0.0f, guideY = 0.0f;
@@ -725,46 +785,68 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
     float guideYSpanA = workLeft, guideYSpanB = workRight;
 
     if (snapMode == 1) {
-        // 창 이동 스냅 (4변 맞대기 및 모서리 정렬)
-        float bestDx = 1e9f, bestDy = 1e9f;
-        float targetX = pos.x, targetY = pos.y;
+        // 실시간 Sticky Move Snap: 언스냅 원시 좌표 기준으로 임계값(10px) 이내면 즉시 밀착, 벗어나면 부드럽게 이탈
+        float rawX = dragAnchorPos.x + dx;
+        float rawY = dragAnchorPos.y + dy;
+        float curW = size.x, curH = size.y;
+        float targetX = rawX, targetY = rawY;
+        float bestDx = snapDist + 0.01f;
+        float bestDy = snapDist + 0.01f;
 
         for (const auto& xl : xLines) {
-            float dLeft = std::abs(pos.x - xl.coord);
-            if (dLeft < snapDist && dLeft < bestDx) {
+            float dLeft = std::abs(rawX - xl.coord);
+            if (dLeft <= snapDist && dLeft < bestDx) {
                 bestDx = dLeft; targetX = xl.coord; snappedX = true;
-                guideX = xl.coord; guideXSpanA = std::min(pos.y, xl.spanA); guideXSpanB = std::max(pos.y + size.y, xl.spanB);
+                guideX = xl.coord; guideXSpanA = std::min(rawY, xl.spanA); guideXSpanB = std::max(rawY + curH, xl.spanB);
             }
-            float dRight = std::abs((pos.x + size.x) - xl.coord);
-            if (dRight < snapDist && dRight < bestDx) {
-                bestDx = dRight; targetX = xl.coord - size.x; snappedX = true;
-                guideX = xl.coord; guideXSpanA = std::min(pos.y, xl.spanA); guideXSpanB = std::max(pos.y + size.y, xl.spanB);
+            float dRight = std::abs((rawX + curW) - xl.coord);
+            if (dRight <= snapDist && dRight < bestDx) {
+                bestDx = dRight; targetX = xl.coord - curW; snappedX = true;
+                guideX = xl.coord; guideXSpanA = std::min(rawY, xl.spanA); guideXSpanB = std::max(rawY + curH, xl.spanB);
             }
         }
         for (const auto& yl : yLines) {
-            float dTop = std::abs(pos.y - yl.coord);
-            if (dTop < snapDist && dTop < bestDy) {
+            float dTop = std::abs(rawY - yl.coord);
+            if (dTop <= snapDist && dTop < bestDy) {
                 bestDy = dTop; targetY = yl.coord; snappedY = true;
-                guideY = yl.coord; guideYSpanA = std::min(pos.x, yl.spanA); guideYSpanB = std::max(pos.x + size.x, yl.spanB);
+                guideY = yl.coord; guideYSpanA = std::min(targetX, yl.spanA); guideYSpanB = std::max(targetX + curW, yl.spanB);
             }
-            float dBot = std::abs((pos.y + size.y) - yl.coord);
-            if (dBot < snapDist && dBot < bestDy) {
-                bestDy = dBot; targetY = yl.coord - size.y; snappedY = true;
-                guideY = yl.coord; guideYSpanA = std::min(pos.x, yl.spanA); guideYSpanB = std::max(pos.x + size.x, yl.spanB);
+            float dBot = std::abs((rawY + curH) - yl.coord);
+            if (dBot <= snapDist && dBot < bestDy) {
+                bestDy = dBot; targetY = yl.coord - curH; snappedY = true;
+                guideY = yl.coord; guideYSpanA = std::min(targetX, yl.spanA); guideYSpanB = std::max(targetX + curW, yl.spanB);
             }
         }
-        nx1 = targetX; ny1 = targetY; nx2 = targetX + size.x; ny2 = targetY + size.y;
+        nx1 = std::floor(targetX + 0.5f);
+        ny1 = std::floor(targetY + 0.5f);
+        nx2 = nx1 + curW;
+        ny2 = ny1 + curH;
+
+        if (snappedX || snappedY) {
+            ImGui::SetWindowPos(win, ImVec2(nx1, ny1), ImGuiCond_Always);
+            g_CurrRects[myRectIdx] = { winId, nx1, ny1, nx2, ny2 };
+        }
     }
     else if (snapMode == 2) {
-        // 창 크기 조절 스냅 (움직이는 변만 스냅, 반대편 고정 변 유지, 최소 크기 준수)
+        // 실시간 Sticky Resize Snap: 이동 중인 경계선만 10px 이내에서 즉시 밀착
         float minW = std::max({ ImGui::GetStyle().WindowMinSize.x, min_win_w, 120.0f });
         float minH = std::max({ ImGui::GetStyle().WindowMinSize.y, min_win_h, 80.0f });
-        float bestDx = 1e9f, bestDy = 1e9f;
+        float anchorX2 = dragAnchorPos.x + dragAnchorSize.x;
+        float anchorY2 = dragAnchorPos.y + dragAnchorSize.y;
+
+        float rawX1 = snapMoveL ? std::min(anchorX2 - minW, dragAnchorPos.x + dx) : dragAnchorPos.x;
+        float rawX2 = snapMoveR ? std::max(dragAnchorPos.x + minW, anchorX2 + dx) : anchorX2;
+        float rawY1 = snapMoveT ? std::min(anchorY2 - minH, dragAnchorPos.y + dy) : dragAnchorPos.y;
+        float rawY2 = snapMoveB ? std::max(dragAnchorPos.y + minH, anchorY2 + dy) : anchorY2;
+        nx1 = rawX1; nx2 = rawX2; ny1 = rawY1; ny2 = rawY2;
+
+        float bestDx = snapDist + 0.01f;
+        float bestDy = snapDist + 0.01f;
 
         if (snapMoveL && !snapMoveR) {
             for (const auto& xl : xLines) {
-                float d = std::abs(pos.x - xl.coord);
-                if (d < snapDist && d < bestDx && (nx2 - xl.coord) >= minW) {
+                float d = std::abs(rawX1 - xl.coord);
+                if (d <= snapDist && d < bestDx && (anchorX2 - xl.coord) >= minW) {
                     bestDx = d; nx1 = xl.coord; snappedX = true;
                     guideX = xl.coord; guideXSpanA = std::min(ny1, xl.spanA); guideXSpanB = std::max(ny2, xl.spanB);
                 }
@@ -772,8 +854,8 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
         }
         else if (snapMoveR && !snapMoveL) {
             for (const auto& xl : xLines) {
-                float d = std::abs((pos.x + size.x) - xl.coord);
-                if (d < snapDist && d < bestDx && (xl.coord - nx1) >= minW) {
+                float d = std::abs(rawX2 - xl.coord);
+                if (d <= snapDist && d < bestDx && (xl.coord - dragAnchorPos.x) >= minW) {
                     bestDx = d; nx2 = xl.coord; snappedX = true;
                     guideX = xl.coord; guideXSpanA = std::min(ny1, xl.spanA); guideXSpanB = std::max(ny2, xl.spanB);
                 }
@@ -782,8 +864,8 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
 
         if (snapMoveT && !snapMoveB) {
             for (const auto& yl : yLines) {
-                float d = std::abs(pos.y - yl.coord);
-                if (d < snapDist && d < bestDy && (ny2 - yl.coord) >= minH) {
+                float d = std::abs(rawY1 - yl.coord);
+                if (d <= snapDist && d < bestDy && (anchorY2 - yl.coord) >= minH) {
                     bestDy = d; ny1 = yl.coord; snappedY = true;
                     guideY = yl.coord; guideYSpanA = std::min(nx1, yl.spanA); guideYSpanB = std::max(nx2, yl.spanB);
                 }
@@ -791,41 +873,37 @@ inline void ApplyMagneticSnap(int screen_w, int screen_h, float min_win_w = 120.
         }
         else if (snapMoveB && !snapMoveT) {
             for (const auto& yl : yLines) {
-                float d = std::abs((pos.y + size.y) - yl.coord);
-                if (d < snapDist && d < bestDy && (yl.coord - ny1) >= minH) {
+                float d = std::abs(rawY2 - yl.coord);
+                if (d <= snapDist && d < bestDy && (yl.coord - dragAnchorPos.y) >= minH) {
                     bestDy = d; ny2 = yl.coord; snappedY = true;
                     guideY = yl.coord; guideYSpanA = std::min(nx1, yl.spanA); guideYSpanB = std::max(nx2, yl.spanB);
                 }
             }
         }
+
+        if (snappedX || snappedY) {
+            nx1 = std::floor(nx1 + 0.5f); ny1 = std::floor(ny1 + 0.5f);
+            nx2 = std::floor(nx2 + 0.5f); ny2 = std::floor(ny2 + 0.5f);
+            ImGui::SetWindowPos(win, ImVec2(nx1, ny1), ImGuiCond_Always);
+            ImGui::SetWindowSize(win, ImVec2(std::max(minW, nx2 - nx1), std::max(minH, ny2 - ny1)), ImGuiCond_Always);
+            g_CurrRects[myRectIdx] = { winId, nx1, ny1, nx2, ny2 };
+        }
     }
 
-    if (snappedX || snappedY) {
-        if (!is_released) {
-            ImDrawList* fg = ImGui::GetForegroundDrawList();
-            fg->AddRectFilled(ImVec2(nx1, ny1), ImVec2(nx2, ny2), IM_COL32(0, 195, 255, 28), 2.0f);
-            fg->AddRect(ImVec2(nx1, ny1), ImVec2(nx2, ny2), IM_COL32(0, 225, 255, 230), 2.0f, 0, 2.0f);
-
-            if (snappedX) {
-                fg->AddLine(ImVec2(guideX, workTop), ImVec2(guideX, workBottom), IM_COL32(0, 220, 255, 85), 1.0f);
-                fg->AddLine(ImVec2(guideX, guideXSpanA), ImVec2(guideX, guideXSpanB), IM_COL32(80, 245, 255, 245), 2.2f);
-            }
-            if (snappedY) {
-                fg->AddLine(ImVec2(workLeft, guideY), ImVec2(workRight, guideY), IM_COL32(0, 220, 255, 85), 1.0f);
-                fg->AddLine(ImVec2(guideYSpanA, guideY), ImVec2(guideYSpanB, guideY), IM_COL32(80, 245, 255, 245), 2.2f);
-            }
-            if (snappedX && snappedY) {
-                fg->AddCircleFilled(ImVec2(guideX, guideY), 4.5f, IM_COL32(140, 252, 255, 255), 16);
-                fg->AddCircle(ImVec2(guideX, guideY), 7.5f, IM_COL32(0, 215, 255, 220), 16, 1.8f);
-            }
+    // 절제된 시각 피드백: 스냅이 걸린 맞닿은 경계 구간에만 1.0px 단일 헤어라인 가이드선 표시 (박스/원/강렬한 원색 없음)
+    if ((snappedX || snappedY) && !is_released) {
+        const StudioThemePalette& T = GetTheme();
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        ImU32 hairlineCol = T.isLight
+            ? ((T.accent & 0x00FFFFFF) | 0x9E000000)
+            : ((T.textSecondary & 0x00FFFFFF) | 0xA8000000);
+        if (snappedX) {
+            float xLinePx = std::floor(guideX) + 0.5f;
+            fg->AddLine(ImVec2(xLinePx, guideXSpanA), ImVec2(xLinePx, guideXSpanB), hairlineCol, 1.0f);
         }
-        else {
-            ImGui::SetWindowPos(ImVec2(nx1, ny1), ImGuiCond_Always);
-            if (snapMode == 2) {
-                float minW = std::max({ ImGui::GetStyle().WindowMinSize.x, min_win_w, 120.0f });
-                float minH = std::max({ ImGui::GetStyle().WindowMinSize.y, min_win_h, 80.0f });
-                ImGui::SetWindowSize(ImVec2(std::max(minW, nx2 - nx1), std::max(minH, ny2 - ny1)), ImGuiCond_Always);
-            }
+        if (snappedY) {
+            float yLinePx = std::floor(guideY) + 0.5f;
+            fg->AddLine(ImVec2(guideYSpanA, yLinePx), ImVec2(guideYSpanB, yLinePx), hairlineCol, 1.0f);
         }
     }
 
@@ -866,7 +944,7 @@ inline bool AttachControlContextMenu(const char* label, float* p_val, float v_mi
         }
     }
 
-    // 이미 등록된 포인터면 매 프레임 문자열 생성 없이 O(N) 포인터 체크로 스킵 (힙 할당 제거)
+    // 이미 등록된 포인터면 매 프레임 문자열 생성 없이 O(1) 해시 조회로 스킵 (힙 할당 제거)
     if (!FindAutomatableParamByPtr(p_val)) {
         RegisterAutomatableParam(cleanBuf, p_val, v_min, v_max, default_val, unit_fmt);
     }
@@ -875,12 +953,13 @@ inline bool AttachControlContextMenu(const char* label, float* p_val, float v_mi
         RecordUndoHistoryIfChanged();
     }
 
-    // 1) Drag & Drop 모듈레이션 타겟 ("MOD_SOURCE" 드롭 시 즉시 라우팅 생성)
+    // 1) Drag & Drop 모듈레이션 타겟 ("MOD_SOURCE" 드롭 시 활성 레이어 ID 기반 고유 키로 라우팅 생성)
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MOD_SOURCE")) {
             if (payload->DataSize == sizeof(int)) {
                 int srcIdx = *(const int*)payload->Data;
-                AddModulationRoute(srcIdx, cleanBuf, 0.25f);
+                std::string scopedKey = ResolveScopedParamKeyForActiveLayer(p_val, cleanBuf);
+                AddModulationRoute(srcIdx, scopedKey, 0.25f);
             }
         }
         ImGui::EndDragDropTarget();
@@ -960,17 +1039,20 @@ inline bool AttachControlContextMenu(const char* label, float* p_val, float v_mi
             ImGui::CloseCurrentPopup();
         }
         const StudioThemePalette& T = GetTheme();
+        std::string scopedKey = ResolveScopedParamKeyForActiveLayer(p_val, cleanBuf);
+        std::string scopedDisp = FormatScopedParamDisplayName(scopedKey);
         char val_str[64];
         snprintf(val_str, sizeof(val_str), unit_fmt ? unit_fmt : "%.2f", *p_val);
-        ImGui::TextColored(ColU32ToVec4(T.accent), "%s [%s]", cleanBuf, val_str);
+        ImGui::TextColored(ColU32ToVec4(T.accent), "%s [%s]", scopedDisp.c_str(), val_str);
         ImGui::Separator();
         if (ImGui::MenuItem(Tr("오토메이션 클립 생성 (Create automation clip)", "Create automation clip"))) {
-            CreateAutomationClipOnTimeline(cleanBuf, p_val, v_min, v_max, default_val, unit_fmt);
+            CreateAutomationClipOnTimeline(scopedKey, p_val, v_min, v_max, default_val, unit_fmt);
         }
         {
-            ParamExpression* curEx = FindParamExpressionByName(cleanBuf);
+            ParamExpression* curEx = FindParamExpressionByName(scopedKey);
+            if (!curEx && active_form_layer_idx == 0) curEx = FindParamExpressionByName(cleanBuf);
             if (ImGui::MenuItem(curEx ? Tr("수식 표현식 편집 (Edit Expression) [fx]", "Edit Expression [fx]...") : Tr("수식 표현식 추가 (Edit Expression)...", "Edit Expression (fx)..."))) {
-                OpenExpressionEditorForParam(cleanBuf);
+                OpenExpressionEditorForParam(curEx ? curEx->paramName : scopedKey);
             }
             if (curEx) {
                 if (ImGui::MenuItem(curEx->enabled ? Tr("표현식 일시 정지 (Disable fx)", "Disable Expression") : Tr("표현식 활성화 (Enable fx)", "Enable Expression"))) {
@@ -978,20 +1060,20 @@ inline bool AttachControlContextMenu(const char* label, float* p_val, float v_mi
                     RecordUndoHistoryIfChanged();
                 }
                 if (ImGui::MenuItem(Tr("표현식 삭제 (Remove fx)", "Remove Expression"))) {
-                    RemoveParamExpressionByName(cleanBuf);
+                    RemoveParamExpressionByName(curEx->paramName);
                 }
             }
         }
         if (ImGui::BeginMenu(Tr("모듈레이터 연결 (Link Modulator)", "Link Modulator"))) {
             for (int ms = 0; ms < MOD_SOURCE_COUNT; ++ms) {
                 if (ImGui::MenuItem(GetModSourceFullName(ms))) {
-                    AddModulationRoute(ms, cleanBuf, 0.25f);
+                    AddModulationRoute(ms, scopedKey, 0.25f);
                 }
             }
             if (GetParamModEval(p_val) != nullptr) {
                 ImGui::Separator();
                 if (ImGui::MenuItem(Tr("연결된 모듈레이션 모두 해제", "Unlink All Modulators"))) {
-                    RemoveModulationRoutesForTarget(cleanBuf);
+                    RemoveModulationRoutesForTarget(scopedKey);
                 }
             }
             ImGui::EndMenu();
@@ -1156,14 +1238,14 @@ inline bool DrawStudioKnob(const char* label, float* p_value, float v_min, float
     ImGuiIO& io = ImGui::GetIO();
     ImGui::PushID(label);
 
-    std::string disp_label(label);
-    size_t hash_pos = disp_label.find("##");
-    if (hash_pos != std::string::npos) disp_label = disp_label.substr(0, hash_pos);
+    const char* dispBegin = label ? label : "";
+    const char* dispEnd = ImGui::FindRenderedTextEnd(dispBegin);
+    bool hasDispLabel = (dispEnd > dispBegin);
 
     ImVec2 pos = ImGui::GetCursorScreenPos();
     float total_w = std::max(box_w, (radius + 4.0f) * 2.0f);
     ImVec2 center = ImVec2(pos.x + total_w * 0.5f, pos.y + radius + 4.0f);
-    float total_h = disp_label.empty() ? (radius * 2.0f + 6.0f) : (radius * 2.0f + 22.0f);
+    float total_h = !hasDispLabel ? (radius * 2.0f + 6.0f) : (radius * 2.0f + 22.0f);
 
     ImGui::InvisibleButton("##knob", ImVec2(total_w, total_h));
     bool value_changed = false;
@@ -1210,19 +1292,26 @@ inline bool DrawStudioKnob(const char* label, float* p_value, float v_min, float
     ImVec2 ind_out = ImVec2(center.x + std::cos(angle) * (radius - 2.2f), center.y + std::sin(angle) * (radius - 2.2f));
     draw->AddLine(ind_in, ind_out, is_hovered || is_active ? arc_color : T.textPrimary, 2.0f);
 
-    if (!disp_label.empty()) {
-        ImVec2 text_sz = ImGui::CalcTextSize(disp_label.c_str());
-        draw->AddText(ImVec2(center.x - text_sz.x * 0.5f, pos.y + radius * 2.0f + 5.0f), T.textSecondary, disp_label.c_str());
+    if (hasDispLabel) {
+        ImVec2 text_sz = ImGui::CalcTextSize(dispBegin, dispEnd);
+        draw->AddText(ImVec2(center.x - text_sz.x * 0.5f, pos.y + radius * 2.0f + 5.0f), T.textSecondary, dispBegin, dispEnd);
     }
 
     if ((is_hovered || is_active) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         char val_buf[128];
         snprintf(val_buf, sizeof(val_buf), unit_fmt, *p_value);
+        int dispLen = hasDispLabel ? (int)(dispEnd - dispBegin) : 0;
         ImGui::BeginTooltip();
-        ImGui::Text("%s: %s (Right-Click: Automation / Alt+Click: Reset)", disp_label.empty() ? "Value" : disp_label.c_str(), val_buf);
+        if (hasDispLabel) ImGui::Text("%.*s: %s (Right-Click: Automation / Alt+Click: Reset)", dispLen, dispBegin, val_buf);
+        else ImGui::Text("Value: %s (Right-Click: Automation / Alt+Click: Reset)", val_buf);
         if (hint_desc) ImGui::TextDisabled("%s", hint_desc);
         ImGui::EndTooltip();
-        if (hint_desc) g_HoverHintText = std::string(disp_label.empty() ? "Knob" : disp_label) + " [" + val_buf + "] - " + hint_desc;
+        if (hint_desc) {
+            char hintBuf[256];
+            snprintf(hintBuf, sizeof(hintBuf), "%.*s [%s] - %s",
+                hasDispLabel ? dispLen : 4, hasDispLabel ? dispBegin : "Knob", val_buf, hint_desc);
+            g_HoverHintText = hintBuf;
+        }
     }
 
     ImGui::PopID();
@@ -1314,7 +1403,7 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
             DeleteSelectedTimelineClips();
         }
         else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
-            u_snap_enabled = !u_snap_enabled;
+            SetTimelineSnapEnabled(!u_snap_enabled);
         }
         if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_D, false) && hasSelection) {
             float curSplitSec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
@@ -1428,7 +1517,10 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
 
     if (canFitOnSameToolbarLine(396.0f, 12.0f)) ImGui::SameLine(0, 12.0f);
     ImGui::SetNextItemWidth(106.0f);
-    ImGui::Combo("##GridTimebase", &u_timeline_grid_mode, "BPM (Bars)\0Time & FPS\0\0");
+    if (ImGui::Combo("##GridTimebase", &u_timeline_grid_mode, "BPM (Bars)\0Time & FPS\0\0")) {
+        OnTimelineGridModeChanged();
+        RecordUndoHistoryIfChanged();
+    }
     SetHoverHint("Timeline Grid Mode: Switch between musical BPM (Bars/Beats/Steps) or Time & Frames.");
 
     ImGui::SameLine(0, 6.0f);
@@ -1439,15 +1531,38 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
     AttachControlContextMenu("Tempo BPM", &u_bpm, 30.0f, 300.0f, 128.0f, "%.1f BPM");
 
     ImGui::SameLine(0, 12.0f);
-    if (DrawStudioButton(u_snap_enabled ? "SNAP: ON##SnapBtn" : "SNAP: OFF##SnapBtn", u_snap_enabled, ImVec2(78, 26), BTN_STATE, "Toggle Grid Snap [Backspace]. Hold [Alt] while dragging to temporarily bypass snap.")) {
-        u_snap_enabled = !u_snap_enabled;
+    if (DrawStudioButton(u_snap_enabled ? "SNAP: ON##SnapBtn" : "SNAP: OFF##SnapBtn", u_snap_enabled, ImVec2(82, 26), BTN_STATE, "Toggle Grid Snap [Backspace]. Hold [Alt] while dragging to temporarily bypass snap.")) {
+        SetTimelineSnapEnabled(!u_snap_enabled);
+        RecordUndoHistoryIfChanged();
     }
     ImGui::SameLine(0, 5.0f);
-    ImGui::SetNextItemWidth(96.0f);
-    const char* snap_items[] = { "None", "Line", "Cell", "1/6 Beat", "1/4 Beat", "1/3 Beat", "1/2 Beat", "Beat", "Bar", "1/4 Step", "1/2 Step", "Step", "1 Frame", "0.1 Sec", "1.0 Sec" };
-    u_snap_mode_idx = std::clamp(u_snap_mode_idx, 0, (int)IM_ARRAYSIZE(snap_items) - 1);
-    ImGui::Combo("##SnapMode", &u_snap_mode_idx, snap_items, IM_ARRAYSIZE(snap_items));
-    SetHoverHint("Snap Interval: Exact quantization grid for Playhead, Clips, Automation, and Loop Region. Select None or hold Alt for free movement.");
+    ImGui::SetNextItemWidth(100.0f);
+    {
+        // 타임베이스별 Snap 단위 필터링 + None <-> SNAP ON/OFF 자동 양방향 동기화
+        if (!u_snap_enabled && u_snap_mode_idx != 0) u_snap_mode_idx = 0;
+        else if (u_snap_enabled && (u_snap_mode_idx == 0 || !IsSnapModeValidForGrid(u_snap_mode_idx, u_timeline_grid_mode))) {
+            u_snap_mode_idx = GetDefaultSnapModeForGrid(u_timeline_grid_mode);
+        }
+
+        static const int kBpmSnapIds[] = { 0, 1, 2, 9, 10, 11, 3, 4, 5, 6, 7, 8 };
+        static const char* kBpmSnapNames[] = { "None", "Line", "Cell", "1/4 Step", "1/2 Step", "Step", "1/6 Beat", "1/4 Beat", "1/3 Beat", "1/2 Beat", "Beat", "Bar" };
+        static const int kTimeSnapIds[] = { 0, 1, 2, 12, 13, 14 };
+        static const char* kTimeSnapNames[] = { "None", "Line", "Cell", "1 Frame", "0.1 Sec", "1.0 Sec" };
+
+        const int* ids = (u_timeline_grid_mode == 0) ? kBpmSnapIds : kTimeSnapIds;
+        const char* const* names = (u_timeline_grid_mode == 0) ? kBpmSnapNames : kTimeSnapNames;
+        int optCount = (u_timeline_grid_mode == 0) ? (int)IM_ARRAYSIZE(kBpmSnapIds) : (int)IM_ARRAYSIZE(kTimeSnapIds);
+
+        int localIdx = 0;
+        for (int k = 0; k < optCount; ++k) {
+            if (ids[k] == u_snap_mode_idx) { localIdx = k; break; }
+        }
+        if (ImGui::Combo("##SnapMode", &localIdx, names, optCount)) {
+            SetTimelineSnapMode(ids[std::clamp(localIdx, 0, optCount - 1)]);
+            RecordUndoHistoryIfChanged();
+        }
+    }
+    SetHoverHint("Snap Interval: Timebase-filtered quantization grid for Playhead, Clips, Automation, and Loop Region. Selecting None switches SNAP OFF.");
 
     float current_time_sec = (float)((double)timeline_pos.load(std::memory_order_relaxed) / (double)std::max(1, audioSampleRate.load(std::memory_order_relaxed)));
     char timeReadoutBuf[64];
@@ -2730,7 +2845,15 @@ inline void DrawTimelineWindow(int window_width, int window_height) {
                 ImVec2(std::min(c_max.x, l_max.x), std::min(c_max.y, tracks_clip_max.y)),
                 true
             );
-            draw->AddText(ImVec2(c_min.x + 6.0f, c_min.y + 1.0f), T.clipTitleText, clip.name.c_str());
+            if (clip.clipType == CLIP_AUTOMATION && clip.linkedLayerId > 0) {
+                char dynTitleBuf[192];
+                std::string dynDisp = FormatScopedParamDisplayName(clip.targetParamName);
+                snprintf(dynTitleBuf, sizeof(dynTitleBuf), "%s (Auto)", dynDisp.c_str());
+                draw->AddText(ImVec2(c_min.x + 6.0f, c_min.y + 1.0f), T.clipTitleText, dynTitleBuf);
+            }
+            else {
+                draw->AddText(ImVec2(c_min.x + 6.0f, c_min.y + 1.0f), T.clipTitleText, clip.name.c_str());
+            }
 
             float body_top = c_min.y + ch_bar + 2.0f;
             float body_bot = c_max.y - 2.0f;
@@ -4600,17 +4723,17 @@ inline void DrawInspectorBaseFormSection() {
         bool gridDimChanged = false;
         if (ImGui::SliderInt(Tr("분할 X (Particles X)##FormPx", "Particles X##FormPx"), &u_form_particles_x, 1, 500)) gridDimChanged = true;
         DrawGlossySliderGrabInt(Tr("분할 X (Particles X)##FormPx", "Particles X##FormPx"), u_form_particles_x, 1, 500, "%d");
-        if (HandleAltClickResetInt(&u_form_particles_x, 300)) gridDimChanged = true;
+        if (HandleAltClickResetInt(&u_form_particles_x, 100)) gridDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
 
         if (ImGui::SliderInt(Tr("분할 Y (Particles Y)##FormPy", "Particles Y##FormPy"), &u_form_particles_y, 1, 500)) gridDimChanged = true;
         DrawGlossySliderGrabInt(Tr("분할 Y (Particles Y)##FormPy", "Particles Y##FormPy"), u_form_particles_y, 1, 500, "%d");
-        if (HandleAltClickResetInt(&u_form_particles_y, 300)) gridDimChanged = true;
+        if (HandleAltClickResetInt(&u_form_particles_y, 100)) gridDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
 
         if (ImGui::SliderInt(Tr("분할 Z (Particles Z)##FormPz", "Particles Z##FormPz"), &u_form_particles_z, 1, 120)) gridDimChanged = true;
         DrawGlossySliderGrabInt(Tr("분할 Z (Particles Z)##FormPz", "Particles Z##FormPz"), u_form_particles_z, 1, 120, "%d");
-        if (HandleAltClickResetInt(&u_form_particles_z, 1)) gridDimChanged = true;
+        if (HandleAltClickResetInt(&u_form_particles_z, 3)) gridDimChanged = true;
         if (ImGui::IsItemDeactivatedAfterEdit()) RecordUndoHistoryIfChanged();
 
         if (gridDimChanged) {
@@ -4680,7 +4803,7 @@ inline void DrawInspectorBaseFormSection() {
                 Tr("로드된 모델:", "Loaded Model:"), GetShortFileName(u_obj_file_path).c_str(), g_ObjVertexCount);
         }
         else {
-            ImGui::TextColored(ColU32ToVec4(T.semState), "%s",
+            DrawWrappedHintText(T.semState,
                 Tr("* .obj 파일을 불러오거나 창에 드래그 앤 드롭하세요 (미로드 시 격자 폴백).",
                    "* Load an .obj file or drag-and-drop it onto the window (falls back to Box Grid until loaded)."));
         }
@@ -4743,7 +4866,7 @@ inline void DrawInspectorParticleSection() {
     }
 
     ImGui::Spacing();
-    SliderFloatAuto("Particle Size", &u_pt_size, 0.5f, 40.0f, 1.8f, "%.2f px",
+    SliderFloatAuto("Particle Size", &u_pt_size, 0.5f, 40.0f, 2.0f, "%.2f px",
         Tr("파티클 기본 크기 (Star/Cloudlet/Polygon/Sprite/3D 카드에는 4~20px 이상 권장, 우클릭 오토메이션 / Alt+클릭 리셋).",
            "Base particle diameter (4-20+ px recommended for Star, Cloudlet, Polygon, Sprite, and 3D Textured Polygon)."));
     if (u_particle_type != PARTICLE_TEXTURED_POLYGON_3D) {
@@ -5105,7 +5228,7 @@ inline void DrawInspectorLayerMapsSection() {
                 RecordUndoHistoryIfChanged();
             }
         }
-        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+        DrawWrappedHintText(T.textSecondary,
             Tr("* 선택한 Pre-Comp의 실시간 오프스크린 출력이 이 슬롯에 연결된 모든 채널로 직접 공급됩니다.",
                "* Live offscreen output of the selected Pre-Comp feeds all channels assigned to this slot."));
     }
@@ -5452,7 +5575,7 @@ inline void DrawInspectorMotionBlurSection() {
         SetHoverHint(Tr("모션 블러 품질 샘플 수 (2~8). 높을수록 부드럽고 정밀한 잔상이 생성됩니다.",
             "Motion blur quality tap count (2 to 8). Higher values produce smoother velocity trails."));
     }
-    ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+    DrawWrappedHintText(T.textSecondary,
         Tr("* 비활성 시 기존 초고속 포인트 경로가 유지되며 활성 레이어별로 독립 설정됩니다.",
            "* Configured per active Form Layer; zero GPU overhead when disabled."));
     EndInspectorDepthSection(sec);
@@ -6068,62 +6191,82 @@ inline void DrawInspectorFormLayersBar() {
     bool canMoveUp = (active_form_layer_idx + 1 < (int)g_FormLayers.size());
     bool canMoveDown = (active_form_layer_idx > 0);
 
-    // 1행: 레이어 타입별 생성 고정 크기 버튼 (+ Form / + Media / + Solid / + Null / + Adj / + PreC)
-    float flRowRightX = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
-    if (DrawStudioButton("+ Form##AddFormL", false, ImVec2(62.0f, 24.0f), BTN_TRANSPORT,
+    // 1행: 레이어 타입별 생성 버튼 (+ Form / + Media / + Solid / + Null / + Adj / + PreC) — 폭에 따라 1줄 또는 균등 2줄(3+3) 자동 배치
+    float flAvailW = std::max(180.0f, ImGui::GetContentRegionAvail().x);
+    const float createGap = 5.0f;
+    bool createSingleRow = (flAvailW >= 425.0f);
+    float cBtnW = createSingleRow
+        ? std::floor((flAvailW - 36.0f - createGap * 6.0f) / 6.0f)
+        : std::floor((flAvailW - createGap * 2.0f) / 3.0f);
+    cBtnW = std::max(52.0f, cBtnW);
+
+    if (DrawStudioButton("+ Form##AddFormL", false, ImVec2(cBtnW, 24.0f), BTN_TRANSPORT,
         Tr("새 3D 파티클 Form 레이어를 스택 상단에 추가합니다.", "Add a new 3D particle Form Layer to the stack."), canAdd)) {
         AddNewSceneLayer(LAYER_FORM);
     }
-    ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton("+ Media##AddMediaL", false, ImVec2(66.0f, 24.0f), BTN_TRANSPORT,
+    ImGui::SameLine(0, createGap);
+    if (DrawStudioButton("+ Media##AddMediaL", false, ImVec2(cBtnW, 24.0f), BTN_TRANSPORT,
         Tr("새 독립 3D 이미지/비디오 미디어 레이어(LAYER_MEDIA)를 추가하고 타임라인에 배치합니다.", "Import an image or video as an independent 3D Media Layer synced to the Timeline."), canAdd && !isDialogOpen)) {
         g_TargetTrackForNewMedia = -1;
         RequestOpenFileAsync(14, "Visual Media (*.png;*.jpg;*.bmp;*.webp;*.mp4;*.mov;*.avi;*.mkv;*.webm)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.mp4;*.avi;*.mov;*.mkv;*.webm\0All Files (*.*)\0*.*\0");
     }
-    if (flRowRightX - ImGui::GetItemRectMax().x >= 68.0f) ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton("+ Solid##AddSolidL", false, ImVec2(62.0f, 24.0f), BTN_ACTION,
+    ImGui::SameLine(0, createGap);
+    if (DrawStudioButton("+ Solid##AddSolidL", false, ImVec2(createSingleRow ? cBtnW : std::max(cBtnW, flAvailW - (cBtnW + createGap) * 2.0f), 24.0f), BTN_ACTION,
         Tr("새 3D 단색/그라데이션 평면(Solid) 레이어를 추가합니다.", "Add a new 3D Solid / Gradient plane layer."), canAdd)) {
         AddNewSceneLayer(LAYER_SOLID);
     }
-    if (flRowRightX - ImGui::GetItemRectMax().x >= 62.0f) ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton("+ Null##AddNullL", false, ImVec2(56.0f, 24.0f), BTN_STATE,
+    if (createSingleRow) ImGui::SameLine(0, createGap);
+    if (DrawStudioButton("+ Null##AddNullL", false, ImVec2(cBtnW, 24.0f), BTN_STATE,
         Tr("여러 레이어나 3D 카메라를 묶어 제어하는 비렌더링 3D Null Object를 추가합니다.", "Add a non-rendered 3D Null Object controller for parenting layers or camera."), canAdd)) {
         AddNewSceneLayer(LAYER_NULL);
     }
-    if (flRowRightX - ImGui::GetItemRectMax().x >= 58.0f) ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton("+ Adj##AddAdjL", false, ImVec2(52.0f, 24.0f), BTN_TOOL,
+    ImGui::SameLine(0, createGap);
+    if (DrawStudioButton("+ Adj##AddAdjL", false, ImVec2(cBtnW, 24.0f), BTN_TOOL,
         Tr("아래쪽 모든 레이어에 색상·노출·글로우 후처리를 일괄 적용하는 Adjustment Layer를 추가합니다.", "Add an Adjustment Layer that applies post-processing to all layers below it."), canAdd)) {
         AddNewSceneLayer(LAYER_ADJUSTMENT);
     }
-    if (flRowRightX - ImGui::GetItemRectMax().x >= 64.0f) ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton("+ PreC##AddPreCompL", false, ImVec2(58.0f, 24.0f), BTN_ACTION,
+    ImGui::SameLine(0, createGap);
+    if (DrawStudioButton("+ PreC##AddPreCompL", false, ImVec2(createSingleRow ? cBtnW : std::max(cBtnW, flAvailW - (cBtnW + createGap) * 2.0f), 24.0f), BTN_ACTION,
         Tr("중첩 Pre-Composition을 3D 평면 레이어로 배치합니다 (없으면 Pre-Comp 자동 생성).", "Insert a nested Pre-Composition as a 3D compositing layer."), canAdd)) {
         AddNewSceneLayer(LAYER_PRECOMP);
     }
-    if (flRowRightX - ImGui::GetItemRectMax().x >= 38.0f) ImGui::SameLine(0, 8.0f);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%d/%d", (int)g_FormLayers.size(), MAX_FORM_LAYERS);
+    if (createSingleRow) {
+        ImGui::SameLine(0, 6.0f);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%d/%d", (int)g_FormLayers.size(), MAX_FORM_LAYERS);
+    }
 
     ImGui::Dummy(ImVec2(0.0f, 2.0f));
-    // 2행: 순서 이동(Up/Down) / 복제 / 삭제 고정 크기 버튼
-    if (DrawStudioButton(Tr("위로##MoveUpL", "Up##MoveUpL"), false, ImVec2(60.0f, 23.0f), BTN_ACTION,
+    // 2행: 순서 이동(Up/Down) / 복제 / 삭제 고정 크기 버튼 + (2줄 배치 시 레이어 카운트 우측 정렬)
+    if (DrawStudioButton(Tr("위로##MoveUpL", "Up##MoveUpL"), false, ImVec2(58.0f, 23.0f), BTN_ACTION,
         Tr("선택 레이어를 합성 스택 위쪽(나중에 렌더링)으로 이동합니다.", "Move selected layer higher in the compositing stack."), canMoveUp)) {
         MoveActiveFormLayer(+1);
     }
     ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton(Tr("아래로##MoveDnL", "Down##MoveDnL"), false, ImVec2(66.0f, 23.0f), BTN_ACTION,
+    if (DrawStudioButton(Tr("아래로##MoveDnL", "Down##MoveDnL"), false, ImVec2(64.0f, 23.0f), BTN_ACTION,
         Tr("선택 레이어를 합성 스택 아래쪽(먼저 렌더링)으로 이동합니다.", "Move selected layer lower in the compositing stack."), canMoveDown)) {
         MoveActiveFormLayer(-1);
     }
     ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton(Tr("복제##DupFormLayer", "Dup##DupFormLayer"), false, ImVec2(62.0f, 23.0f), BTN_ACTION,
+    if (DrawStudioButton(Tr("복제##DupFormLayer", "Dup##DupFormLayer"), false, ImVec2(58.0f, 23.0f), BTN_ACTION,
         Tr("현재 선택된 레이어의 모든 설정을 복제해 새 레이어로 생성합니다.", "Duplicate the currently selected layer."), canAdd)) {
         DuplicateActiveFormLayer();
     }
     ImGui::SameLine(0, 5.0f);
-    if (DrawStudioButton(Tr("삭제##DelFormLayer", "Delete##DelFormLayer"), false, ImVec2(64.0f, 23.0f), BTN_DANGER,
+    if (DrawStudioButton(Tr("삭제##DelFormLayer", "Delete##DelFormLayer"), false, ImVec2(62.0f, 23.0f), BTN_DANGER,
         Tr("현재 선택된 레이어를 삭제합니다 (자식 레이어의 Parent 연결은 자동 해제, 최소 1개 유지).", "Delete the selected layer (unparents children safely; minimum 1 layer kept)."), canDel)) {
         DeleteActiveFormLayer();
+    }
+    if (!createSingleRow) {
+        char cntBuf[24];
+        snprintf(cntBuf, sizeof(cntBuf), "%d/%d", (int)g_FormLayers.size(), MAX_FORM_LAYERS);
+        float cntW = ImGui::CalcTextSize(cntBuf).x;
+        float rightAvail = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - ImGui::GetItemRectMax().x;
+        if (rightAvail >= cntW + 8.0f) {
+            ImGui::SameLine(0, std::max(8.0f, rightAvail - cntW - 2.0f));
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s", cntBuf);
     }
 
     ImGui::Spacing();
@@ -6136,6 +6279,8 @@ inline void DrawInspectorFormLayersBar() {
         FormLayer& L = g_FormLayers[i];
         bool isActive = (i == active_form_layer_idx);
         int lType = std::clamp(L.layerType, 0, 5);
+        float rowAvailW = std::max(180.0f, ImGui::GetContentRegionAvail().x);
+        float rowTopY = ImGui::GetCursorScreenPos().y;
 
         // 눈(Visible) 토글 버튼 (고정 크기)
         if (DrawStudioButton(L.visible ? "O##VisEye" : "-##VisEye", L.visible, ImVec2(26.0f, 24.0f),
@@ -6151,8 +6296,14 @@ inline void DrawInspectorFormLayersBar() {
             : ((lType == LAYER_NULL) ? T.semState
             : ((lType == LAYER_PRECOMP) ? T.clipAutoCurve
             : ((lType == LAYER_MEDIA) ? T.modOverlay : T.semPlay))));
+        float typeBadgeW = ImGui::CalcTextSize(typeShort[lType]).x + 22.0f;
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowTopY + 2.0f));
         DrawGlassStatusBadge(typeShort[lType], typeCol, T.controlBg, T.border);
         ImGui::SameLine(0, 4.0f);
+
+        const char* rightBadgeTxt = (lType == LAYER_NULL) ? "3D"
+            : ((lType == LAYER_ADJUSTMENT) ? "FX" : blendShort[std::clamp(L.blendMode, 0, 3)]);
+        float rightBadgeW = ImGui::CalcTextSize(rightBadgeTxt).x + 22.0f;
 
         int pIdx = FindSceneLayerIndexById(L.parentLayerId);
         std::string dispName = std::to_string(i + 1) + ". " + L.name;
@@ -6171,16 +6322,20 @@ inline void DrawInspectorFormLayersBar() {
                 }
             }
         }
-        float extraBtnW = (lType != LAYER_NULL && !hasTlClip) ? 34.0f : 0.0f;
-        float nameBtnW = std::max(100.0f, ImGui::GetContentRegionAvail().x - 48.0f - extraBtnW);
+        float extraBtnW = (lType != LAYER_NULL && !hasTlClip) ? (3.0f + 31.0f) : 0.0f;
+        // 우측 배지가 스크롤바/카드 경계에 절대 잘리지 않도록 실제 폭 합계를 정확히 차감
+        float fixedUsedW = 26.0f + 4.0f + typeBadgeW + 4.0f + extraBtnW + 4.0f + rightBadgeW + 2.0f;
+        float nameBtnW = std::max(56.0f, rowAvailW - fixedUsedW);
         char lblBuf[240];
         snprintf(lblBuf, sizeof(lblBuf), "%s##SelFL", dispName.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowTopY));
         if (DrawStudioButton(lblBuf, isActive, ImVec2(nameBtnW, 24.0f), isActive ? BTN_ACTION : BTN_TOOL,
             Tr("클릭해 이 씬 레이어를 편집 대상으로 선택합니다.", "Click to select this scene layer for editing."))) {
             if (!isActive) SelectFormLayer(i);
         }
         if (lType != LAYER_NULL && !hasTlClip) {
             ImGui::SameLine(0, 3.0f);
+            ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowTopY));
             if (DrawStudioButton("+TL##AddLayerTlClip", false, ImVec2(31.0f, 24.0f), BTN_TRANSPORT,
                 Tr("이 씬 레이어의 등장 구간 클립(1칸)을 타임라인에 배치합니다.", "Place a 1-cell timeline timing clip for this scene layer."))) {
                 CreateLayerClipOnTimeline(L, curCompId, -1, false);
@@ -6189,6 +6344,7 @@ inline void DrawInspectorFormLayersBar() {
             }
         }
         ImGui::SameLine(0, 4.0f);
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowTopY + 2.0f));
         if (lType == LAYER_NULL) {
             DrawGlassStatusBadge("3D", T.textSecondary, T.controlBg, T.border);
         }
@@ -6196,9 +6352,11 @@ inline void DrawInspectorFormLayersBar() {
             DrawGlassStatusBadge("FX", T.semPlay, T.controlBg, T.border);
         }
         else {
-            DrawGlassStatusBadge(blendShort[std::clamp(L.blendMode, 0, 3)],
+            DrawGlassStatusBadge(rightBadgeTxt,
                 isActive ? T.accent : T.textSecondary, T.controlBg, T.border);
         }
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + ImGui::GetCursorPosX(), rowTopY + 24.0f));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
         ImGui::PopID();
     }
 
@@ -6347,7 +6505,7 @@ inline void DrawInspectorFormLayersBar() {
             Tr("3D Null 컨트롤러 — 연결된 자식:", "3D Null Controller — Attached children:"),
             childCnt, Tr("개 레이어", "layer(s)"),
             camAttached ? Tr(" + 3D 카메라", " + 3D Camera") : "");
-        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+        DrawWrappedHintText(T.textSecondary,
             Tr("화면에 렌더링되지 않으며, 뷰포트 기즈모 [W/E/R] 또는 Layer Transform으로 모든 자식·카메라를 함께 제어합니다.",
                "Not rendered directly. Move/Rotate/Scale this Null via Viewport Gizmo [W/E/R] or Layer Transform to drive children & Camera."));
     }
@@ -6854,7 +7012,7 @@ inline void DrawInspectorCameraSection() {
     SliderFloatAuto("DOF Blur Scale", &u_cam_dof_blur_scale, 0.1f, 4.0f, 1.0f, "%.2f x",
         Tr("CoC 보케 확산 배율 조절.", "Circle of Confusion bokeh expansion scale multiplier."));
 
-    ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+    DrawWrappedHintText(T.textSecondary,
         Tr("뷰포트 조작: Alt+좌드래그 Orbit · Alt+중간/Shift+좌 Pan · Alt+우/휠 Dolly",
            "Viewport: Alt+LMB Orbit · Alt+MMB/Shift+LMB Pan · Alt+RMB/Wheel Dolly"));
     EndInspectorDepthSection(sec);
@@ -7615,9 +7773,10 @@ inline void DrawModulationMatrixContents() {
     ImGui::SetNextItemWidth(74.0f);
     ImGui::Combo("##QuickModSrc", &addSrcIdx, srcNames, MOD_SOURCE_COUNT);
     ImGui::SameLine(0, 5.0f);
+    ImGui::AlignTextToFramePadding();
     ImGui::Text("->");
     ImGui::SameLine(0, 5.0f);
-    ImGui::SetNextItemWidth(std::max(110.0f, ImGui::GetContentRegionAvail().x - 94.0f));
+    ImGui::SetNextItemWidth(std::max(100.0f, ImGui::GetContentRegionAvail().x - 84.0f));
     if (g_AutomatableParams.empty()) {
         ImGui::TextDisabled("%s", Tr("(파라미터 없음)", "(No params)"));
     }
@@ -7641,7 +7800,7 @@ inline void DrawModulationMatrixContents() {
 
     // 2) Modulation Matrix 활성 라우팅 테이블
     if (g_ModulationRoutes.empty()) {
-        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+        DrawWrappedHintText(T.textSecondary,
             Tr("활성 라우팅이 없습니다. 상단 오디오 모듈레이터 배지를 슬라이더 위로 드래그하거나 슬라이더 우클릭 -> Link Modulator로 연결하세요.",
                "No active routes. Drag an Audio Modulator pill onto any slider/knob, or right-click a parameter -> Link Modulator."));
         return;
@@ -7672,7 +7831,8 @@ inline void DrawModulationMatrixContents() {
 
             ImGui::TableSetColumnIndex(1);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(mr.targetParamId.c_str());
+            std::string mrDisp = FormatScopedParamDisplayName(mr.targetParamId);
+            ImGui::TextUnformatted(mrDisp.c_str());
 
             ImGui::TableSetColumnIndex(2);
             ImGui::SetNextItemWidth(-1.0f);
@@ -7764,7 +7924,7 @@ inline void DrawInspectorEffectControlsSection() {
     if (!sec.open) return;
 
     if (activeL.layerType == LAYER_NULL) {
-        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+        DrawWrappedHintText(T.textSecondary,
             Tr("Null Object는 3D 변환 컨트롤러이므로 픽셀 이펙트 스택을 적용하지 않습니다.",
                "Null Object is a 3D transform controller and does not render pixel effects."));
         EndInspectorDepthSection(sec);
@@ -7841,7 +8001,7 @@ inline void DrawInspectorEffectControlsSection() {
     }
 
     if (activeL.effects.empty()) {
-        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+        DrawWrappedHintText(T.textSecondary,
             Tr("적용된 이펙트가 없습니다 (Zero-Overhead 패스스루). '+ 이펙트 추가'로 스택을 구성하세요.",
                "No effects added (zero-overhead passthrough). Click '+ Add Effect' to build a stack."));
         EndInspectorDepthSection(sec);
@@ -8170,7 +8330,7 @@ inline void DrawInspectorExpressionsSection() {
     }
 
     if (g_ParamExpressions.empty()) {
-        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+        DrawWrappedHintText(T.textSecondary,
             Tr("활성 표현식이 없습니다. 아무 슬라이더에서 우클릭 -> Edit Expression으로 연결하세요.",
                "No expressions yet. Right-click any slider/knob -> Edit Expression (fx) to bind one."));
         EndInspectorDepthSection(sec);
@@ -8193,11 +8353,12 @@ inline void DrawInspectorExpressionsSection() {
             OpenExpressionEditorForParam(ex.paramName);
         }
         ImGui::SameLine(0, 5.0f);
+        std::string exDisp = FormatScopedParamDisplayName(ex.paramName);
         if (!ex.valid) {
-            ImGui::TextColored(ColU32ToVec4(T.semStopMute), "[ERR] %s", ex.paramName.c_str());
+            ImGui::TextColored(ColU32ToVec4(T.semStopMute), "[ERR] %s", exDisp.c_str());
         }
         else {
-            ImGui::TextColored(ColU32ToVec4(T.textPrimary), "%s", ex.paramName.c_str());
+            ImGui::TextColored(ColU32ToVec4(T.textPrimary), "%s", exDisp.c_str());
         }
         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetContentRegionMax().x - 24.0f));
         if (DrawStudioButton("X##ExDel", false, ImVec2(22.0f, 20.0f), BTN_DANGER)) {
@@ -8233,14 +8394,18 @@ inline void DrawExpressionEditorWindow(int window_width, int window_height) {
     }
 
     // 상단 대상 파라미터 선택 & 상태 표시
+    ImGui::AlignTextToFramePadding();
     ImGui::Text("%s", Tr("대상 파라미터:", "Target Parameter:"));
     ImGui::SameLine(0, 6.0f);
-    ImGui::SetNextItemWidth(220.0f);
-    if (ImGui::BeginCombo("##ExprTargetCombo", g_ActiveExprParamName.empty() ? "(Select...)" : g_ActiveExprParamName.c_str())) {
+    ImGui::SetNextItemWidth(std::max(140.0f, std::min(240.0f, ImGui::GetContentRegionAvail().x - 156.0f)));
+    std::string activeExprDisp = g_ActiveExprParamName.empty() ? "(Select...)" : FormatScopedParamDisplayName(g_ActiveExprParamName);
+    if (ImGui::BeginCombo("##ExprTargetCombo", activeExprDisp.c_str())) {
         for (const auto& p : g_AutomatableParams) {
-            bool sel = (p.name == g_ActiveExprParamName);
-            if (ImGui::Selectable(p.name.c_str(), sel)) {
-                OpenExpressionEditorForParam(p.name);
+            std::string candKey = MakeScopedParamKey(p.name, GetActiveLayerIdSafe());
+            std::string candDisp = FormatScopedParamDisplayName(candKey);
+            bool sel = (candKey == g_ActiveExprParamName || p.name == g_ActiveExprParamName);
+            if (ImGui::Selectable(candDisp.c_str(), sel)) {
+                OpenExpressionEditorForParam(candKey);
             }
             if (sel) ImGui::SetItemDefaultFocus();
         }
@@ -8317,7 +8482,7 @@ inline void DrawExpressionEditorWindow(int window_width, int window_height) {
         ImGui::TextWrapped("sin(x), cos(x), tan(x), abs(x), min(a,b), max(a,b), clamp(x,lo,hi), lerp(a,b,t), smoothstep(e0,e1,x), pow(a,b), floor(x), fract(x), sqrt(x), noise(x), wiggle(freq, amp)");
     }
     else {
-        ImGui::TextColored(ColU32ToVec4(T.textSecondary), "%s",
+        DrawWrappedHintText(T.textSecondary,
             Tr("편집할 파라미터를 선택하거나 슬라이더 우클릭 -> Edit Expression을 선택하세요.",
                "Select a target parameter above or right-click any slider -> Edit Expression."));
     }

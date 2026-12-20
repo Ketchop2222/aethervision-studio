@@ -116,9 +116,9 @@ inline int u_base_form_type = FORM_BOX_GRID;
 inline float u_form_size_x = 400.0f;
 inline float u_form_size_y = 400.0f;
 inline float u_form_size_z = 200.0f;
-inline int u_form_particles_x = 300;
-inline int u_form_particles_y = 300;
-inline int u_form_particles_z = 1;
+inline int u_form_particles_x = 100;
+inline int u_form_particles_y = 100;
+inline int u_form_particles_z = 3;
 inline float u_form_sphere_radius = 220.0f;
 inline float u_form_sphere_hollow = 1.0f;    // 0.0 = 속이 찬 볼륨 구체 ~ 1.0 = 표면 껍질
 inline float u_form_strings_density = 4.0f;  // 1.0 ~ 16.0 (스트링 축 방향 밀집도)
@@ -133,10 +133,10 @@ inline int& particles_z = u_form_particles_z;
 inline float& u_size_x = u_form_size_x;
 inline float& u_size_y = u_form_size_y;
 inline float& u_size_z = u_form_size_z;
-inline int g_SafeGridX = 300;
-inline int g_SafeGridY = 300;
-inline int g_SafeGridZ = 1;
-inline int total_particles = 300 * 300 * 1;
+inline int g_SafeGridX = 100;
+inline int g_SafeGridY = 100;
+inline int g_SafeGridZ = 3;
+inline int total_particles = 100 * 100 * 3;
 inline GLuint objVertexSSBO = 0;
 inline int g_ObjVertexCount = 0;
 inline std::vector<float> g_ObjNormalizedVerts;
@@ -415,7 +415,7 @@ inline void Reset3DCameraToDefault() {
 	u_cam_parent_layer_id = -1;
 }
 
-inline float u_pt_size = 1.8f;
+inline float u_pt_size = 2.0f;
 
 // ====================================================================================
 // --- 5단계: Particle Type 확장 및 입자 속성 고도화 (6종 타입 · 무작위 편차 · 커스텀 스프라이트) ---
@@ -505,7 +505,7 @@ inline QuickMapState g_QuickMap;
 inline float u_qmap_color_strength = 1.0f;      // 0.0 ~ 1.0 (오토메이션/모듈레이션 연동)
 
 inline int u_glow_rad = 35;
-inline float u_glow_int = 1.5f;
+inline float u_glow_int = 0.0f;
 inline float u_noise_scale = 0.006f;
 inline float u_flow_speed = 3.0f;
 inline float u_flow_x = 0.0f;
@@ -566,9 +566,9 @@ struct SphericalFieldSlot {
 inline SphericalFieldSlot g_SphericalFields[MAX_SPHERICAL_FIELDS];
 
 inline void ResetSphericalFieldsToDefault() {
-	g_SphericalFields[0] = { true,  0.0f,   0.0f, 0.0f, 290.0f, 1.0f, 150.0f };
-	g_SphericalFields[1] = { false, -180.0f, 0.0f, 0.0f, 180.0f, 1.0f, 100.0f };
-	g_SphericalFields[2] = { false,  180.0f, 0.0f, 0.0f, 180.0f, 1.0f, 100.0f };
+	g_SphericalFields[0] = { false,  0.0f,   0.0f, 0.0f, 290.0f,  1.0f, 150.0f };
+	g_SphericalFields[1] = { false, -180.0f, 0.0f, 0.0f, 180.0f,  1.0f, 100.0f };
+	g_SphericalFields[2] = { false,  180.0f, 0.0f, 0.0f, 180.0f,  1.0f, 100.0f };
 	g_SphericalFields[3] = { false,  0.0f,  180.0f, 0.0f, 180.0f, -1.0f, 100.0f };
 }
 
@@ -576,8 +576,8 @@ inline void ResetSphericalFieldsToDefault() {
 inline float& u_sph_radius = g_SphericalFields[0].radius;
 inline float& u_sph_feather = g_SphericalFields[0].feather;
 inline float u_frac_displace = 0.0f;
-inline float u_react_frac = 100.0f;
-inline float u_react_sph = 60.0f;
+inline float u_react_frac = 0.0f;
+inline float u_react_sph = 0.0f;
 
 // 1D FFT 스펙트럼 텍스처 기반 정밀 Audio React
 enum AudioSpectrumAxis {
@@ -1085,9 +1085,9 @@ struct FormLayer {
 	std::vector<LayerEffect> effects;
 	int   selectedEffectIdx = -1;
 
-	// Base Form
+	// Base Form (전문 3D 파티클 격자 표준 초기값)
 	int   baseFormType = FORM_BOX_GRID;
-	int   formParticlesX = 300, formParticlesY = 300, formParticlesZ = 1;
+	int   formParticlesX = 100, formParticlesY = 100, formParticlesZ = 3;
 	float formSizeX = 400.0f, formSizeY = 400.0f, formSizeZ = 200.0f;
 	float formSphereRadius = 220.0f;
 	float formSphereHollow = 1.0f;
@@ -1100,7 +1100,7 @@ struct FormLayer {
 	float objScale = 260.0f;
 
 	// Particle Type & Shape (+ 7단계 3D Textured Polygon 회전/조명)
-	float ptSize = 1.8f;
+	float ptSize = 2.0f;
 	float coreRatio = 0.5f;
 	int   particleType = PARTICLE_SPHERE;
 	float particleFeather = 0.5f;
@@ -1168,7 +1168,7 @@ struct FormLayer {
 	int   formGenerationMode = 0;
 	int   fractalType = 0;
 	float baseJitter = 0.0f;
-	float reactJitter = 15.0f;
+	float reactJitter = 0.0f;
 	float noiseScale = 0.006f;
 	float flowSpeed = 3.0f;
 	float flowX = 0.0f, flowY = -1.0f, flowZ = 0.0f;
@@ -1178,8 +1178,8 @@ struct FormLayer {
 	float fractalAffectOpacity = 0.0f;
 	int   fractalDispMode = FRAC_DISP_XYZ;
 	float fracDisplace = 0.0f;
-	float reactFrac = 100.0f;
-	float reactSph = 60.0f;
+	float reactFrac = 0.0f;
+	float reactSph = 0.0f;
 
 	// 8단계-A3: 속도 벡터 기반 모션 블러
 	bool  motionBlurEnabled = false;
@@ -1194,7 +1194,7 @@ struct FormLayer {
 	int   kaleidoMode = KALEIDO_OFF;
 	float kaleidoOffsetX = 0.0f, kaleidoOffsetY = 0.0f, kaleidoOffsetZ = 0.0f;
 	SphericalFieldSlot sphericalFields[MAX_SPHERICAL_FIELDS] = {
-		{ true,  0.0f,   0.0f, 0.0f, 290.0f,  1.0f, 150.0f },
+		{ false,  0.0f,   0.0f, 0.0f, 290.0f,  1.0f, 150.0f },
 		{ false, -180.0f, 0.0f, 0.0f, 180.0f,  1.0f, 100.0f },
 		{ false,  180.0f, 0.0f, 0.0f, 180.0f,  1.0f, 100.0f },
 		{ false,  0.0f,  180.0f, 0.0f, 180.0f, -1.0f, 100.0f }
@@ -1217,10 +1217,10 @@ struct FormLayer {
 	float fluidSpeed = 1.2f;
 	float fluidSwirl = 1.0f;
 
-	// Color & HSVA Audio React
-	float color[4] = { 0.55f, 1.0f, 0.15f, 1.0f };
-	float ptHue = 92.0f;
-	float ptSat = 85.0f;
+	// Color & HSVA Audio React (순수 흰색 #FFFFFF 기본값)
+	float color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	float ptHue = 0.0f;
+	float ptSat = 0.0f;
 	float ptVal = 100.0f;
 	float ptAlpha = 100.0f;
 	float reactHue = 0.0f, reactSat = 0.0f, reactVal = 0.0f, reactAlpha = 0.0f, reactGamma = 0.0f;
@@ -1289,10 +1289,10 @@ inline FormLayerGpuCache g_CompLayerGpu[MAX_COMPOSITIONS][MAX_FORM_LAYERS];
 
 inline int u_fractal_type = 0;
 
-// 파티클 컬러 (RGBA 및 개별 오토메이션 가능한 H, S, V, A)
-inline float u_color[4] = { 0.55f, 1.0f, 0.15f, 1.0f };
-inline float u_pt_hue = 92.0f;   // 0 ~ 360 deg
-inline float u_pt_sat = 85.0f;   // 0 ~ 100 %
+// 파티클 컬러 (RGBA 및 개별 오토메이션 가능한 H, S, V, A — 순수 흰색 기본값)
+inline float u_color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+inline float u_pt_hue = 0.0f;    // 0 ~ 360 deg
+inline float u_pt_sat = 0.0f;    // 0 ~ 100 %
 inline float u_pt_val = 100.0f;  // 0 ~ 100 %
 inline float u_pt_alpha = 100.0f;// 0 ~ 100 %
 
@@ -1326,6 +1326,8 @@ enum ModSource {
 struct ModulationRoute {
 	int         source = MOD_AUDIO_BASS;
 	std::string targetParamId = "";
+	int         targetCompId = -1;   // 레이어 종속 파라미터 소속 컴프 ID (-1 = 전역)
+	int         targetLayerId = -1;  // 레이어 종속 파라미터 대상 FormLayer::layerId (-1 = 전역)
 	float       amount = 0.25f;      // -1.0 ~ +1.0
 	bool        bipolar = false;
 	float       smoothing = 0.18f;   // 0.0 ~ 1.0
@@ -1334,6 +1336,8 @@ struct ModulationRoute {
 };
 
 struct ModParamEvalInfo {
+	std::string targetKey = "";
+	int    targetLayerId = -1;
 	float* ptr = nullptr;
 	float  baseVal = 0.0f;
 	float  effectiveVal = 0.0f;
@@ -1459,6 +1463,9 @@ struct ExprInstr {
 
 struct ParamExpression {
 	std::string paramName;
+	int targetCompId = -1;   // 레이어 종속 파라미터 소속 컴프 ID (-1 = 전역)
+	int targetLayerId = -1;  // 레이어 종속 파라미터 대상 FormLayer::layerId (-1 = 전역)
+	float* cachedGlobalPtr = nullptr; // O(1) 무할당 슬라이더 조회용 캐시 포인터 (직렬화 제외)
 	std::string code;
 	bool enabled = false;
 	bool valid = true;
@@ -1501,14 +1508,14 @@ inline const char* GetModSourceFullName(int src) {
 
 // 5개 Glow Architecture 모드 (1:Additive, 2:Screen, 3:Shadow Aura, 4:Classic White-Hot Rim, 5:3D Translucent Silk)
 inline int u_glow_mode = 5;
-inline float u_shadow_opacity = 0.75f;
+inline float u_shadow_opacity = 0.0f;
 inline float u_white_hot_mix = 1.0f;
 inline float u_chroma_shift = 5.5f;
 
 // Grid Generation 및 오디오 반응형 Jitter
 inline int u_form_generation_mode = 0;
 inline float u_base_jitter = 0.0f;
-inline float u_react_jitter = 15.0f;
+inline float u_react_jitter = 0.0f;
 
 inline bool isColorPicking = false;
 inline bool wait_for_release = false;
@@ -2172,7 +2179,45 @@ inline float u_bpm = 128.0f;
 inline int u_timeline_grid_mode = 0; // 0: BPM (Bars / Beats / Steps), 1: Time & Frames
 inline bool u_snap_enabled = true;
 // 0:None, 1:Line, 2:Cell, 3:1/6 Beat, 4:1/4 Beat, 5:1/3 Beat, 6:1/2 Beat, 7:Beat, 8:Bar, 9:1/4 Step, 10:1/2 Step, 11:Step, 12:1 Frame, 13:0.1 Sec, 14:1.0 Sec
-inline int u_snap_mode_idx = 7;
+inline int u_snap_mode_idx = 1; // 기본값: BPM 모드 Line
+
+inline bool IsSnapModeValidForGrid(int snapIdx, int gridMode) {
+	if (snapIdx == 0 || snapIdx == 1 || snapIdx == 2) return true; // None, Line, Cell
+	if (gridMode == 0) return (snapIdx >= 3 && snapIdx <= 11);     // BPM: Step / Beat / Bar
+	return (snapIdx >= 12 && snapIdx <= 14);                       // Time & FPS: 1 Frame / 0.1 Sec / 1.0 Sec
+}
+
+inline int GetDefaultSnapModeForGrid(int gridMode) {
+	return (gridMode == 0) ? 1 : 14; // BPM -> Line(1), Time & FPS -> 1.0 Sec(14)
+}
+
+inline void SetTimelineSnapEnabled(bool enable) {
+	u_snap_enabled = enable;
+	if (enable) {
+		if (u_snap_mode_idx == 0 || !IsSnapModeValidForGrid(u_snap_mode_idx, u_timeline_grid_mode)) {
+			u_snap_mode_idx = GetDefaultSnapModeForGrid(u_timeline_grid_mode);
+		}
+	}
+	else {
+		u_snap_mode_idx = 0; // SNAP: OFF 시 콤보도 None으로 일치
+	}
+}
+
+inline void SetTimelineSnapMode(int newSnapIdx) {
+	u_snap_mode_idx = std::clamp(newSnapIdx, 0, 14);
+	u_snap_enabled = (u_snap_mode_idx != 0);
+}
+
+inline void OnTimelineGridModeChanged() {
+	if (u_snap_enabled) {
+		if (u_snap_mode_idx == 0 || !IsSnapModeValidForGrid(u_snap_mode_idx, u_timeline_grid_mode)) {
+			u_snap_mode_idx = GetDefaultSnapModeForGrid(u_timeline_grid_mode);
+		}
+	}
+	else {
+		u_snap_mode_idx = 0;
+	}
+}
 // 0:Draw(P), 1:Paint(B), 2:Slice(C), 3:Delete(D), 4:Mute(T), 5:Slip(S)
 inline int u_playlist_tool = 0;
 inline float u_timeline_zoom = 28.0f;
