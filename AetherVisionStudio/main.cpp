@@ -19,7 +19,10 @@ int main() {
 
     g_Window = glfwCreateWindow(window_width, window_height, "AetherVision Studio - Motion Graphics & Compositing Workstation", NULL, NULL);
     if (!g_Window) { glfwTerminate(); return -1; }
-    glfwMakeContextCurrent(g_Window); glfwSwapInterval(1);
+    glfwMakeContextCurrent(g_Window);
+    g_MainWglContext = wglGetCurrentContext();
+    g_MainWglDC = wglGetCurrentDC();
+    glfwSwapInterval(1);
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) return -1;
 
     glEnable(GL_MULTISAMPLE);
@@ -360,8 +363,9 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     if (isRenderingFrame) return;
     isRenderingFrame = true;
 
-    // Part A-1: 메인 스레드 프레임 경계에서 지연된 VST3 에디터 창 닫기 안전 처리 (audioMutex 미점유)
+    // Part A-1: 메인 스레드 프레임 경계에서 지연된 VST3 에디터 창 닫기 안전 처리 (audioMutex 미점유) 및 WGL 컨텍스트 보호
     ServicePendingVstGuiCloses();
+    EnsureMainGlContextCurrent(window);
 
     // 드래그 앤 드롭된 파일 처리
     {
@@ -511,6 +515,8 @@ inline void RenderSingleFrame(GLFWwindow* window) {
     glfwGetFramebufferSize(window, &window_width, &window_height);
     if (window_width <= 0 || window_height <= 0) { isRenderingFrame = false; return; }
 
+    // 외부 OpenGL VST3 창 닫기·전환 후에도 ImGui/OpenGL 렌더링 시작 직전 메인 WGL 컨텍스트 보장
+    EnsureMainGlContextCurrent(window);
     ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplGlfw_NewFrame(); ImGui::NewFrame();
 
     ImGuiIO& io = ImGui::GetIO();
@@ -3840,6 +3846,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     glUniform1f(g_FxGaussLoc.u_radius, radScaled);
                     glUniform1i(g_FxGaussLoc.u_edge_repeat, (fx.blurEdgeMode != 0) ? 1 : 0);
                     glUniform1i(g_FxGaussLoc.u_single_tex_mode, 0);
+                    glUniform1i(g_FxGaussLoc.u_optical_mode, 0);
 
                     // Pass 1: Horizontal (ioReadIdx -> writeIdx)
                     glBindFramebuffer(GL_FRAMEBUFFER, fxPingFBO[writeIdx]);
@@ -3884,12 +3891,14 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                     glUniform3f(g_FxGlowExtLoc.u_tint, fx.glowTint[0], fx.glowTint[1], fx.glowTint[2]);
                     glDrawArrays(GL_TRIANGLES, 0, 6);
 
-                    // Pass 2 & 3: Separable Gaussian Blur on fxGlowTempFBO[0 <-> 1]
+                    // Pass 2 & 3: Separable Gaussian / Multiscale Optical Blur on fxGlowTempFBO[0 <-> 1]
+                    int effGlowMode = std::clamp(fx.glowOpticalMode, 1, 5);
                     glUseProgram(fxGaussianBlurProgram);
                     glUniform2f(g_FxGaussLoc.u_resolution, (float)destW, (float)destH);
                     glUniform1f(g_FxGaussLoc.u_radius, glowRadScaled);
                     glUniform1i(g_FxGaussLoc.u_edge_repeat, 0);
                     glUniform1i(g_FxGaussLoc.u_single_tex_mode, 1);
+                    glUniform1i(g_FxGaussLoc.u_optical_mode, effGlowMode);
 
                     glBindFramebuffer(GL_FRAMEBUFFER, fxGlowTempFBO[1]);
                     glDrawBuffers(1, singleAtt);
@@ -4555,6 +4564,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
 
     g_PrevRects = g_CurrRects; g_CurrRects.clear();
     ApplyGlassChromeToAllWindows();
+    EnsureMainGlContextCurrent(window);
     ImGui::Render(); ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     if (!g_GlobalEyedropper.active) {
         glfwSwapBuffers(window);

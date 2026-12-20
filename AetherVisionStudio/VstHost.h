@@ -1018,6 +1018,7 @@ inline void CloseVstEditorWindow(int slotIdx) {
 	if (hwndToDestroy && IsWindow(hwndToDestroy)) {
 		DestroyWindow(hwndToDestroy);
 	}
+	EnsureMainGlContextCurrent(g_Window);
 	if (g_Window) {
 		HWND mainHwnd = glfwGetWin32Window(g_Window);
 		if (mainHwnd && IsWindow(mainHwnd)) {
@@ -1034,6 +1035,7 @@ inline void ServicePendingVstGuiCloses() {
 			CloseVstEditorWindow(i);
 		}
 	}
+	EnsureMainGlContextCurrent(g_Window);
 }
 
 inline void OpenVstEditorWindow(int slotIdx) {
@@ -1052,6 +1054,7 @@ inline void OpenVstEditorWindow(int slotIdx) {
 	if (slot.editorHwnd != NULL && IsWindow(slot.editorHwnd)) {
 		ShowWindow(slot.editorHwnd, SW_RESTORE);
 		SetForegroundWindow(slot.editorHwnd);
+		EnsureMainGlContextCurrent(g_Window);
 		return;
 	}
 
@@ -1106,12 +1109,14 @@ inline void OpenVstEditorWindow(int slotIdx) {
 
 		if (Vst3Minimal::SafeVstViewAttached(v, (void*)hwnd) != 0) {
 			CloseVstEditorWindow(slotIdx);
+			EnsureMainGlContextCurrent(g_Window);
 			g_ErrorMessage = Tr("VST3 플러그인 GUI를 윈도우(HWND)에 연결할 수 없습니다.",
 				"Failed to attach the VST3 plugin GUI to the native window (HWND).");
 			g_ShowError = true;
 			return;
 		}
 
+		EnsureMainGlContextCurrent(g_Window);
 		Vst3Minimal::ViewRect afterRect = { 0, 0, w, h };
 		if (v->getSize(&afterRect) == 0 && afterRect.right > afterRect.left && afterRect.bottom > afterRect.top) {
 			int nw = afterRect.right - afterRect.left;
@@ -1123,9 +1128,11 @@ inline void OpenVstEditorWindow(int slotIdx) {
 			}
 		}
 		SetForegroundWindow(hwnd);
+		EnsureMainGlContextCurrent(g_Window);
 	}
 	else {
 		Vst3Minimal::SafeVstReleaseUnknown(v);
+		EnsureMainGlContextCurrent(g_Window);
 	}
 }
 
@@ -1183,6 +1190,7 @@ inline void UnloadVstSlot(int slotIdx) {
 	}
 	slot.pluginName = "Empty Slot";
 	slot.path = "";
+	EnsureMainGlContextCurrent(g_Window);
 }
 
 inline std::string ResolveVst3BinaryPath(const std::string& inputPath) {

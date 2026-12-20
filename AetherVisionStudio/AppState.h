@@ -2543,7 +2543,34 @@ inline GLuint particleSSBO = 0;
 struct Particle { float x, y, z, sizeScale; float r, g, b, a; float vx, vy, vz, rotOffset; };
 
 inline GLFWwindow* g_Window = nullptr;
+inline HGLRC g_MainWglContext = nullptr;
+inline HDC   g_MainWglDC = nullptr;
 inline WNDPROC g_OrigWndProc = nullptr;
+
+// OpenGL 기반 외부 플러그인 GUI가 WGL 컨텍스트를 이탈/변경했을 때 메인 스레드 컨텍스트와 기본 상태를 즉시 복구
+inline bool EnsureMainGlContextCurrent(GLFWwindow* win = nullptr) {
+	GLFWwindow* targetWin = win ? win : g_Window;
+	if (!targetWin || !g_MainWglContext) return false;
+	HGLRC curCtx = wglGetCurrentContext();
+	HDC   curDC  = wglGetCurrentDC();
+	if (curCtx == g_MainWglContext && (!g_MainWglDC || curDC == g_MainWglDC)) {
+		return false; // 이미 일치 -> 포인터 비교 1회로 즉시 리턴 (프레임 오버헤드 0)
+	}
+	if (g_MainWglDC) {
+		wglMakeCurrent(g_MainWglDC, g_MainWglContext);
+	}
+	if (wglGetCurrentContext() != g_MainWglContext) {
+		glfwMakeContextCurrent(nullptr);
+		glfwMakeContextCurrent(targetWin);
+	}
+	if (wglGetCurrentContext() == g_MainWglContext && glBindFramebuffer) {
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glDisable(GL_SCISSOR_TEST);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glDepthMask(GL_TRUE);
+	}
+	return true;
+}
 inline int window_width = 1600, window_height = 900;
 inline int win_x = 100, win_y = 100, win_w = 1600, win_h = 900;
 inline GLuint computeProgram = 0, particleProgram = 0, particleQuadProgram = 0, particleMotionBlurProgram = 0, shadowMapProgram = 0, solidPlaneProgram = 0, objSolidMeshProgram = 0, adjustmentProgram = 0, maskMatteCompositeProgram = 0, blurProgram = 0, compositeProgram = 0;

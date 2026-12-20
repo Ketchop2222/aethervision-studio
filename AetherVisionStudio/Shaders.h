@@ -2866,6 +2866,7 @@ uniform bool  u_horizontal;
 uniform float u_radius;
 uniform bool  u_edge_repeat;
 uniform bool  u_single_tex_mode;
+uniform int   u_optical_mode; // 0: 일반 가우시안 / Mode 1~3, 4: White-Hot Rim 3단 멀티스케일, 5: Translucent Silk 3단 멀티스케일
 
 vec2 mapSampleUV(vec2 uv) {
     return u_edge_repeat ? fract(uv) : clamp(uv, vec2(0.0), vec2(1.0));
@@ -2883,27 +2884,61 @@ void main() {
 
     vec2 res = max(u_resolution, vec2(1.0));
     vec2 dir = u_horizontal ? vec2(1.0 / res.x, 0.0) : vec2(0.0, 1.0 / res.y);
-    int taps = clamp(int(ceil(u_radius)), 1, 36);
-    float stepPx = max(1.0, u_radius / float(taps));
-    float sigma = max(u_radius * 0.42, 0.65);
-    float invTwoSigma2 = 0.5 / (sigma * sigma);
 
     vec4 scSum = scCenter;
     vec4 brSum = brCenter;
     float wSum = 1.0;
 
-    for (int i = 1; i <= 36; ++i) {
-        if (i > taps) break;
-        float distPx = float(i) * stepPx;
-        float w = exp(-distPx * distPx * invTwoSigma2);
-        vec2 off = dir * distPx;
-        vec2 uvP = mapSampleUV(TexCoords + off);
-        vec2 uvN = mapSampleUV(TexCoords - off);
-        scSum += (texture(u_src_scene, uvP) + texture(u_src_scene, uvN)) * w;
-        if (!u_single_tex_mode) {
-            brSum += (texture(u_src_bright, uvP) + texture(u_src_bright, uvN)) * w;
+    if (u_optical_mode == 4 || u_optical_mode == 5) {
+        // 3단 멀티스케일 광학 블러 커널 (Tight Core + Mid Halo + Wide Atmospheric Spread, 최대 1.85 * u_radius 확산)
+        float maxDistPx = u_radius * ((u_optical_mode == 4) ? 1.85 : 1.55);
+        int taps = clamp(int(ceil(maxDistPx)), 1, 44);
+        float stepPx = max(1.0, maxDistPx / float(taps));
+        float sigmaTight = max(u_radius * 0.22, 0.75);
+        float sigmaMid   = max(u_radius * 0.55, 1.50);
+        float sigmaWide  = max(u_radius * 1.15, 3.00);
+        float invTight = 0.5 / (sigmaTight * sigmaTight);
+        float invMid   = 0.5 / (sigmaMid * sigmaMid);
+        float invWide  = 0.5 / (sigmaWide * sigmaWide);
+
+        for (int i = 1; i <= 44; ++i) {
+            if (i > taps) break;
+            float distPx = float(i) * stepPx;
+            float d2 = distPx * distPx;
+            float wTight = exp(-d2 * invTight);
+            float wMid   = exp(-d2 * invMid);
+            float wWide  = exp(-d2 * invWide);
+            float w = (u_optical_mode == 4)
+                ? (wTight * 0.42 + wMid * 0.34 + wWide * 0.24)
+                : (wTight * 0.28 + wMid * 0.42 + wWide * 0.30);
+            vec2 off = dir * distPx;
+            vec2 uvP = mapSampleUV(TexCoords + off);
+            vec2 uvN = mapSampleUV(TexCoords - off);
+            scSum += (texture(u_src_scene, uvP) + texture(u_src_scene, uvN)) * w;
+            if (!u_single_tex_mode) {
+                brSum += (texture(u_src_bright, uvP) + texture(u_src_bright, uvN)) * w;
+            }
+            wSum += 2.0 * w;
         }
-        wSum += 2.0 * w;
+    } else {
+        int taps = clamp(int(ceil(u_radius)), 1, 36);
+        float stepPx = max(1.0, u_radius / float(taps));
+        float sigma = max(u_radius * 0.42, 0.65);
+        float invTwoSigma2 = 0.5 / (sigma * sigma);
+
+        for (int i = 1; i <= 36; ++i) {
+            if (i > taps) break;
+            float distPx = float(i) * stepPx;
+            float w = exp(-distPx * distPx * invTwoSigma2);
+            vec2 off = dir * distPx;
+            vec2 uvP = mapSampleUV(TexCoords + off);
+            vec2 uvN = mapSampleUV(TexCoords - off);
+            scSum += (texture(u_src_scene, uvP) + texture(u_src_scene, uvN)) * w;
+            if (!u_single_tex_mode) {
+                brSum += (texture(u_src_bright, uvP) + texture(u_src_bright, uvN)) * w;
+            }
+            wSum += 2.0 * w;
+        }
     }
 
     FragColor = scSum / wSum;
@@ -3054,24 +3089,36 @@ void main() {
         outA = clamp(shadowA + scA * (1.0 - shadowA), 0.0, 1.0);
     }
     else if (mode == 4) {
-        // Mode 4: Classic White-Hot Rim
+        // Mode 4: Classic White-Hot Rim (정규화 알파 기준 멀티스케일 넓은 외곽 광채 + 눈부신 White-Hot 코어 복원)
         vec3 deepPrimaryCol = pow(max(straightGl, 0.0), vec3(max(u_chroma_shift, 1.0)));
         float maxOrig = max(straightGl.r, max(straightGl.g, straightGl.b));
         float maxDeep = max(deepPrimaryCol.r, max(deepPrimaryCol.g, deepPrimaryCol.b));
         if (maxDeep > 0.0001) deepPrimaryCol *= (maxOrig / maxDeep);
 
-        vec3 neonBloom = clamp(deepPrimaryCol * glowEnergy * 0.95 + straightGl * pow(glowEnergy, 1.35) * 0.45, 0.0, 1.0);
-        float localHotness = (scA * 0.55 + glA * 0.35) * (0.35 + max(u_intensity, 0.0) * 0.55) * max(u_white_hot_mix, 0.0);
-        float hotFactor = clamp(pow(max(0.0, localHotness - 0.65), 1.45) * 0.75, 0.0, 1.0);
+        float inten = max(u_intensity, 0.0);
+        float whMix = max(u_white_hot_mix, 0.0);
+        // 저밀도 외곽(glA 0.02~0.4)에서도 부드럽게 뻗어나가는 넓은 광학 확산 엔벨로프
+        float softSpread = pow(clamp(glA, 0.0, 1.0), 0.72);
+        float wideEnergy = softSpread * inten;
+        float coreEnergy = glA * inten;
 
-        vec3 overexposedPt = mix(straightSc, pow(max(straightSc, 0.001), vec3(0.30)), clamp(hotFactor * 1.4, 0.0, 1.0));
-        overexposedPt = mix(overexposedPt, vec3(1.0), clamp((hotFactor - 0.25) * 1.3, 0.0, 1.0) * maxOrig);
-        float rimHotHalo = clamp(pow(max(0.0, glA * max(u_intensity, 0.0) * 0.5 * max(u_white_hot_mix, 0.0) - 0.75), 1.8) * 0.45, 0.0, 0.85) * maxOrig;
+        vec3 outerAura = deepPrimaryCol * (1.0 - exp(-wideEnergy * 1.15)) * 0.95;
+        vec3 midBloom = straightGl * (1.0 - exp(-coreEnergy * 0.95)) * 0.65;
 
-        vec3 haloRgb = clamp(neonBloom + mix(straightGl, vec3(1.0), 0.65) * rimHotHalo, 0.0, 1.0);
+        float coreHeat = (scA * 0.60 + glA * 0.45) * (0.45 + inten * 0.50) * whMix;
+        float hotFactor = clamp(pow(max(0.0, coreHeat - 0.24), 1.35) * 0.95, 0.0, 1.0);
+        vec3 overexposedPt = mix(straightSc, pow(max(straightSc, 0.001), vec3(0.32)), clamp(hotFactor * 1.25, 0.0, 1.0));
+        overexposedPt = mix(overexposedPt, vec3(1.0), clamp((hotFactor - 0.18) * 1.25, 0.0, 1.0) * maxOrig);
+
+        // 정규화 알파 기준 0.20 이상부터 부드럽게 점화되는 White-Hot 외곽 림 광채 (딱딱한 흰 링 방지용 소프트 숄더)
+        float rimDrive = (glA * 0.85 + softSpread * 0.25) * inten * 0.65 * whMix;
+        float rimHotHalo = (1.0 - exp(-pow(max(0.0, rimDrive - 0.20), 1.55) * 1.15)) * 0.88 * maxOrig;
+
+        vec3 rawHalo = outerAura + midBloom + mix(straightGl, vec3(1.0), 0.72) * rimHotHalo;
+        vec3 haloRgb = clamp(rawHalo / (vec3(1.0) + rawHalo * 0.35), 0.0, 1.0);
         float glowVisA = clamp(max(haloRgb.r, max(haloRgb.g, haloRgb.b)), 0.0, 1.0);
         vec3 corePremul = overexposedPt * scA;
-        outPremul = corePremul + haloRgb * (1.0 - scA * 0.35);
+        outPremul = corePremul + haloRgb * (1.0 - scA * 0.32);
         float baseA = max(shadowA, glowVisA);
         outA = clamp(baseA + scA * (1.0 - baseA), 0.0, 1.0);
     }
@@ -3980,7 +4027,7 @@ struct FxColorCorrLocs {
 };
 struct FxGaussBlurLocs {
     GLint u_src_scene = -1, u_src_bright = -1, u_resolution = -1;
-    GLint u_horizontal = -1, u_radius = -1, u_edge_repeat = -1, u_single_tex_mode = -1;
+    GLint u_horizontal = -1, u_radius = -1, u_edge_repeat = -1, u_single_tex_mode = -1, u_optical_mode = -1;
 };
 struct FxDirBlurLocs {
     GLint u_src_scene = -1, u_src_bright = -1, u_resolution = -1;
@@ -4052,7 +4099,7 @@ inline void CacheStage11FxUniformLocations(
     g_FxGaussLoc.u_src_scene = gg("u_src_scene"); g_FxGaussLoc.u_src_bright = gg("u_src_bright");
     g_FxGaussLoc.u_resolution = gg("u_resolution"); g_FxGaussLoc.u_horizontal = gg("u_horizontal");
     g_FxGaussLoc.u_radius = gg("u_radius"); g_FxGaussLoc.u_edge_repeat = gg("u_edge_repeat");
-    g_FxGaussLoc.u_single_tex_mode = gg("u_single_tex_mode");
+    g_FxGaussLoc.u_single_tex_mode = gg("u_single_tex_mode"); g_FxGaussLoc.u_optical_mode = gg("u_optical_mode");
 
     auto gd = [&](const char* n) { return glGetUniformLocation(dirProg, n); };
     g_FxDirBlurLoc.u_src_scene = gd("u_src_scene"); g_FxDirBlurLoc.u_src_bright = gd("u_src_bright");

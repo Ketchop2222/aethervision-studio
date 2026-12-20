@@ -483,6 +483,14 @@
 4. **Part B-2 — Slice(`[C]Cut` / `Right-Shift + 드래그`) 클립 시작·끝 경계 자석 스냅 (`GuiPanels.h`):**
    - `g_HasActiveAlignGuide` 초기화 및 `snapWithMagneticGuides`를 Slice 처리보다 앞으로 이동하고, `u_snap_enabled && !io.KeyAlt` 상태에서 Slice 시작점·드래그 중 `sliceSec` 계산 시 모든 클립의 시작점(`startTimeSec`)·끝점(`startTimeSec + durationSec`)·플레이헤드 위치를 임계값(`8.0f / u_timeline_zoom`)으로 우선 자석 스냅 + 수직 정렬 가이드선 표시(근처 경계 없을 시 기존 그리드 `SnapTimelineTime()` 폴백).
 
+### AD. OpenGL 기반 외부 VST3 GUI 종료 후 WGL 컨텍스트 복구 & Optical Glow Mode 4 멀티스케일 광학 확산 복원
+1. **외부 VST3 OpenGL GUI 창 종료 후 화면 멈춤·검은 화면 버그 완전 해결 (`AppState.h`, `VstHost.h`, `main.cpp`):**
+   - `main()`에서 `glfwMakeContextCurrent(g_Window)` 직후 메인 WGL 핸들(`g_MainWglContext`, `g_MainWglDC`)을 저장하고, `EnsureMainGlContextCurrent(GLFWwindow*)` 헬퍼를 구현(이미 일치 시 포인터 비교 1회로 즉시 리턴하여 오버헤드 0, 이탈 감지 시 `wglMakeCurrent` + `glfwMakeContextCurrent` 재바인딩 및 기본 FBO/Scissor/ColorMask/DepthMask 안전 복구).
+   - `RenderSingleFrame()` 진입 직후(`ServicePendingVstGuiCloses()` 직후), `ImGui_ImplOpenGL3_NewFrame()` 직전, `ImGui::Render()` 직전 및 `VstHost.h`의 `OpenVstEditorWindow()` / `CloseVstEditorWindow()` / `ServicePendingVstGuiCloses()` / `UnloadVstSlot()` 전 구간에서 메인 OpenGL 컨텍스트를 즉시 보장.
+2. **Per-Layer Optical Glow Mode 4(White-Hot Rim) 3단 멀티스케일 광학 확산 복원 (`Shaders.h`, `main.cpp`):**
+   - `fxGaussianBlurFragSrc`에 `u_optical_mode` 유니폼을 추가해 `FX_GLOW` Mode 4(최대 `1.85 * u_radius`) 및 Mode 5(최대 `1.55 * u_radius`) 블러 패스에 **3단 멀티스케일 광학 가중치(Tight Core `0.22r` + Mid Halo `0.55r` + Wide Atmospheric Spread `1.15r`, 최대 44탭)**를 적용(일반 `FX_GAUSSIAN_BLUR` 및 Mode 1~3은 기존 동작 유지).
+   - `fxGlowCompositeFragSrc` Mode 4를 정규화 알파(`[0, 1]`) 기준으로 재보정: 저밀도 외곽(`glA 0.02~0.4`)을 살리는 `pow(glA, 0.72)` 기반 넓은 광학 확산(`outerAura` + `midBloom`), `0.20` 이상부터 부드럽게 점화되는 `rimHotHalo`, 소프트 숄더 톤 커브(`rawHalo / (1 + rawHalo * 0.35)`)를 적용해 `Additive`에서도 딱딱한 흰 링 없이 눈부신 White-Hot 코어와 넓은 외곽 빛 퍼짐을 동시 구현.
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)
