@@ -1,16 +1,26 @@
-# Visual Studio 임시 파일 및 빌드 결과물
+# Visual Studio / Build artifacts
 .vs/
 x64/
+x86/
 Debug/
 Release/
-*.user
-*.suo
-*.obj
-*.pdb
-*.ilk
 *.exe
-*.pch
+*.pdb
+*.obj
+*.ilk
+*.ipdb
+*.iobj
+*.tlog
+*.log
+*.user
 
-# 자동 갱신 설정 및 출력 영상
+# Auto-generated runtime settings and temp files
 imgui.ini
+aethervision_settings.ini
+*.avmix.wav
+
+# Rendered output videos
 output.mp4
+*.mp4
+*.mov
+*.webm

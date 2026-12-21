@@ -72,11 +72,27 @@ namespace Vst3Minimal {
 	static const uint8_t IID_IAttributeList_LE[16] = { 0xEB,0x0A,0x5F,0x1E, 0x7F,0xCC, 0x33,0x45, 0xA2,0x54,0x40,0x11,0x38,0xAD,0x5E,0xE4 };
 	static const uint8_t IID_IAttributeList_BE[16] = { 0x1E,0x5F,0x0A,0xEB, 0xCC,0x7F, 0x45,0x33, 0xA2,0x54,0x40,0x11,0x38,0xAD,0x5E,0xE4 };
 
+	// IPluginFactory2: 0007B650-F24B-4C0B-A464-EDB9F00B2ABB
+	static const uint8_t IID_IPluginFactory2_LE[16] = { 0x50,0xB6,0x07,0x00, 0x4B,0xF2, 0x0B,0x4C, 0xA4,0x64, 0xED,0xB9,0xF0,0x0B,0x2A,0xBB };
+	static const uint8_t IID_IPluginFactory2_BE[16] = { 0x00,0x07,0xB6,0x50, 0xF2,0x4B, 0x4C,0x0B, 0xA4,0x64, 0xED,0xB9,0xF0,0x0B,0x2A,0xBB };
+
 	struct PClassInfo {
 		uint8_t cid[16];
 		int32_t cardinality;
 		char category[32];
 		char name[64];
+	};
+
+	struct PClassInfo2 {
+		uint8_t  cid[16];
+		int32_t  cardinality;
+		char     category[32];
+		char     name[64];
+		uint32_t classFlags;
+		char     subCategories[128];
+		char     vendor[64];
+		char     version[64];
+		char     sdkVersion[64];
 	};
 
 	class FUnknown {
@@ -277,6 +293,11 @@ namespace Vst3Minimal {
 		virtual int32_t __stdcall countClasses() = 0;
 		virtual int32_t __stdcall getClassInfo(int32_t index, PClassInfo* info) = 0;
 		virtual int32_t __stdcall createInstance(const uint8_t* cid, const uint8_t* _iid, void** obj) = 0;
+	};
+
+	class IPluginFactory2 : public IPluginFactory {
+	public:
+		virtual int32_t __stdcall getClassInfo2(int32_t index, PClassInfo2* info) = 0;
 	};
 
 	struct ViewRect { int32_t left, top, right, bottom; };
@@ -1255,6 +1276,9 @@ inline void LoadVst3PluginToSlot(int slotIdx, std::string path, float sampleRate
 	}
 
 	int32_t numClasses = fac->countClasses();
+	Vst3Minimal::IPluginFactory2* fac2 = nullptr;
+	Vst3Minimal::QueryInterfaceCompat(fac, Vst3Minimal::IID_IPluginFactory2_LE, Vst3Minimal::IID_IPluginFactory2_BE, (void**)&fac2);
+
 	Vst3Minimal::IComponent* comp = nullptr;
 	Vst3Minimal::IAudioProcessor* proc = nullptr;
 	Vst3Minimal::IEditController* ctrl = nullptr;
@@ -1262,6 +1286,8 @@ inline void LoadVst3PluginToSlot(int slotIdx, std::string path, float sampleRate
 	Vst3Minimal::IConnectionPoint* ctrlCP = nullptr;
 	bool sepCtrl = false;
 	bool compInitialized = false;
+	bool rejectedInstrumentClass = false;
+	bool hasExplicitFxSubCat = false;
 	std::string foundName = "VST3 Effect";
 
 	auto cleanupOnError = [&]() {
@@ -1277,6 +1303,7 @@ inline void LoadVst3PluginToSlot(int slotIdx, std::string path, float sampleRate
 			else Vst3Minimal::SafeVstReleaseUnknown(comp);
 			comp = nullptr;
 		}
+		if (fac2) { Vst3Minimal::SafeVstReleaseUnknown(fac2); fac2 = nullptr; }
 		if (fac) { Vst3Minimal::SafeVstReleaseUnknown(fac); fac = nullptr; }
 		typedef bool(__stdcall* ExitDllProc)();
 		ExitDllProc exitDll = (ExitDllProc)GetProcAddress(hMod, "ExitDll");
@@ -1285,10 +1312,37 @@ inline void LoadVst3PluginToSlot(int slotIdx, std::string path, float sampleRate
 		FreeLibrary(hMod);
 	};
 
+	auto toLowerAscii = [](const char* s) -> std::string {
+		std::string out;
+		if (!s) return out;
+		out.reserve(strlen(s));
+		for (const char* p = s; *p; ++p) {
+			unsigned char c = (unsigned char)*p;
+			out.push_back((c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : (char)c);
+		}
+		return out;
+	};
+
 	for (int32_t i = 0; i < numClasses; ++i) {
 		Vst3Minimal::PClassInfo ci = { 0 };
 		if (fac->getClassInfo(i, &ci) == 0) {
 			if (strcmp(ci.category, "Audio Module Class") == 0 && !comp) {
+				// Part A-1: IPluginFactory2::getClassInfo2()로 subCategories 검사 — Effect 전용 허용, Instrument/Generator 차단
+				bool classExplicitFx = false;
+				if (fac2) {
+					Vst3Minimal::PClassInfo2 ci2 = { 0 };
+					if (fac2->getClassInfo2(i, &ci2) == Vst3Minimal::kResultOk) {
+						std::string subLow = toLowerAscii(ci2.subCategories);
+						bool hasFx = (subLow.find("fx") != std::string::npos);
+						bool hasInstOrGen = (subLow.find("instrument") != std::string::npos) || (subLow.find("generator") != std::string::npos);
+						if (hasInstOrGen && !hasFx) {
+							rejectedInstrumentClass = true;
+							continue;
+						}
+						if (hasFx) classExplicitFx = true;
+					}
+				}
+
 				foundName = ci.name;
 				int32_t cr = Vst3Minimal::kNoInterface;
 				bool okCall = Vst3Minimal::SafeVstCreateInstance(fac, ci.cid, Vst3Minimal::IID_IComponent_LE, (void**)&comp, &cr, &sehCode);
@@ -1308,14 +1362,25 @@ inline void LoadVst3PluginToSlot(int slotIdx, std::string path, float sampleRate
 					g_ShowError = true;
 					return;
 				}
+				if (comp) {
+					hasExplicitFxSubCat = classExplicitFx;
+				}
 			}
 		}
 	}
 
 	if (!comp) {
 		cleanupOnError();
-		g_ErrorMessage = Tr("VST3 Audio Module Class를 생성할 수 없습니다.",
-			"Failed to instantiate the VST3 Audio Module Class.");
+		if (rejectedInstrumentClass) {
+			g_VstSlots[slotIdx].procOk = false;
+			g_VstSlots[slotIdx].diagStatus = "ERR: Instrument/Generator rejected";
+			g_ErrorMessage = Tr("오디오 이펙트(Effect) VST3 플러그인만 로드할 수 있습니다. 악기/제너레이터(Instrument/Generator) 플러그인은 지원되지 않습니다.",
+				"Only Audio Effect VST3 plugins can be loaded. Instrument/Generator plugins are not supported.");
+		}
+		else {
+			g_ErrorMessage = Tr("VST3 Audio Module Class를 생성할 수 없습니다.",
+				"Failed to instantiate the VST3 Audio Module Class.");
+		}
 		g_ShowError = true;
 		return;
 	}
@@ -1335,6 +1400,21 @@ inline void LoadVst3PluginToSlot(int slotIdx, std::string path, float sampleRate
 		return;
 	}
 	compInitialized = true;
+
+	// 추가 방어: IPluginFactory2 미제공 또는 subCategories 공백 플러그인의 메인 오디오 입력 버스 수(0 = 제너레이터) 검증
+	if (!hasExplicitFxSubCat) {
+		int32_t audioInBusCount = comp->getBusCount(0, 0);
+		if (audioInBusCount <= 0) {
+			cleanupOnError();
+			g_VstSlots[slotIdx].procOk = false;
+			g_VstSlots[slotIdx].diagStatus = "ERR: Generator (0 audio inputs)";
+			g_ErrorMessage = Tr("오디오 이펙트(Effect) VST3 플러그인만 로드할 수 있습니다. 악기/제너레이터(Instrument/Generator) 플러그인은 지원되지 않습니다.",
+				"Only Audio Effect VST3 plugins can be loaded. Instrument/Generator plugins are not supported.");
+			g_ShowError = true;
+			return;
+		}
+	}
+	if (fac2) { Vst3Minimal::SafeVstReleaseUnknown(fac2); fac2 = nullptr; }
 
 	Vst3Minimal::QueryInterfaceCompat(comp, Vst3Minimal::IID_IAudioProcessor_LE, Vst3Minimal::IID_IAudioProcessor_BE, (void**)&proc);
 	if (!proc) {

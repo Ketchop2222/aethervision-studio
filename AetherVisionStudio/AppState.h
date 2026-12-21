@@ -2391,6 +2391,10 @@ struct PlaylistClip {
 	float* targetParamPtr = nullptr;
 	float paramMin = 0.0f;
 	float paramMax = 1.0f;
+	// 공유 패턴 오토메이션 인스턴스 그룹 ID (0 = 미할당) 및 출력 범위 제한/반전(0.0 ~ 1.0)
+	int   autoGroupId = 0;
+	float autoMinNorm = 0.0f;
+	float autoMaxNorm = 1.0f;
 	std::vector<AutomationPoint> points;
 };
 
@@ -2433,6 +2437,7 @@ inline void ResetTrackMeterUiState() {
 inline std::vector<PlaylistTrack> g_PlaylistTracks;
 inline std::vector<PlaylistClip> g_PlaylistClips;
 inline int g_NextClipId = 100;
+inline int g_NextAutoGroupId = 1;
 inline float g_ClipboardParamValue = 0.5f;
 inline bool g_HasClipboardParamValue = false;
 

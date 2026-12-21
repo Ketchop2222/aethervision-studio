@@ -1367,11 +1367,16 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::SetNextWindowSizeConstraints(ImVec2(620, 560), ImVec2(2000, 2000));
             ImGui::Begin("Crop Media", &show_crop_window, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
             ApplyMagneticSnap(window_width, window_height);
+            HandleFloatingWindowEscClose(&show_crop_window);
 
-            if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) show_crop_window = false;
-
-            ImGui::TextColored(ColU32ToVec4(T.accent), "%s: %s (%dx%d)", Tr("편집 중인 미디어 레이어", "Editing Media Layer"), cropTargetTitle.c_str(), cropTexW, cropTexH);
-            ImGui::SameLine(ImGui::GetWindowWidth() - 145);
+            {
+                char cropHdrBuf[256];
+                snprintf(cropHdrBuf, sizeof(cropHdrBuf), "%s: %s (%dx%d)",
+                    Tr("편집 중인 미디어 레이어", "Editing Media Layer"), cropTargetTitle.c_str(), cropTexW, cropTexH);
+                float maxHdrW = std::max(140.0f, ImGui::GetContentRegionAvail().x - 142.0f);
+                DrawClippedTextWithTooltip(T.accent, cropHdrBuf, cropTargetTitle.c_str(), maxHdrW);
+            }
+            ImGui::SameLine(0, 8.0f);
             if (DrawStudioButton("Reset Full Image", false, ImVec2(130, 24), BTN_ACTION)) {
                 crop_aspect_idx = 3;
                 cropUvMinPtr[0] = 0.0f; cropUvMinPtr[1] = 0.0f;
@@ -1821,7 +1826,6 @@ inline void RenderSingleFrame(GLFWwindow* window) {
                         "5: 3D Translucent Silk"
                     };
                     int gmIdx = std::clamp(fx.glowOpticalMode - 1, 0, 4);
-                    ImGui::SetNextItemWidth(-1.0f);
                     if (ImGui::Combo(Tr("글로우 모드##Tab2GlowMode", "Glow Mode##Tab2GlowMode"), &gmIdx, glowModes, 5)) {
                         fx.glowOpticalMode = gmIdx + 1;
                         fx.glowBlendMode = (fx.glowOpticalMode == 2) ? 1 : 0;
@@ -2118,8 +2122,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ColU32ToVec4(T.panelBg));
             ImGui::Begin("Core Filter (20 Hz - 20 kHz)", &show_filter_window, ImGuiWindowFlags_NoCollapse);
             ApplyMagneticSnap(window_width, window_height, 560.0f, 340.0f);
-
-            if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) show_filter_window = false;
+            HandleFloatingWindowEscClose(&show_filter_window);
 
             ImDrawList* draw = ImGui::GetWindowDrawList();
             ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -2255,19 +2258,17 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::SetNextWindowSizeConstraints(ImVec2(660, 380), ImVec2(4000, 4000));
             ImGui::Begin("External VST3 Effects Rack", &show_vst_rack_window, ImGuiWindowFlags_NoCollapse);
             ApplyMagneticSnap(window_width, window_height, 660.0f, 380.0f);
+            HandleFloatingWindowEscClose(&show_vst_rack_window);
 
-            if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) show_vst_rack_window = false;
-
-            ImGui::TextColored(ColU32ToVec4(T.accent), "Real-time Audio Stream: [Input] -> [VST3 Slots 1..4] -> [Core Filter] -> [Dynamics Limiter]");
+            DrawWrappedHintText(T.accent, "Real-time Audio Stream: [Input] -> [VST3 Slots 1..4] -> [Core Filter] -> [Dynamics Limiter]");
             ImGui::Spacing();
             DrawGlassStatusBadge(
                 u_monitor_vst_audio ? Tr("VST3 청취: ON (Inspector -> Audio & Mod)", "VST3 Monitor: ON (Inspector -> Audio & Mod)")
                                     : Tr("VST3 청취: OFF (Inspector -> Audio & Mod)", "VST3 Monitor: OFF (Inspector -> Audio & Mod)"),
                 u_monitor_vst_audio ? T.semPlay : T.textSecondary,
                 u_monitor_vst_audio ? T.tintPlayBg : T.controlBg, T.border);
-            ImGui::SameLine(0, 12.0f);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", Tr("| .vst3 드래그 앤 드롭 또는 Load 클릭", "| Drag & Drop .vst3 or click Load"));
+            SameLineIfFits(180.0f, 10.0f);
+            DrawClippedTextWithTooltip(T.textSecondary, Tr("| .vst3 드래그 앤 드롭 또는 Load 클릭", "| Drag & Drop .vst3 or click Load"));
             ImGui::Spacing();
             ImGui::Separator();
 
@@ -2390,8 +2391,7 @@ inline void RenderSingleFrame(GLFWwindow* window) {
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ColU32ToVec4(T.panelBg));
             ImGui::Begin("Dynamics Limiter & Compressor", &show_limiter_window, ImGuiWindowFlags_NoCollapse);
             ApplyMagneticSnap(window_width, window_height, 790.0f, 468.0f);
-
-            if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) show_limiter_window = false;
+            HandleFloatingWindowEscClose(&show_limiter_window);
 
             ImDrawList* draw = ImGui::GetWindowDrawList();
             ImVec2 avail = ImGui::GetContentRegionAvail();

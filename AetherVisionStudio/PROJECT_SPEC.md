@@ -491,6 +491,24 @@
    - `fxGaussianBlurFragSrc`에 `u_optical_mode` 유니폼을 추가해 `FX_GLOW` Mode 4(최대 `1.85 * u_radius`) 및 Mode 5(최대 `1.55 * u_radius`) 블러 패스에 **3단 멀티스케일 광학 가중치(Tight Core `0.22r` + Mid Halo `0.55r` + Wide Atmospheric Spread `1.15r`, 최대 44탭)**를 적용(일반 `FX_GAUSSIAN_BLUR` 및 Mode 1~3은 기존 동작 유지).
    - `fxGlowCompositeFragSrc` Mode 4를 정규화 알파(`[0, 1]`) 기준으로 재보정: 저밀도 외곽(`glA 0.02~0.4`)을 살리는 `pow(glA, 0.72)` 기반 넓은 광학 확산(`outerAura` + `midBloom`), `0.20` 이상부터 부드럽게 점화되는 `rimHotHalo`, 소프트 숄더 톤 커브(`rawHalo / (1 + rawHalo * 0.35)`)를 적용해 `Additive`에서도 딱딱한 흰 링 없이 눈부신 White-Hot 코어와 넓은 외곽 빛 퍼짐을 동시 구현.
 
+### AE. VST3 Effect 전용 필터링, Mode 4 초광역 광채 강화, UI 우측 잘림 전수 방지, 공통 ESC 창 닫기 & 공유 패턴 오토메이션 클립 고도화
+1. **Part A-1 — VST3 랙 Effect 전용 필터링 (`VstHost.h`):**
+   - `Vst3Minimal`에 `PClassInfo2` 구조체 및 `IPluginFactory2` 인터페이스(IID `0007B650-F24B-4C0B-A464-EDB9F00B2ABB` LE/BE 호환) 추가.
+   - `LoadVst3PluginToSlot()`에서 `IPluginFactory2::getClassInfo2()`의 `subCategories`를 조회해 `"Instrument"` 또는 `"Generator"`가 포함되고 `"Fx"`가 없는 클래스를 즉시 거부하고 한/영 안내 메시지 출력 후 안전 정리.
+   - 추가 방어: `IPluginFactory2` 미제공 또는 `subCategories` 공백 플러그인은 컴포넌트 초기화 직후 메인 오디오 입력 버스 수(`comp->getBusCount(0, 0)`)가 `0`이면 제너레이터로 판별해 동일하게 로드 차단.
+2. **Part A-2 — Optical Glow Mode 4(White-Hot Rim) 밝기 및 외곽 빛 퍼짐 대폭 강화 (`Shaders.h`):**
+   - `fxGaussianBlurFragSrc` Mode 4의 확산 반경을 `2.45 * u_radius`(최대 52탭), 3단 시그마 `0.24r / 0.68r / 1.55r`, 가중치 `0.36 / 0.34 / 0.30`으로 확장.
+   - `fxGlowCompositeFragSrc` Mode 4에서 `softSpread = pow(glA, 0.58)`로 저밀도 외곽 빛 번짐을 대폭 살리고, `outerAura`/`midBloom`/`rimHotHalo` 이득 상향 및 톤 압축 완화(`rawHalo / (1 + rawHalo * 0.16)`)로 `Intensity >= 1.5`에서 눈부시고 넓은 광학 후광 구현.
+3. **Part A-3 — 전체 UI 우측 잘림 전수 방지 (`GuiPanels.h`, `main.cpp`):**
+   - `BeginInspectorDepthSection()`에서 스크롤바 폭 및 우측 카드 여백(`10px`)을 항상 안전하게 확보하고 `PushItemWidth(max(100, innerW * 0.54f))`를 적용해 라벨·컨트롤 우측 잘림 원천 차단.
+   - 라벨이 있는 콤보박스에서 라벨을 밀어내던 불필요한 `SetNextItemWidth(-1.0f)` 10개소 전수 제거, 긴 파일명/레이어명 클리핑+전체 툴팁 헬퍼(`DrawClippedTextWithTooltip`) 및 폭 부족 시 자동 줄바꿈 헬퍼(`SameLineIfFits`) 적용.
+4. **Part A-4 — 모든 플로팅 창 공통 `ESC` 닫기 통일 (`GuiPanels.h`, `main.cpp`):**
+   - `HandleFloatingWindowEscClose(bool* pOpen)` 공통 헬퍼를 도입(`IsWindowFocused(RootAndChildWindows) && !WantTextInput && !IsPopupOpen && ESC`)해 `Core Filter`, `Dynamics Limiter & Compressor`, `External VST3 Effects Rack`, `Modulation Matrix`, `Expression Editor`, `Crop Media` 전 플로팅 창에 통일 적용.
+5. **Part B — 공유 패턴 오토메이션 클립(Linked Pattern · `Make Unique`) & 출력 범위(`Min / Max`) (`AppState.h`, `AudioEngine.h`, `GuiPanels.h`):**
+   - `PlaylistClip`에 `autoGroupId`, `autoMinNorm`(기본 `0.0`), `autoMaxNorm`(기본 `1.0`) 추가(`.avproj` `AutoGrp`/`OutMin`/`OutMax` 직렬화 및 Undo/Redo 지원).
+   - 오토메이션 클립을 `Ctrl+D` / 우클릭 `Duplicate` / `Paint [B]`로 복제 시 동일 `autoGroupId`를 공유해 포인트 추가·이동·삭제·텐션·커브 모드·직접 입력 수정이 모든 링크 인스턴스에 실시간 동시 반영되며 타이틀에 `[L]` 링크 표식 및 커스텀 범위 `[min-max%]` 표시.
+   - 오토메이션 클립 헤더 우클릭 메뉴에 **`Make Unique (독립 클립으로 분리)`**(`MakeAutomationClipUniqueById`)와 **`Output Min / Output Max (0~100%)`**, **`Invert`**(곡선 비파괴 반전), **`Reset 0-100%`** 컨트롤 추가(`Slice` 분할 시에는 좌/우 조각에 각각 독립 `autoGroupId` 자동 부여).
+
 ---
 
 ## 4. 절대 준수 제약 조건 (Strict Rules)

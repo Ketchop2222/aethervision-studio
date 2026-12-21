@@ -840,6 +840,39 @@ inline float GetDefaultNewClipDurationSec() {
     return std::max(0.5f, g_TimelineDefaultCellSec); // Time & FPS 모드: 현재 주 그리드 1칸
 }
 
+// Part B: 오토메이션 클립 출력 범위(Min/Max, Min > Max 시 반전) 매핑 및 공유 패턴 인스턴스 헬퍼
+inline float MapAutomationClipOutputNorm(const PlaylistClip& clip, float rawNorm) {
+    float n = std::clamp(rawNorm, 0.0f, 1.0f);
+    return std::clamp(clip.autoMinNorm + n * (clip.autoMaxNorm - clip.autoMinNorm), 0.0f, 1.0f);
+}
+
+inline int CountAutomationClipsInGroup(int groupId) {
+    if (groupId <= 0) return 0;
+    int cnt = 0;
+    for (const auto& c : g_PlaylistClips) {
+        if (c.clipType == CLIP_AUTOMATION && c.autoGroupId == groupId) ++cnt;
+    }
+    return cnt;
+}
+
+inline void SyncLinkedAutomationGroupFromClip(int sourceClipId) {
+    const PlaylistClip* src = nullptr;
+    for (const auto& c : g_PlaylistClips) {
+        if (c.id == sourceClipId) { src = &c; break; }
+    }
+    if (!src || src->clipType != CLIP_AUTOMATION || src->autoGroupId <= 0) return;
+    int grp = src->autoGroupId;
+    std::vector<AutomationPoint> ptsCopy = src->points;
+    for (auto& oc : g_PlaylistClips) {
+        if (oc.id != sourceClipId && oc.clipType == CLIP_AUTOMATION && oc.autoGroupId == grp) {
+            oc.points = ptsCopy;
+        }
+    }
+    if (g_HasPaintBrushTemplate && g_PaintBrushClipTemplate.clipType == CLIP_AUTOMATION && g_PaintBrushClipTemplate.autoGroupId == grp) {
+        g_PaintBrushClipTemplate.points = ptsCopy;
+    }
+}
+
 inline void EvaluateTimelineAutomations(float playheadSec) {
     bool anySolo = false;
     for (const auto& tr : g_PlaylistTracks) {
@@ -903,7 +936,7 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
 
         if (playheadSec >= cStart && playheadSec <= cEnd) {
             float localT = playheadSec - cStart;
-            float normVal = std::clamp(EvaluateAutomationClipNormalized(clip, localT), 0.0f, 1.0f);
+            float normVal = MapAutomationClipOutputNorm(clip, EvaluateAutomationClipNormalized(clip, localT));
             float realVal = clip.paramMin + normVal * (clip.paramMax - clip.paramMin);
             if (!pe.hasInside || cStart >= pe.insideStart) {
                 pe.hasInside = true;
@@ -913,7 +946,7 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
         }
         else if (cEnd < playheadSec) {
             if (!pe.hasBefore || cEnd >= pe.beforeMaxEnd) {
-                float normEnd = std::clamp(EvaluateAutomationClipNormalized(clip, clip.durationSec), 0.0f, 1.0f);
+                float normEnd = MapAutomationClipOutputNorm(clip, EvaluateAutomationClipNormalized(clip, clip.durationSec));
                 pe.hasBefore = true;
                 pe.beforeMaxEnd = cEnd;
                 pe.beforeEndVal = clip.paramMin + normEnd * (clip.paramMax - clip.paramMin);
@@ -921,7 +954,7 @@ inline void EvaluateTimelineAutomations(float playheadSec) {
         }
         else if (cStart > playheadSec) {
             if (!pe.hasAfter || cStart < pe.afterMinStart) {
-                float normStart = std::clamp(EvaluateAutomationClipNormalized(clip, 0.0f), 0.0f, 1.0f);
+                float normStart = MapAutomationClipOutputNorm(clip, EvaluateAutomationClipNormalized(clip, 0.0f));
                 pe.hasAfter = true;
                 pe.afterMinStart = cStart;
                 pe.afterStartVal = clip.paramMin + normStart * (clip.paramMax - clip.paramMin);
@@ -1047,6 +1080,9 @@ inline void CreateAutomationClipOnTimeline(const std::string& paramNameOrKey, fl
     clip.linkedCompId = (clip.linkedLayerId > 0) ? GetActiveCompIdSafe() : -1;
     clip.paramMin = minVal;
     clip.paramMax = maxVal;
+    clip.autoGroupId = g_NextAutoGroupId++;
+    clip.autoMinNorm = 0.0f;
+    clip.autoMaxNorm = 1.0f;
 
     const ImU32 palette[] = {
         IM_COL32(72, 148, 178, 255),
@@ -6049,10 +6085,27 @@ inline bool DeleteSelectedTimelineClips() {
     return true;
 }
 
+inline bool MakeAutomationClipUniqueById(int clipId) {
+    if (clipId < 0) return false;
+    for (auto& c : g_PlaylistClips) {
+        if (c.id == clipId && c.clipType == CLIP_AUTOMATION) {
+            c.autoGroupId = g_NextAutoGroupId++;
+            RecordUndoHistoryIfChanged();
+            g_SaveStatusText = Tr("오토메이션 클립 독립 분리 완료 (Make Unique)", "Automation Clip Made Unique");
+            g_SaveStatusTimer = 2.5f;
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool DuplicateTimelineClipById(int clipId) {
     if (clipId < 0) return false;
     for (size_t i = 0; i < g_PlaylistClips.size(); ++i) {
         if (g_PlaylistClips[i].id == clipId) {
+            if (g_PlaylistClips[i].clipType == CLIP_AUTOMATION && g_PlaylistClips[i].autoGroupId <= 0) {
+                g_PlaylistClips[i].autoGroupId = g_NextAutoGroupId++;
+            }
             PlaylistClip dup = g_PlaylistClips[i];
             dup.id = g_NextClipId++;
             dup.startTimeSec = g_PlaylistClips[i].startTimeSec + g_PlaylistClips[i].durationSec;
@@ -6074,9 +6127,12 @@ inline bool DuplicateSelectedTimelineClips() {
 
     float minStart = 1e9f, maxEnd = 0.0f;
     std::vector<PlaylistClip> copies;
-    for (const auto& c : g_PlaylistClips) {
+    for (auto& c : g_PlaylistClips) {
         for (int tid : targets) {
             if (c.id == tid) {
+                if (c.clipType == CLIP_AUTOMATION && c.autoGroupId <= 0) {
+                    c.autoGroupId = g_NextAutoGroupId++;
+                }
                 minStart = std::min(minStart, c.startTimeSec);
                 maxEnd = std::max(maxEnd, c.startTimeSec + c.durationSec);
                 copies.push_back(c);
@@ -6153,6 +6209,9 @@ inline bool SplitSingleClipAtTimeEngine(int clipIdx, float sliceTimeSec) {
         }
         g_PlaylistClips[clipIdx].points = leftPts;
         rightClip.points = rightPts;
+        // Slice 분할 시 좌/우 조각을 독립 편집할 수 있도록 각각 고유 autoGroupId 부여
+        g_PlaylistClips[clipIdx].autoGroupId = g_NextAutoGroupId++;
+        rightClip.autoGroupId = g_NextAutoGroupId++;
     }
 
     g_PlaylistClips.push_back(rightClip);
@@ -9153,6 +9212,9 @@ inline std::string SerializeTimelineStateToString() {
             f << "TL_Clip_" << i << "_Param = " << c.targetParamName << "\n";
             f << "TL_Clip_" << i << "_Min = " << c.paramMin << "\n";
             f << "TL_Clip_" << i << "_Max = " << c.paramMax << "\n";
+            f << "TL_Clip_" << i << "_AutoGrp = " << c.autoGroupId << "\n";
+            f << "TL_Clip_" << i << "_OutMin = " << c.autoMinNorm << "\n";
+            f << "TL_Clip_" << i << "_OutMax = " << c.autoMaxNorm << "\n";
             f << "TL_Clip_" << i << "_PtCount = " << c.points.size() << "\n";
             for (size_t p = 0; p < c.points.size(); ++p) {
                 const auto& pt = c.points[p];
@@ -9931,6 +9993,12 @@ inline void ApplyTimelineStringInMemory(const std::string& stateText) {
                     }
                     else if (field == "Min") c.paramMin = (float)std::atof(valStr.c_str());
                     else if (field == "Max") c.paramMax = (float)std::atof(valStr.c_str());
+                    else if (field == "AutoGrp") {
+                        c.autoGroupId = std::max(0, std::atoi(valStr.c_str()));
+                        if (c.autoGroupId >= g_NextAutoGroupId) g_NextAutoGroupId = c.autoGroupId + 1;
+                    }
+                    else if (field == "OutMin") c.autoMinNorm = std::clamp((float)std::atof(valStr.c_str()), 0.0f, 1.0f);
+                    else if (field == "OutMax") c.autoMaxNorm = std::clamp((float)std::atof(valStr.c_str()), 0.0f, 1.0f);
                     else if (field == "PtCount") {
                         int pc = std::clamp(std::atoi(valStr.c_str()), 0, 2048);
                         c.points.reserve(pc);
@@ -9958,10 +10026,13 @@ inline void ApplyTimelineStringInMemory(const std::string& stateText) {
             if (!g_PlaylistTracks.empty()) {
                 c.trackIdx = std::clamp(c.trackIdx, 0, (int)g_PlaylistTracks.size() - 1);
             }
-            if (c.clipType == CLIP_AUTOMATION && !c.points.empty()) {
-                std::sort(c.points.begin(), c.points.end(), [](const AutomationPoint& a, const AutomationPoint& b) {
-                    return a.timeOffsetSec < b.timeOffsetSec;
-                });
+            if (c.clipType == CLIP_AUTOMATION) {
+                if (c.autoGroupId <= 0) c.autoGroupId = g_NextAutoGroupId++;
+                if (!c.points.empty()) {
+                    std::sort(c.points.begin(), c.points.end(), [](const AutomationPoint& a, const AutomationPoint& b) {
+                        return a.timeOffsetSec < b.timeOffsetSec;
+                    });
+                }
             }
         }
         g_PlaylistClips = parsedClips;

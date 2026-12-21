@@ -2889,9 +2889,37 @@ void main() {
     vec4 brSum = brCenter;
     float wSum = 1.0;
 
-    if (u_optical_mode == 4 || u_optical_mode == 5) {
-        // 3단 멀티스케일 광학 블러 커널 (Tight Core + Mid Halo + Wide Atmospheric Spread, 최대 1.85 * u_radius 확산)
-        float maxDistPx = u_radius * ((u_optical_mode == 4) ? 1.85 : 1.55);
+    if (u_optical_mode == 4) {
+        // Mode 4 (White-Hot Rim): 최대 2.45 * u_radius 초광역 3단 멀티스케일 광학 확산 (Tight 0.24 / Mid 0.68 / Wide 1.55)
+        float maxDistPx = u_radius * 2.45;
+        int taps = clamp(int(ceil(maxDistPx)), 1, 52);
+        float stepPx = max(1.0, maxDistPx / float(taps));
+        float sigmaTight = max(u_radius * 0.24, 0.75);
+        float sigmaMid   = max(u_radius * 0.68, 1.80);
+        float sigmaWide  = max(u_radius * 1.55, 3.80);
+        float invTight = 0.5 / (sigmaTight * sigmaTight);
+        float invMid   = 0.5 / (sigmaMid * sigmaMid);
+        float invWide  = 0.5 / (sigmaWide * sigmaWide);
+
+        for (int i = 1; i <= 52; ++i) {
+            if (i > taps) break;
+            float distPx = float(i) * stepPx;
+            float d2 = distPx * distPx;
+            float w = exp(-d2 * invTight) * 0.36
+                    + exp(-d2 * invMid)   * 0.34
+                    + exp(-d2 * invWide)  * 0.30;
+            vec2 off = dir * distPx;
+            vec2 uvP = mapSampleUV(TexCoords + off);
+            vec2 uvN = mapSampleUV(TexCoords - off);
+            scSum += (texture(u_src_scene, uvP) + texture(u_src_scene, uvN)) * w;
+            if (!u_single_tex_mode) {
+                brSum += (texture(u_src_bright, uvP) + texture(u_src_bright, uvN)) * w;
+            }
+            wSum += 2.0 * w;
+        }
+    } else if (u_optical_mode == 5) {
+        // Mode 5 (Translucent Silk): 3단 멀티스케일 광학 블러 커널 (최대 1.55 * u_radius 확산)
+        float maxDistPx = u_radius * 1.55;
         int taps = clamp(int(ceil(maxDistPx)), 1, 44);
         float stepPx = max(1.0, maxDistPx / float(taps));
         float sigmaTight = max(u_radius * 0.22, 0.75);
@@ -2905,12 +2933,9 @@ void main() {
             if (i > taps) break;
             float distPx = float(i) * stepPx;
             float d2 = distPx * distPx;
-            float wTight = exp(-d2 * invTight);
-            float wMid   = exp(-d2 * invMid);
-            float wWide  = exp(-d2 * invWide);
-            float w = (u_optical_mode == 4)
-                ? (wTight * 0.42 + wMid * 0.34 + wWide * 0.24)
-                : (wTight * 0.28 + wMid * 0.42 + wWide * 0.30);
+            float w = exp(-d2 * invTight) * 0.28
+                    + exp(-d2 * invMid)   * 0.42
+                    + exp(-d2 * invWide)  * 0.30;
             vec2 off = dir * distPx;
             vec2 uvP = mapSampleUV(TexCoords + off);
             vec2 uvN = mapSampleUV(TexCoords - off);
@@ -3089,7 +3114,7 @@ void main() {
         outA = clamp(shadowA + scA * (1.0 - shadowA), 0.0, 1.0);
     }
     else if (mode == 4) {
-        // Mode 4: Classic White-Hot Rim (정규화 알파 기준 멀티스케일 넓은 외곽 광채 + 눈부신 White-Hot 코어 복원)
+        // Mode 4: Classic White-Hot Rim (초광역 외곽 빛 퍼짐 + 눈부신 White-Hot 코어 및 부드러운 톤 감쇠)
         vec3 deepPrimaryCol = pow(max(straightGl, 0.0), vec3(max(u_chroma_shift, 1.0)));
         float maxOrig = max(straightGl.r, max(straightGl.g, straightGl.b));
         float maxDeep = max(deepPrimaryCol.r, max(deepPrimaryCol.g, deepPrimaryCol.b));
@@ -3097,28 +3122,28 @@ void main() {
 
         float inten = max(u_intensity, 0.0);
         float whMix = max(u_white_hot_mix, 0.0);
-        // 저밀도 외곽(glA 0.02~0.4)에서도 부드럽게 뻗어나가는 넓은 광학 확산 엔벨로프
-        float softSpread = pow(clamp(glA, 0.0, 1.0), 0.72);
+        // 저밀도 외곽(glA 0.01~0.4) 에너지를 크게 살려 주변 공간으로 넓고 환하게 퍼지는 광학 확산
+        float softSpread = pow(clamp(glA, 0.0, 1.0), 0.58);
         float wideEnergy = softSpread * inten;
         float coreEnergy = glA * inten;
 
-        vec3 outerAura = deepPrimaryCol * (1.0 - exp(-wideEnergy * 1.15)) * 0.95;
-        vec3 midBloom = straightGl * (1.0 - exp(-coreEnergy * 0.95)) * 0.65;
+        vec3 outerAura = deepPrimaryCol * (1.0 - exp(-wideEnergy * 1.45)) * 1.35;
+        vec3 midBloom = straightGl * (1.0 - exp(-coreEnergy * 1.15)) * 0.90;
 
-        float coreHeat = (scA * 0.60 + glA * 0.45) * (0.45 + inten * 0.50) * whMix;
-        float hotFactor = clamp(pow(max(0.0, coreHeat - 0.24), 1.35) * 0.95, 0.0, 1.0);
-        vec3 overexposedPt = mix(straightSc, pow(max(straightSc, 0.001), vec3(0.32)), clamp(hotFactor * 1.25, 0.0, 1.0));
-        overexposedPt = mix(overexposedPt, vec3(1.0), clamp((hotFactor - 0.18) * 1.25, 0.0, 1.0) * maxOrig);
+        float coreHeat = (scA * 0.60 + glA * 0.50) * (0.48 + inten * 0.55) * whMix;
+        float hotFactor = clamp(pow(max(0.0, coreHeat - 0.22), 1.30) * 1.05, 0.0, 1.0);
+        vec3 overexposedPt = mix(straightSc, pow(max(straightSc, 0.001), vec3(0.30)), clamp(hotFactor * 1.30, 0.0, 1.0));
+        overexposedPt = mix(overexposedPt, vec3(1.0), clamp((hotFactor - 0.16) * 1.30, 0.0, 1.0) * maxOrig);
 
-        // 정규화 알파 기준 0.20 이상부터 부드럽게 점화되는 White-Hot 외곽 림 광채 (딱딱한 흰 링 방지용 소프트 숄더)
-        float rimDrive = (glA * 0.85 + softSpread * 0.25) * inten * 0.65 * whMix;
-        float rimHotHalo = (1.0 - exp(-pow(max(0.0, rimDrive - 0.20), 1.55) * 1.15)) * 0.88 * maxOrig;
+        // 정규화 알파 기준 0.18 이상부터 환하게 점화되는 White-Hot 외곽 림 광채 (딱딱한 링 없이 부드럽게 감쇠)
+        float rimDrive = (glA * 0.80 + softSpread * 0.42) * inten * 0.82 * whMix;
+        float rimHotHalo = (1.0 - exp(-pow(max(0.0, rimDrive - 0.18), 1.40) * 1.35)) * 1.15 * maxOrig;
 
-        vec3 rawHalo = outerAura + midBloom + mix(straightGl, vec3(1.0), 0.72) * rimHotHalo;
-        vec3 haloRgb = clamp(rawHalo / (vec3(1.0) + rawHalo * 0.35), 0.0, 1.0);
+        vec3 rawHalo = outerAura + midBloom + mix(straightGl, vec3(1.0), 0.74) * rimHotHalo;
+        vec3 haloRgb = clamp(rawHalo / (vec3(1.0) + rawHalo * 0.16), 0.0, 1.0);
         float glowVisA = clamp(max(haloRgb.r, max(haloRgb.g, haloRgb.b)), 0.0, 1.0);
         vec3 corePremul = overexposedPt * scA;
-        outPremul = corePremul + haloRgb * (1.0 - scA * 0.32);
+        outPremul = corePremul + haloRgb * (1.0 - scA * 0.28);
         float baseA = max(shadowA, glowVisA);
         outA = clamp(baseA + scA * (1.0 - baseA), 0.0, 1.0);
     }
