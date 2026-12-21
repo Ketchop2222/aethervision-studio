@@ -1,10 +1,10 @@
-# AetherVision Studio
+# Aether Vision Studio
 
-AetherVision Studio is a real-time 3D motion graphics, audio-reactive particle, and compositing workstation written in C++17 and OpenGL 4.3 for Windows (x64).
+Aether Vision Studio is a real-time 3D motion graphics, audio-reactive particle, and compositing workstation written in C++17 and OpenGL 4.3 for Windows (x64).
 
 ## Overview
 
-Built as a standalone native desktop application, AetherVision Studio combines a GPU-accelerated 3D particle and compositing engine with a multi-track timeline, real-time audio DSP chain, 64-bit VST3 effect hosting, non-destructive modulation routing, bytecode expressions, and native video export.
+Built as a standalone native desktop application, Aether Vision Studio combines a GPU-accelerated 3D particle and compositing engine with a multi-track timeline, real-time audio DSP chain, 64-bit VST3 effect hosting, non-destructive modulation routing, bytecode expressions, and native video export.
 
 ## Key Features
 
